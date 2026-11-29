@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path_provider/path_provider.dart';
@@ -52,6 +53,7 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
   final _pairCode = TextEditingController();
   AgentInfo? _info;
   List<String> _devices = const [];
+  List<OntologyInfo> _ontologies = const [];
   CognitiveStep? _step;
   ConfirmationRequest? _pending;
   List<String> _undoStack = const [];
@@ -178,9 +180,11 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
       bootstrapPeers: [_peer.text],
     );
     final devices = await pairedDevices();
+    final ontologies = await importedOntologies();
     setState(() {
       _info = info;
       _devices = devices;
+      _ontologies = ontologies;
       _speechModel = SpeechModelStore(Directory('${dir.path}/sigma/speech'));
     });
     // The spoken-replies choice is kept with Sigma's other data.
@@ -235,6 +239,35 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
     setState(() => _devices = devices);
   });
 
+  /// Picks an OWL file (RDF/XML, Turtle, OWL/XML or functional syntax) and adds what it
+  /// says to Sigma's knowledge.
+  Future<void> _importOntology() => _guard(() async {
+    final file = await FilePicker.pickFile(
+      dialogTitle: 'Import an OWL ontology',
+    );
+    if (file == null) return;
+    final info = await importOntology(
+      fileName: file.name,
+      contents: await file.readAsBytes(),
+    );
+    final ontologies = await importedOntologies();
+    setState(() => _ontologies = ontologies);
+    _toast(
+      'Imported "${info.name}" (${info.format ?? 'OWL'}): '
+      '${_ontologySummary(info)}',
+    );
+  });
+
+  Future<void> _forgetOntology(OntologyInfo o) => _guard(() async {
+    await forgetOntology(name: o.name);
+    final ontologies = await importedOntologies();
+    setState(() => _ontologies = ontologies);
+    _toast('Forgot "${o.name}"');
+  });
+
+  String _ontologySummary(OntologyInfo o) =>
+      '${o.classes} classes, ${o.individuals} individuals, ${o.facts} facts';
+
   Future<void> _pair() => _guard(() async {
     final device = await pairDevice(code: _pairCode.text);
     _pairCode.clear();
@@ -246,7 +279,11 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
   Future<void> _syncNow() => _guard(() async {
     final reached = await syncNow();
     final devices = await pairedDevices();
-    setState(() => _devices = devices);
+    final ontologies = await importedOntologies();
+    setState(() {
+      _devices = devices;
+      _ontologies = ontologies;
+    });
     _toast('Synced with $reached of ${devices.length} device(s)');
   });
 
@@ -906,6 +943,39 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
                     onPressed: _busy ? null : _syncNow,
                     icon: const Icon(Icons.sync),
                     label: const Text('Sync now'),
+                  ),
+                ],
+              ),
+            ]),
+          if (_info != null)
+            _section('Knowledge', [
+              const Text(
+                'Import OWL ontologies (RDF/XML, Turtle, OWL/XML or functional '
+                'syntax) to teach Sigma their classes, individuals and facts. '
+                'Then ask, e.g. "what is a margherita?". Imports reach your '
+                'paired devices.',
+              ),
+              for (final o in _ontologies)
+                ListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.account_tree),
+                  title: Text(o.name),
+                  subtitle: Text(_ontologySummary(o)),
+                  trailing: IconButton(
+                    tooltip: 'Forget',
+                    onPressed: _busy ? null : () => _forgetOntology(o),
+                    icon: const Icon(Icons.delete_outline),
+                  ),
+                ),
+              Wrap(
+                spacing: 8,
+                children: [
+                  OutlinedButton.icon(
+                    key: const Key('import-owl'),
+                    onPressed: _busy ? null : _importOntology,
+                    icon: const Icon(Icons.upload_file),
+                    label: const Text('Import OWL file'),
                   ),
                 ],
               ),

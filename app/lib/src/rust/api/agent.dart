@@ -7,7 +7,7 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `agent`, `err`, `info`, `perform_desktop_actions`, `perform_released`, `provenance`, `status`, `with_desktop`
+// These functions are ignored because they are not marked as `pub`: `agent`, `err`, `info`, `ontology_info`, `perform_desktop_actions`, `perform_released`, `provenance`, `status`, `with_desktop`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Agent`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `eq`, `eq`, `fmt`, `fmt`, `from`, `from`, `from`, `try_from`
 // These functions are ignored (category: IgnoreBecauseExplicitAttribute): `recognition_hint`
@@ -135,10 +135,32 @@ Future<Interpretation> interpretUtterance({
 
 /// Answers a general question from Sigma's built-in knowledge, on this device: sums and
 /// differences ("what is 47 plus 38?"), everyday things ("what is a fork?", "can I fill a
-/// mug?"), animals and other concepts ("what is a dog?") and the faculty directory ("where
-/// is Brenna Argall's office?"). None when the knowledge has no answer.
+/// mug?"), animals and other concepts ("what is a dog?"), the faculty directory ("where
+/// is Brenna Argall's office?") and imported OWL ontologies. None when the knowledge has no answer.
 Future<String?> answerQuestion({required String text}) =>
     RustLib.instance.api.crateApiAgentAnswerQuestion(text: text);
+
+/// Imports an OWL 2 ontology (RDF/XML, Turtle, N-Triples, OWL/XML or functional syntax) to
+/// expand Sigma's knowledge: its classes and their superclasses, its individuals and their
+/// classes, property assertions, labels and comments. `answer_question` then answers about
+/// them ("what is a margherita?", "what is the capital of France?"). It is kept, and reaches the
+/// user's paired devices; one of the same name is replaced.
+Future<OntologyInfo> importOntology({
+  required String fileName,
+  required List<int> contents,
+}) => RustLib.instance.api.crateApiAgentImportOntology(
+  fileName: fileName,
+  contents: contents,
+);
+
+/// The imported ontologies, this device's and those synced from paired devices.
+Future<List<OntologyInfo>> importedOntologies() =>
+    RustLib.instance.api.crateApiAgentImportedOntologies();
+
+/// Forgets an imported ontology, on all of the user's paired devices. False if there was none
+/// of that name.
+Future<bool> forgetOntology({required String name}) =>
+    RustLib.instance.api.crateApiAgentForgetOntology(name: name);
 
 /// Teaches a phrase so it means `intent` from now on, on all of the user's paired devices.
 /// Returns the phrase as it will be matched (normalized).
@@ -595,6 +617,48 @@ enum InterpretationRoute {
 
   /// Nothing was confident enough; see `alternatives`.
   noMatch,
+}
+
+/// An imported OWL ontology.
+class OntologyInfo {
+  final String name;
+  final String? iri;
+  final int classes;
+  final int individuals;
+  final int facts;
+
+  /// The serialization it was read from, when it was just imported ("RDF/XML", "Turtle", …).
+  final String? format;
+
+  const OntologyInfo({
+    required this.name,
+    this.iri,
+    required this.classes,
+    required this.individuals,
+    required this.facts,
+    this.format,
+  });
+
+  @override
+  int get hashCode =>
+      name.hashCode ^
+      iri.hashCode ^
+      classes.hashCode ^
+      individuals.hashCode ^
+      facts.hashCode ^
+      format.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is OntologyInfo &&
+          runtimeType == other.runtimeType &&
+          name == other.name &&
+          iri == other.iri &&
+          classes == other.classes &&
+          individuals == other.individuals &&
+          facts == other.facts &&
+          format == other.format;
 }
 
 /// One predicate of a demonstration: its role and the value it took.
