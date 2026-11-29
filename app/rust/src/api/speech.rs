@@ -57,10 +57,5 @@ pub fn transcribe_partial_speech(samples: Vec<f32>) -> Result<HeardSpeech> {
 }
 
 fn recognizer() -> Result<Arc<Recognizer>> {
-    RECOGNIZER
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|(_, r)| r.clone())
-        .ok_or_else(|| anyhow!("the speech model is not loaded"))
+    RECOGNIZER.lock().unwrap().as_ref().map(|(_, r)| r.clone()).ok_or_else(|| anyhow!("the speech model is not loaded"))
 }
