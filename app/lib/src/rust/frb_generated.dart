@@ -70,7 +70,7 @@ class RustLib extends BaseEntrypoint<RustLibApi, RustLibApiImpl, RustLibWire> {
   String get codegenVersion => '2.13.0';
 
   @override
-  int get rustContentHash => -1325607693;
+  int get rustContentHash => 71201750;
 
   static const kDefaultExternalLibraryLoaderConfig =
       ExternalLibraryLoaderConfig(
@@ -154,6 +154,10 @@ abstract class RustLibApi extends BaseApi {
   Future<String> crateApiAgentTeachPhrase({
     required String phrase,
     required SpokenIntent intent,
+  });
+
+  Future<HeardSpeech> crateApiSpeechTranscribePartialSpeech({
+    required List<double> samples,
   });
 
   Future<HeardSpeech> crateApiSpeechTranscribeSpeech({
@@ -916,7 +920,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   );
 
   @override
-  Future<HeardSpeech> crateApiSpeechTranscribeSpeech({
+  Future<HeardSpeech> crateApiSpeechTranscribePartialSpeech({
     required List<double> samples,
   }) {
     return handler.executeNormal(
@@ -928,6 +932,39 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
             generalizedFrbRustBinding,
             serializer,
             funcId: 26,
+            port: port_,
+          );
+        },
+        codec: SseCodec(
+          decodeSuccessData: sse_decode_heard_speech,
+          decodeErrorData: sse_decode_AnyhowException,
+        ),
+        constMeta: kCrateApiSpeechTranscribePartialSpeechConstMeta,
+        argValues: [samples],
+        apiImpl: this,
+      ),
+    );
+  }
+
+  TaskConstMeta get kCrateApiSpeechTranscribePartialSpeechConstMeta =>
+      const TaskConstMeta(
+        debugName: "transcribe_partial_speech",
+        argNames: ["samples"],
+      );
+
+  @override
+  Future<HeardSpeech> crateApiSpeechTranscribeSpeech({
+    required List<double> samples,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
+          final serializer = SseSerializer(generalizedFrbRustBinding);
+          sse_encode_list_prim_f_32_loose(samples, serializer);
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 27,
             port: port_,
           );
         },
@@ -958,7 +995,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 27,
+            funcId: 28,
             port: port_,
           );
         },
@@ -988,7 +1025,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 28,
+            funcId: 29,
             port: port_,
           );
         },
@@ -1016,7 +1053,7 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
           pdeCallFfi(
             generalizedFrbRustBinding,
             serializer,
-            funcId: 29,
+            funcId: 30,
             port: port_,
           );
         },

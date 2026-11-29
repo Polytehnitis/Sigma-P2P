@@ -176,6 +176,54 @@ void main() {
       },
     );
 
+    test('shows the words so far while the user is still speaking', () async {
+      final audio = concat([tone(300, 0), tone(1500, 0.2), tone(1000, 0)]);
+      final partials = <int>[];
+      final input = OnDeviceSpeechInput(
+        await installedModel(),
+        recorder: FakeRecorder(chunked(audio)),
+        load: (_) async {},
+        partialEvery: Duration.zero,
+        transcribePartial: (samples) async {
+          partials.add(samples.length);
+          return (
+            text: partials.length == 1 ? 'back' : 'back up my',
+            confidence: 0.6,
+          );
+        },
+        transcribe: (_) async => (text: 'back up my files', confidence: 0.9),
+      );
+      final heard = await input.listen().toList();
+      final live = heard.where((h) => !h.isFinal && !h.recognizing).toList();
+      expect(
+        live.map((h) => h.text),
+        containsAllInOrder(['back', 'back up my']),
+      );
+      // Each look covers more of the utterance than the one before.
+      expect(partials, orderedEquals([...partials]..sort()));
+      expect(partials.toSet().length, partials.length);
+      // While the final words are worked out, the words so far stay on screen.
+      expect(heard[heard.length - 2].recognizing, isTrue);
+      expect(heard[heard.length - 2].text, 'back up my');
+      expect(heard.last.isFinal, isTrue);
+      expect(heard.last.text, 'back up my files');
+      expect(heard.last.took, isNotNull);
+    });
+
+    test('a failed partial look does not stop the utterance', () async {
+      final audio = concat([tone(300, 0), tone(800, 0.2), tone(1000, 0)]);
+      final input = OnDeviceSpeechInput(
+        await installedModel(),
+        recorder: FakeRecorder(chunked(audio)),
+        load: (_) async {},
+        partialEvery: Duration.zero,
+        transcribePartial: (_) => throw StateError('busy'),
+        transcribe: (_) async => (text: 'stop', confidence: 0.9),
+      );
+      final heard = await input.listen().toList();
+      expect(heard.last.text, 'stop');
+    });
+
     test('nobody speaking never reaches whisper', () async {
       var calls = 0;
       final input = OnDeviceSpeechInput(

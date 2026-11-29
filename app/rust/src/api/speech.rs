@@ -45,12 +45,22 @@ pub fn load_speech_model(model_path: String, engine: SpeechEngine) -> Result<()>
 /// Transcribes one utterance: 16 kHz mono samples in [-1, 1]. Recognition leans towards
 /// Sigma's commands, the user's taught phrases and the agent's own predicates (Whisper only).
 pub fn transcribe_speech(samples: Vec<f32>) -> Result<HeardSpeech> {
-    let recognizer = RECOGNIZER
+    let heard = recognizer()?.transcribe(&samples, &super::agent::recognition_hint())?;
+    Ok(HeardSpeech { text: heard.text, confidence: heard.confidence })
+}
+
+/// Transcribes the part of an utterance heard so far, quickly, so the app can show the words
+/// while the user is still speaking. The final words come from [`transcribe_speech`].
+pub fn transcribe_partial_speech(samples: Vec<f32>) -> Result<HeardSpeech> {
+    let heard = recognizer()?.transcribe_partial(&samples, &super::agent::recognition_hint())?;
+    Ok(HeardSpeech { text: heard.text, confidence: heard.confidence })
+}
+
+fn recognizer() -> Result<Arc<Recognizer>> {
+    RECOGNIZER
         .lock()
         .unwrap()
         .as_ref()
         .map(|(_, r)| r.clone())
-        .ok_or_else(|| anyhow!("the speech model is not loaded"))?;
-    let heard = recognizer.transcribe(&samples, &super::agent::recognition_hint())?;
-    Ok(HeardSpeech { text: heard.text, confidence: heard.confidence })
+        .ok_or_else(|| anyhow!("the speech model is not loaded"))
 }

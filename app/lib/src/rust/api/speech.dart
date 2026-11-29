@@ -7,6 +7,8 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
+// These functions are ignored because they are not marked as `pub`: `recognizer`
+
 /// Loads the speech model at `model_path` (a ggml `.bin` of `engine`), once; later calls with
 /// the same path do nothing. Takes a moment: it reads the whole file and runs the model once.
 Future<void> loadSpeechModel({
@@ -21,6 +23,13 @@ Future<void> loadSpeechModel({
 /// Sigma's commands, the user's taught phrases and the agent's own predicates (Whisper only).
 Future<HeardSpeech> transcribeSpeech({required List<double> samples}) =>
     RustLib.instance.api.crateApiSpeechTranscribeSpeech(samples: samples);
+
+/// Transcribes the part of an utterance heard so far, quickly, so the app can show the words
+/// while the user is still speaking. The final words come from [`transcribe_speech`].
+Future<HeardSpeech> transcribePartialSpeech({required List<double> samples}) =>
+    RustLib.instance.api.crateApiSpeechTranscribePartialSpeech(
+      samples: samples,
+    );
 
 /// What the user said.
 class HeardSpeech {

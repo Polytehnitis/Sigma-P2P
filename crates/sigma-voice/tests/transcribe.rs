@@ -159,3 +159,25 @@ fn benchmark() {
         }
     }
 }
+
+/// Live transcription: the app transcribes what was heard so far, again and again, while the
+/// user speaks. Each look must be quick, and must already have words in it.
+#[test]
+#[ignore = "needs a model and SIGMA_WHISPER_WAV"]
+fn partial_words_come_while_speaking() {
+    let wav = std::env::var("SIGMA_WHISPER_WAV").expect("SIGMA_WHISPER_WAV");
+    let samples = read_wav(&PathBuf::from(wav.split(';').next().unwrap()));
+    for (model, engine) in models() {
+        let recognizer = Recognizer::load(&model, engine).expect("load model");
+        recognizer.warm_up().expect("warm up");
+        let mut seconds = 2;
+        while seconds * SAMPLE_RATE <= samples.len() {
+            let heard_so_far = &samples[..seconds * SAMPLE_RATE];
+            let started = std::time::Instant::now();
+            let heard = recognizer.transcribe_partial(heard_so_far, "Sigma, stop.").expect("transcribe");
+            println!("partial {engine:?}, first {seconds} s: {:?} {:?}", started.elapsed(), heard.text);
+            assert!(!heard.text.is_empty(), "{engine:?} heard nothing in the first {seconds} s");
+            seconds += 3;
+        }
+    }
+}

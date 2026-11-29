@@ -152,6 +152,16 @@ impl Recognizer {
     /// of words the user is likely to say (see `sigma_core::language::recognition_hint`); only
     /// Whisper uses it.
     pub fn transcribe(&self, samples: &[f32], hint: &str) -> Result<Transcript> {
+        self.transcribe_with_beam(samples, hint, self.beam)
+    }
+
+    /// A quick look at an utterance still being spoken, for showing the words as they come:
+    /// like [`Recognizer::transcribe`], but Whisper decodes greedily.
+    pub fn transcribe_partial(&self, samples: &[f32], hint: &str) -> Result<Transcript> {
+        self.transcribe_with_beam(samples, hint, 1)
+    }
+
+    fn transcribe_with_beam(&self, samples: &[f32], hint: &str, beam: i32) -> Result<Transcript> {
         let mut audio = samples[..samples.len().min(MAX_SAMPLES)].to_vec();
         if audio.len() < MIN_SAMPLES {
             audio.resize(MIN_SAMPLES, 0.0);
@@ -168,7 +178,7 @@ impl Recognizer {
                 audio.as_ptr(),
                 audio.len() as c_int,
                 self.threads,
-                self.beam,
+                beam,
                 hint.as_ptr(),
                 NO_SPEECH,
                 text.as_mut_ptr(),
