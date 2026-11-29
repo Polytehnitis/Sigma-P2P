@@ -17,6 +17,7 @@ pub mod demos;
 pub mod desktop;
 mod exact;
 pub mod field;
+pub mod files;
 pub mod generalize;
 #[cfg(feature = "gpu")]
 pub mod gpu;
@@ -1812,6 +1813,8 @@ mod tests_decision;
 mod tests_desktop;
 #[cfg(test)]
 mod tests_exact;
+#[cfg(test)]
+mod tests_files;
 #[cfg(test)]
 mod tests_generalize;
 #[cfg(test)]

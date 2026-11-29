@@ -36,7 +36,8 @@ A clean-room, decentralized personal cognitive agent inspired by the Sigma cogni
 * **Perception and motor buffers.** `perceive(name, distribution)` puts soft evidence in the perception buffer for exactly one cycle. Each selected action is appended to the motor buffer, which `take_motor_commands()` drains.
 * **Undo and confirmations.** Each of the node's actions can have an `ActionSpec`: a `reverse` action that undoes it, or `irreversible`. Specs are data in a signed `ActionManifest` (its own BLAKE3 derive-key context, `sigma-actions v1`), separate from skills, so v1/v2 skill bytes and signatures are unchanged. Only manifests authored by this node or a paired device are stored and applied: skills and swarm peers cannot mark an action safe.
   * An undoable action is pushed onto an undo stack (32 deep) with the working memory and goal stack it was chosen in. `undo()` restores both and puts the reverse action in the motor buffer, or simply withdraws the action if it was never taken.
-  * An irreversible action (or any unlisted one when `confirm_unlisted_actions` is set) never enters the motor buffer on its own. It is held as `CycleOutcome::awaiting_confirmation` until a `ConfirmationGate` releases it with the single-use random token it issued for that exact pending action. The token never appears in cycle outcomes, episodes, synced state or storage, so it can come only from the UI the host shows it to. Selecting a different action drops the pending one.
+  * An irreversible action (or any unlisted one when `confirm_unlisted_actions` is set) never enters the motor buffer on its own. It is held as `CycleOutcome::awaiting_confirmation` until a `ConfirmationGate` releases it with the single-use random token it issued for that exact pending action. The token never appears in cycle outcomes, episodes, synced state or storage, so it can come only from the UI the host shows it to. Selecting a different action drops the pending one. A confirmed action that has a reverse (a backup) goes on the undo stack once it is released.
+* **Backups.** Sigma's first goal, `GoalBackup`, comes with a built-in skill that takes the file action `files.backup`. Like desktop actions, file actions have a built-in safety rule: a backup waits for confirmation every time, and once taken it can be undone with `files.undo_backup`. See [Let Sigma back up your files](#let-sigma-back-up-your-files).
 * **Memories inside the graph.** The episodic and semantic stores are what is persisted and synced. At the start of every cycle they are compiled into factors (`sigma_core::graph_memory`), so recall is message passing like everything else. Internal predicates start with `@`. Skills may not declare them, and cycle outcomes leave them out.
   * **Episodic memory.** Every cycle is recorded (goals, working memory, action, and the reward given later), up to 1024 episodes. In the graph, a hidden `@Episode` ranges over the newest 256, with a recency prior. Read-only cue factors link it to working memory and the stacked goals, so a memory never overwrites a percept, and `@Rewarded` says whether the episode's decision was rewarded. `recall_episode` returns the most probable episode. On a **none** impasse, the engine first tries the action of the episode recalled with `@Rewarded = 1` as part of the cue. `familiarity` is the overlap with the recalled episode.
   * **Semantic memory.** A naive-Bayes concept memory (`semantic.learn(category, features)`). In the graph, a hidden `@Category` with a prior from the concept counts has one factor per feature, both ways: observed features suggest a category, and the category predicts unobserved features in ordinary posteriors. `categorize()` gives the posterior over concepts. Concepts can also be discovered without labels, as in the rational model of categorization: `semantic.discover(features)` (or `discover_category()` on working memory, every cycle when `discover_categories` is set) puts the object in the concept that explains it best, weighing concept size by feature likelihood, or starts a new `concept-<hash>` when that is likelier.
@@ -99,6 +100,7 @@ A clean-room, decentralized personal cognitive agent inspired by the Sigma cogni
 
 ```
 crates/sigma-core     engine, crypto, redb storage, language layer (+ unit tests a–e)
+crates/sigma-backup   incremental, undoable backups behind the files.backup action
 crates/sigma-net      iroh endpoint + gossip, skill-exchange, pairing and device-sync ALPNs (+ 3-node and device-sync tests)
 crates/sigma-daemon   headless CLI for PC / server / NAS
 app/                  Flutter client; app/rust is the flutter_rust_bridge crate
@@ -205,6 +207,15 @@ The app's **Desktop** section (Windows, macOS and Linux on X11) hands Sigma the 
 * **Perception.** Before each step Sigma reduces the primary screen to a 32×18 grayscale thumbnail and checks the focused app. It reports `desktop.screen_changed`, `desktop.user_moved_mouse` and `desktop.app.<name>` (e.g. `desktop.app.notepad`) as evidence. Frames stay in memory, are never stored, synced or sent, and are dropped when perception stops.
 * **Platform notes.** On macOS the app needs Accessibility (input) and Screen Recording permission, and the App Sandbox (on in `app/macos`) blocks synthetic input, so control there needs an unsandboxed build. On Windows, input cannot reach windows running as administrator unless Sigma does too. On Linux, Wayland sessions are not supported (X11 and XWayland apps only).
 
+### Let Sigma back up your files
+
+Backing up is Sigma's first goal, and it starts knowing how. Say or type "back up my files" (or tap **Back up now** in the **Backup** section) and it pushes `GoalBackup`. A built-in skill (`sigma_core::files::backup_skill`, signed by the node and saved like a taught skill) links that goal to the action `files.backup`, which the `sigma-backup` crate performs.
+
+* **Your plan, on this device.** In **Backup**, list the folders to back up (one full path per line, for example `C:\Users\me\Documents`) and where to (a drive or folder, for example `E:\`), and tap **Save**. The plan is kept in `<data dir>/sigma/backup_plan.txt`. It is never part of an action name, skill, episode or synced state, so your paths stay on the device.
+* **Always confirmed, always undoable.** `files.backup` waits for **Confirm** every time, and an action manifest cannot relax that. The prompt says what will be copied where. Once it has run it goes on the undo stack: **Undo** (or "undo that") runs `files.undo_backup`, which removes the copies that backup added and puts back the older copies it replaced. Undo needs no second confirmation and also drops the backup goal, so Sigma does not ask again straight away.
+* **Incremental and safe.** Each folder is copied into `<destination>/Sigma Backup/<folder name>/`. Files whose size and modification time match their copy are skipped, and copies keep the original's modification time. Your folders are only read. A copy that a changed file replaces is first moved to `Sigma Backup/.sigma/versions/<run>/`, files you deleted stay in the backup, links are not followed, and a destination inside a backed-up folder is not copied into itself. Copies are written to a `.sigma-partial` file and then renamed. Each run writes a journal (`Sigma Backup/.sigma/runs/<run>.log`) line by line as it goes, so even an interrupted run can be undone. Undo touches nothing outside `Sigma Backup`.
+* **Done means done.** A finished backup marks `GoalBackup` achieved, so it leaves the goal stack (and the avatar cheers). Asking again opens it again. Files that could not be read are skipped and counted in the message Sigma shows.
+
 Transparency needs a compositing window manager on Linux. Without one the companion keeps a black background.
 
 Tests:
@@ -214,6 +225,7 @@ cd app && flutter test                                                # avatar m
 xvfb-run -a flutter test integration_test/agent_test.dart -d linux    # FFI smoke test (language included)
 xvfb-run -a flutter test integration_test/avatar_test.dart -d linux   # window becomes the companion and back
 xvfb-run -a flutter test integration_test/desktop_test.dart -d linux  # real keyboard, mouse and screen: opt-in, confirm, undo, stop
+xvfb-run -a flutter test integration_test/backup_test.dart -d linux   # "back up my files": confirm, copy, undo
 ```
 
 ## Conventions

@@ -169,6 +169,7 @@ jobs:
           xvfb-run -a flutter test integration_test/agent_test.dart -d linux
           xvfb-run -a flutter test integration_test/avatar_test.dart -d linux
           xvfb-run -a flutter test integration_test/desktop_test.dart -d linux
+          xvfb-run -a flutter test integration_test/backup_test.dart -d linux
       - if: matrix.target == 'android'
         uses: actions/setup-java@v4
         with:

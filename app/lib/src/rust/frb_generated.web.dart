@@ -40,6 +40,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Appraisal dco_decode_appraisal(dynamic raw);
 
   @protected
+  BackupPlanInfo dco_decode_backup_plan_info(dynamic raw);
+
+  @protected
   Belief dco_decode_belief(dynamic raw);
 
   @protected
@@ -59,6 +62,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ConfirmationRequest dco_decode_confirmation_request(dynamic raw);
+
+  @protected
+  ConfirmedAction dco_decode_confirmed_action(dynamic raw);
 
   @protected
   DecisionImpasse dco_decode_decision_impasse(dynamic raw);
@@ -198,6 +204,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Appraisal sse_decode_appraisal(SseDeserializer deserializer);
 
   @protected
+  BackupPlanInfo sse_decode_backup_plan_info(SseDeserializer deserializer);
+
+  @protected
   Belief sse_decode_belief(SseDeserializer deserializer);
 
   @protected
@@ -225,6 +234,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ConfirmationRequest sse_decode_confirmation_request(
     SseDeserializer deserializer,
   );
+
+  @protected
+  ConfirmedAction sse_decode_confirmed_action(SseDeserializer deserializer);
 
   @protected
   DecisionImpasse sse_decode_decision_impasse(SseDeserializer deserializer);
@@ -385,6 +397,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_appraisal(Appraisal self, SseSerializer serializer);
 
   @protected
+  void sse_encode_backup_plan_info(
+    BackupPlanInfo self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_belief(Belief self, SseSerializer serializer);
 
   @protected
@@ -414,6 +432,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_confirmation_request(
     ConfirmationRequest self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_confirmed_action(
+    ConfirmedAction self,
     SseSerializer serializer,
   );
 
