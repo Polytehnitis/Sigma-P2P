@@ -76,6 +76,14 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
   SpeechInput? _speech;
   bool _listening = false;
   String _heard = '';
+
+  /// The user stopped speaking; whisper is working out the words.
+  bool _recognizing = false;
+
+  /// The live transcription shown in this window: the words as they are heard, then the
+  /// final words of the last utterance, with how sure and how quick the recognizer was.
+  String _transcript = '';
+  String _transcriptStatus = 'Tap the microphone and speak';
   double? _modelProgress;
   String? _lastUtterance;
   List<SpokenIntent> _suggestions = const [];
@@ -398,27 +406,42 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
     final model = _speechModel;
     if (model == null) return;
     if (!model.installed && !await _installSpeechModel(model)) return;
-    final speech = _speech ??= SherpaSpeechInput(model);
+    final speech = _speech ??= OnDeviceSpeechInput(model);
     setState(() {
       _listening = true;
       _heard = '';
       _suggestions = const [];
+      _transcript = '';
+      _transcriptStatus = 'Listening…';
     });
     try {
       await for (final h in speech.listen()) {
         if (!mounted) return;
-        setState(() => _heard = h.text);
+        setState(() {
+          _recognizing = h.recognizing;
+          _heard = h.text;
+          _transcript = h.text;
+          _transcriptStatus = transcriptStatus(h);
+        });
         if (h.isFinal) {
           setState(() => _listening = false);
-          // The recognizer reports no confidence of its own; speech counts a bit below text.
-          if (h.text.isNotEmpty) await _understand(h.text, 0.9);
+          // Speech never counts quite as much as typed text.
+          if (h.text.isNotEmpty) {
+            await _understand(h.text, h.confidence.clamp(0, 0.95).toDouble());
+          }
           if (h.text.isEmpty) _toast("I didn't hear anything.");
         }
       }
     } catch (e) {
+      if (mounted) setState(() => _transcriptStatus = 'Failed: $e');
       _toast('$e');
     } finally {
-      if (mounted) setState(() => _listening = false);
+      if (mounted) {
+        setState(() {
+          _listening = false;
+          _recognizing = false;
+        });
+      }
     }
   }
 
@@ -656,6 +679,7 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
       listening: _listening,
       onListen: _info == null ? null : _listen,
       note:
+          (_recognizing ? 'One moment…' : null) ??
           (_listening ? (_heard.isEmpty ? 'Listening…' : '“$_heard”') : null) ??
           (_modelProgress == null
               ? null
@@ -864,9 +888,27 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
               if (_listening)
                 ListTile(
                   leading: const Icon(Icons.hearing),
-                  title: Text(_heard.isEmpty ? 'Listening…' : _heard),
+                  title: Text(
+                    _recognizing
+                        ? 'One moment…'
+                        : _heard.isEmpty
+                        ? 'Listening…'
+                        : _heard,
+                  ),
                   subtitle: const Text('Recognized on this device'),
                 ),
+              InputDecorator(
+                key: const Key('live-transcription'),
+                decoration: InputDecoration(
+                  labelText: 'Live transcription',
+                  helperText: _transcriptStatus,
+                  border: const OutlineInputBorder(),
+                ),
+                child: SelectableText(
+                  _transcript.isEmpty ? '—' : _transcript,
+                  style: const TextStyle(fontFamily: 'monospace'),
+                ),
+              ),
               if (_suggestions.isNotEmpty)
                 Wrap(
                   spacing: 8,
@@ -1082,6 +1124,19 @@ Widget _field(TextEditingController c, String label) => TextField(
     border: const OutlineInputBorder(),
   ),
 );
+
+/// What the live transcription field says about a hearing: still listening, working out
+/// the words, or done, with the recognizer's confidence and time.
+String transcriptStatus(Hearing h) {
+  if (h.recognizing) return 'Working out the final words…';
+  if (!h.isFinal) return 'Hearing… (partial)';
+  if (h.text.isEmpty) return "Didn't hear anything";
+  final took = h.took;
+  final secs = took == null
+      ? ''
+      : ' in ${(took.inMilliseconds / 1000).toStringAsFixed(2)} s';
+  return 'Final, confidence ${h.confidence.toStringAsFixed(2)}$secs';
+}
 
 String _short(String hex) => hex.length > 12 ? '${hex.substring(0, 12)}…' : hex;
 
