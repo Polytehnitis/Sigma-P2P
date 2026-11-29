@@ -12,6 +12,7 @@ import 'src/rust/api/agent.dart';
 import 'src/rust/frb_generated.dart';
 import 'voice/speech_input.dart';
 import 'voice/speech_model.dart';
+import 'voice/speech_output.dart';
 import 'voice/voice_commands.dart';
 
 Future<void> main() async {
@@ -88,11 +89,25 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
   String? _lastUtterance;
   List<SpokenIntent> _suggestions = const [];
 
+  /// Spoken replies: Sigma answers aloud with this device's own voice (on by default).
+  ReplyVoice _replyVoice = ReplyVoice(SystemSpeechOutput());
+
+  @override
+  void initState() {
+    super.initState();
+    _replyVoice.speaking.addListener(_onSpeaking);
+  }
+
+  void _onSpeaking() {
+    if (mounted) setState(() {});
+  }
+
   @override
   void dispose() {
     _heartbeat?.cancel();
     _noteTimer?.cancel();
     _speech?.dispose();
+    _replyVoice.dispose();
     super.dispose();
   }
 
@@ -168,6 +183,16 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
       _devices = devices;
       _speechModel = SpeechModelStore(Directory('${dir.path}/sigma/speech'));
     });
+    // The spoken-replies choice is kept with Sigma's other data.
+    final voice = ReplyVoice(
+      _replyVoice.output,
+      settings: File('${dir.path}/sigma/speak_replies'),
+    );
+    await voice.load();
+    _replyVoice.speaking.removeListener(_onSpeaking);
+    _replyVoice.speaking.dispose();
+    _replyVoice = voice..speaking.addListener(_onSpeaking);
+    if (mounted) setState(() {});
     _toast('Agent online, ${info.restoredSkills} skill(s) restored');
   });
 
@@ -403,6 +428,8 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
   /// Tap to talk: hears one utterance on this device, then acts on it.
   Future<void> _listen() async {
     if (_listening) return _speech?.stop();
+    // The user talks over Sigma: it stops speaking (and the mic does not hear it).
+    await _replyVoice.quiet();
     final model = _speechModel;
     if (model == null) return;
     if (!model.installed && !await _installSpeechModel(model)) return;
@@ -429,7 +456,7 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
           if (h.text.isNotEmpty) {
             await _understand(h.text, h.confidence.clamp(0, 0.95).toDouble());
           }
-          if (h.text.isEmpty) _toast("I didn't hear anything.");
+          if (h.text.isEmpty) _answer("I didn't hear anything.");
         }
       }
     } catch (e) {
@@ -516,7 +543,21 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
         ? '${reply.text} I need your OK to ${_actionWords(pending.action)}: '
               'tap Confirm.'
         : reply.text;
+    _answer(text);
+  }
+
+  /// Shows Sigma's answer, and says it aloud when spoken replies are on.
+  void _answer(String text) {
     _toast(text);
+    unawaited(_replyVoice.say(text));
+  }
+
+  Future<void> _toggleSpokenReplies() async {
+    final on = !_replyVoice.enabled;
+    await _replyVoice.setEnabled(on);
+    if (!mounted) return;
+    setState(() {});
+    _toast(on ? 'Sigma will answer aloud' : 'Sigma will answer in text only');
   }
 
   @override
@@ -677,7 +718,12 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
     final avatar = SigmaAvatar(
       mood: AvatarMood.of(_step, online: _info != null),
       listening: _listening,
+      speaking: _replyVoice.speaking.value,
       onListen: _info == null ? null : _listen,
+      speakReplies: _info == null || !_replyVoice.available
+          ? null
+          : _replyVoice.enabled,
+      onSpeakRepliesChanged: (_) => _toggleSpokenReplies(),
       note:
           (_recognizing ? 'One moment…' : null) ??
           (_listening ? (_heard.isEmpty ? 'Listening…' : '“$_heard”') : null) ??
@@ -752,6 +798,17 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
               isSelected: _listening,
               icon: const Icon(Icons.mic_none),
               selectedIcon: const Icon(Icons.mic),
+            ),
+          if (_info != null && _replyVoice.available)
+            IconButton(
+              key: const Key('voice-speak'),
+              tooltip: _replyVoice.enabled
+                  ? 'Sigma answers aloud (tap for text only)'
+                  : 'Sigma answers in text (tap to hear it)',
+              onPressed: _toggleSpokenReplies,
+              isSelected: _replyVoice.enabled,
+              icon: const Icon(Icons.volume_off),
+              selectedIcon: const Icon(Icons.volume_up),
             ),
           IconButton(
             tooltip: AvatarWindow.supported
