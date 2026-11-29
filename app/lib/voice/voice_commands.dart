@@ -70,8 +70,10 @@ class VoiceCommands {
   /// Acts on one utterance. `said` is the text as heard or typed (the interpretation's
   /// normalized form drops the punctuation and possessives a question may need).
   ///
-  /// Commands and taught phrases come first, so "what next?" still thinks. Anything else is
-  /// first asked of Sigma's knowledge, and only then read as a guessed goal or observation.
+  /// Commands and taught phrases come first, so "what next?" still thinks. A question is then
+  /// asked of Sigma's knowledge, and only then read as a guessed goal or observation. Only
+  /// questions are asked: the knowledge also describes bare things, and "clean the desk"
+  /// should be a goal, not "A desk is a kind of furniture".
   Future<VoiceReply> handle(Interpretation i, {String? said}) async {
     final intent = i.intent;
     final direct =
@@ -80,7 +82,7 @@ class VoiceCommands {
             i.route == InterpretationRoute.fastPath);
     if (!direct) {
       final question = (said ?? i.normalized).trim();
-      if (question.isNotEmpty) {
+      if (looksLikeQuestion(question)) {
         final answer = await actions.answer(question);
         if (answer != null && answer.isNotEmpty) return VoiceReply(answer);
       }
@@ -192,4 +194,26 @@ String? smallTalk(String normalized) {
         'learn skills, and answer what I know.';
   }
   return null;
+}
+
+const _questionWords = {
+  'what', 'who', 'whom', 'whose', 'where', 'which', 'when', 'why', 'how', //
+  'is', 'are', 'was', 'were', 'can', 'could', 'does', 'do', 'did', 'will', //
+  'add', 'subtract', 'calculate', 'compute', 'tell',
+};
+
+/// Whether `text` asks something (rather than tells Sigma to do something or that something
+/// is so): it ends with a question mark, starts with a question word, or has a number in it
+/// ("47 plus 38").
+bool looksLikeQuestion(String text) {
+  final t = text.trim().toLowerCase();
+  if (t.isEmpty) return false;
+  if (t.endsWith('?') || RegExp(r'\d').hasMatch(t)) return true;
+  final words = t
+      .replaceAll(RegExp(r"[^a-z' ]"), ' ')
+      .split(RegExp(r'\s+'))
+      .where(
+        (w) => w.isNotEmpty && w != 'sigma' && w != 'hey' && w != 'please',
+      );
+  return words.isNotEmpty && _questionWords.contains(words.first);
 }

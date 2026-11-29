@@ -146,8 +146,8 @@ void main() {
     expect(r.text, 'Did you mean…?');
     expect(r.suggestions, [alt]);
     expect(describeIntent(alt), 'backup');
-    // The knowledge was asked first and had no answer; nothing was done.
-    expect(actions.calls, ['ask something']);
+    // "something" is not a question, so the knowledge was not asked; nothing was done.
+    expect(actions.calls, isEmpty);
     final empty = await voice.handle(heard(null, text: ''));
     expect(empty.text, "I didn't catch that.");
   });
@@ -215,12 +215,47 @@ void main() {
         heard(
           intent(IntentKind.setGoal, predicate: 'GoalBackup', value: 1),
           route: InterpretationRoute.inference,
-          text: 'save my stuff',
+          text: 'can you save my stuff',
         ),
-        said: 'save my stuff',
+        said: 'can you save my stuff?',
       );
       expect(r.text, 'OK, I will backup.');
-      expect(actions.calls, ['ask save my stuff', 'goal GoalBackup']);
+      expect(actions.calls, ['ask can you save my stuff?', 'goal GoalBackup']);
+    });
+
+    test('a guessed goal that is not a question is not asked', () async {
+      actions.answers['clean the desk'] = 'A desk is a kind of furniture.';
+      final r = await voice.handle(
+        heard(
+          intent(IntentKind.setGoal, predicate: 'GoalTidyDesk', value: 1),
+          route: InterpretationRoute.inference,
+          text: 'clean the desk',
+        ),
+        said: 'clean the desk',
+      );
+      expect(r.text, 'OK, I will tidy desk.');
+      expect(actions.calls, ['goal GoalTidyDesk']);
+    });
+
+    test('what counts as a question', () {
+      for (final q in [
+        'What is a fork',
+        'can I fill a mug',
+        'Hey Sigma, who is a CS research faculty',
+        'subtract 98 from 125',
+        '47 plus 38',
+        'a dog?',
+      ]) {
+        expect(looksLikeQuestion(q), isTrue, reason: q);
+      }
+      for (final s in [
+        'clean the desk',
+        'back up my files',
+        'the nas is mounted',
+        '',
+      ]) {
+        expect(looksLikeQuestion(s), isFalse, reason: s);
+      }
     });
 
     test('greetings and "who are you" get a reply', () async {

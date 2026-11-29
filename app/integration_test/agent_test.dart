@@ -92,7 +92,7 @@ void main() {
       '47 plus 38 is 85.',
     );
     expect(await answerQuestion(text: 'what is a fork?'), contains('utensil'));
-    expect(await answerQuestion(text: 'Tidy my desk, please'), isNull);
+    expect(await answerQuestion(text: 'what is love?'), isNull);
 
     // Language: what the user says maps onto the agent's own predicates.
     var heard = await interpretUtterance(
