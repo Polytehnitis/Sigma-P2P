@@ -9,7 +9,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 // These functions are ignored because they are not marked as `pub`: `agent`, `err`, `info`, `perform_desktop_actions`, `perform_released`, `provenance`, `status`, `with_desktop`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Agent`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `clone`, `clone`, `eq`, `eq`, `fmt`, `fmt`, `from`, `from`, `from`, `try_from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `eq`, `eq`, `fmt`, `fmt`, `from`, `from`, `from`, `try_from`
 // These functions are ignored (category: IgnoreBecauseExplicitAttribute): `recognition_hint`
 
 /// Opens `<storage_dir>/sigma_memory.redb`, restores skills and joins the swarm.
@@ -132,6 +132,13 @@ Future<Interpretation> interpretUtterance({
   text: text,
   recognitionConfidence: recognitionConfidence,
 );
+
+/// Answers a general question from Sigma's built-in knowledge, on this device: sums and
+/// differences ("what is 47 plus 38?"), everyday things ("what is a fork?", "can I fill a
+/// mug?"), animals and other concepts ("what is a dog?") and the faculty directory ("where
+/// is Brenna Argall's office?"). None when the knowledge has no answer.
+Future<String?> answerQuestion({required String text}) =>
+    RustLib.instance.api.crateApiAgentAnswerQuestion(text: text);
 
 /// Teaches a phrase so it means `intent` from now on, on all of the user's paired devices.
 /// Returns the phrase as it will be matched (normalized).

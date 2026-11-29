@@ -519,7 +519,7 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
           text: text,
           recognitionConfidence: recognitionConfidence,
         );
-        final reply = await _voice.handle(i);
+        final reply = await _voice.handle(i, said: text);
         setState(() {
           _lastUtterance = i.normalized;
           _suggestions = reply.suggestions;
@@ -592,6 +592,9 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
 
   @override
   Future<void> think() => _cycle(const [], const []);
+
+  @override
+  Future<String?> answer(String question) => answerQuestion(text: question);
 
   @override
   Future<void> feedback(double reward) => provideFeedback(reward: reward);

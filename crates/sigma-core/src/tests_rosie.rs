@@ -93,3 +93,13 @@ fn answers_english_questions_about_things() {
     assert_eq!(a("what is 2 plus 2"), "2 plus 2 is 4.");
     assert_eq!(a("where is Brenna Argall"), "BrennaArgall: office location TechRoomM194.");
 }
+
+#[test]
+fn a_property_with_no_words_is_not_an_answer() {
+    let e = engine();
+    assert_eq!(e.answer_text("what is your name"), None);
+    // Command phrases the app handles itself are not questions for the knowledge.
+    for t in ["how are you", "what are you doing", "what next", "back up my files", "is the nas mounted?"] {
+        assert_eq!(e.answer_text(t), None, "{t}");
+    }
+}

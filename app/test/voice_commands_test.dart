@@ -37,6 +37,14 @@ class FakeActions implements VoiceActions {
   Future<void> teach() async => calls.add('teach');
   @override
   String explain() => 'explaining';
+
+  /// What the built-in knowledge would answer, by question.
+  final answers = <String, String>{};
+  @override
+  Future<String?> answer(String question) async {
+    calls.add('ask $question');
+    return answers[question];
+  }
 }
 
 SpokenIntent intent(IntentKind kind, {String? predicate, int value = 0}) =>
@@ -47,11 +55,14 @@ Interpretation heard(
   double confidence = 0.9,
   String text = 'something',
   List<ScoredIntent> alternatives = const [],
+  InterpretationRoute? route,
 }) => Interpretation(
   normalized: text,
   intent: i,
   confidence: confidence,
-  route: i == null ? InterpretationRoute.noMatch : InterpretationRoute.fastPath,
+  route:
+      route ??
+      (i == null ? InterpretationRoute.noMatch : InterpretationRoute.fastPath),
   alternatives: alternatives,
 );
 
@@ -135,6 +146,7 @@ void main() {
     expect(r.text, 'Did you mean…?');
     expect(r.suggestions, [alt]);
     expect(describeIntent(alt), 'backup');
+    // "something" is not a question, so the knowledge was not asked; nothing was done.
     expect(actions.calls, isEmpty);
     final empty = await voice.handle(heard(null, text: ''));
     expect(empty.text, "I didn't catch that.");
@@ -161,5 +173,101 @@ void main() {
     // A partial download is not a model.
     File('${store.file.path}.part').writeAsStringSync('half');
     expect(store.installed, isFalse);
+  });
+
+  group('general questions', () {
+    test('are answered from the knowledge, as said', () async {
+      actions.answers['What is 47 plus 38?'] = '47 plus 38 is 85.';
+      final r = await voice.handle(
+        heard(null, text: 'what is 47 plus 38'),
+        said: 'What is 47 plus 38?',
+      );
+      expect(r.text, '47 plus 38 is 85.');
+      expect(actions.calls, ['ask What is 47 plus 38?']);
+    });
+
+    test('commands come first: "what next?" thinks, without asking', () async {
+      actions.answers['what next?'] = 'Next is a concept.';
+      final r = await voice.handle(
+        heard(intent(IntentKind.think), text: 'what next'),
+        said: 'what next?',
+      );
+      expect(r.text, 'Let me think.');
+      expect(actions.calls, ['think']);
+    });
+
+    test('a guessed reading gives way to an answer', () async {
+      actions.answers['can I fill a mug?'] = 'Yes, a mug is fillable.';
+      final r = await voice.handle(
+        heard(
+          intent(IntentKind.observe, predicate: 'SubgoalFill', value: 1),
+          route: InterpretationRoute.inference,
+          text: 'can i fill a mug',
+        ),
+        said: 'can I fill a mug?',
+      );
+      expect(r.text, 'Yes, a mug is fillable.');
+      expect(actions.calls, ['ask can I fill a mug?']);
+    });
+
+    test('a guessed reading stands when the knowledge has no answer', () async {
+      final r = await voice.handle(
+        heard(
+          intent(IntentKind.setGoal, predicate: 'GoalBackup', value: 1),
+          route: InterpretationRoute.inference,
+          text: 'can you save my stuff',
+        ),
+        said: 'can you save my stuff?',
+      );
+      expect(r.text, 'OK, I will backup.');
+      expect(actions.calls, ['ask can you save my stuff?', 'goal GoalBackup']);
+    });
+
+    test('a guessed goal that is not a question is not asked', () async {
+      actions.answers['clean the desk'] = 'A desk is a kind of furniture.';
+      final r = await voice.handle(
+        heard(
+          intent(IntentKind.setGoal, predicate: 'GoalTidyDesk', value: 1),
+          route: InterpretationRoute.inference,
+          text: 'clean the desk',
+        ),
+        said: 'clean the desk',
+      );
+      expect(r.text, 'OK, I will tidy desk.');
+      expect(actions.calls, ['goal GoalTidyDesk']);
+    });
+
+    test('what counts as a question', () {
+      for (final q in [
+        'What is a fork',
+        'can I fill a mug',
+        'Hey Sigma, who is a CS research faculty',
+        'subtract 98 from 125',
+        '47 plus 38',
+        'a dog?',
+      ]) {
+        expect(looksLikeQuestion(q), isTrue, reason: q);
+      }
+      for (final s in [
+        'clean the desk',
+        'back up my files',
+        'the nas is mounted',
+        '',
+      ]) {
+        expect(looksLikeQuestion(s), isFalse, reason: s);
+      }
+    });
+
+    test('greetings and "who are you" get a reply', () async {
+      final hi = await voice.handle(heard(null, text: 'hello sigma'));
+      expect(hi.text, startsWith('Hello!'));
+      final who = await voice.handle(heard(null, text: 'who are you'));
+      expect(who.text, startsWith("I'm Sigma"));
+    });
+
+    test('nothing known is still not understood', () async {
+      final r = await voice.handle(heard(null, text: 'what is love'));
+      expect(r.text, contains("don't understand"));
+    });
   });
 }
