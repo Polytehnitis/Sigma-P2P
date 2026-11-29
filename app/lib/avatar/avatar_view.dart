@@ -26,6 +26,9 @@ class SigmaAvatar extends StatefulWidget {
     this.alwaysShowControls = false,
     this.onListen,
     this.listening = false,
+    this.speaking = false,
+    this.speakReplies,
+    this.onSpeakRepliesChanged,
     this.onStopDesktop,
   });
 
@@ -50,6 +53,13 @@ class SigmaAvatar extends StatefulWidget {
 
   /// Sigma is listening: the mic button lights up and the character looks at the user.
   final bool listening;
+
+  /// Sigma is saying a reply aloud: the mouth moves as it talks.
+  final bool speaking;
+
+  /// Whether replies are spoken (null hides the menu item, e.g. no voice on this device).
+  final bool? speakReplies;
+  final ValueChanged<bool>? onSpeakRepliesChanged;
 
   /// Set while Sigma may use the mouse and keyboard: a Stop button is always shown.
   final VoidCallback? onStopDesktop;
@@ -128,6 +138,26 @@ class _SigmaAvatarState extends State<SigmaAvatar>
     return e > 0.6 ? -b.abs() * height : b * height * 0.5;
   }
 
+  /// While Sigma speaks, the mouth opens and closes at a syllable-like pace, not quite
+  /// regularly, on top of the eased pose (easing would smooth the flapping away).
+  AvatarPose _talking(AvatarPose p) {
+    if (!widget.speaking) return p;
+    final talk =
+        0.15 + 0.4 * (0.5 + 0.5 * math.sin(_t * 17) * math.sin(_t * 5.3));
+    return AvatarPose(
+      mouthCurve: p.mouthCurve,
+      mouthOpen: math.max(p.mouthOpen, talk),
+      browRaise: p.browRaise,
+      browWorry: p.browWorry,
+      eyeOpen: p.eyeOpen,
+      eyeSmile: p.eyeSmile,
+      leftArm: p.leftArm,
+      rightArm: p.rightArm,
+      blush: p.blush,
+      antennaDroop: p.antennaDroop,
+    );
+  }
+
   double get _blink {
     if (widget.mood.expression == Expression.asleep) return 0;
     final phase = _t % 3.7;
@@ -167,6 +197,12 @@ class _SigmaAvatarState extends State<SigmaAvatar>
             checked: widget.autoThink!,
             child: const Text('Think on my own'),
           ),
+        if (widget.speakReplies != null)
+          CheckedPopupMenuItem(
+            value: 'speak',
+            checked: widget.speakReplies!,
+            child: const Text('Answer aloud'),
+          ),
         if (widget.onOpen != null)
           const PopupMenuItem(value: 'open', child: Text('Open Sigma')),
       ],
@@ -186,6 +222,8 @@ class _SigmaAvatarState extends State<SigmaAvatar>
         widget.onTeach?.call();
       case 'auto':
         widget.onAutoThinkChanged?.call(!widget.autoThink!);
+      case 'speak':
+        widget.onSpeakRepliesChanged?.call(!widget.speakReplies!);
       case 'open':
         widget.onOpen?.call();
     }
@@ -232,7 +270,7 @@ class _SigmaAvatarState extends State<SigmaAvatar>
               child: CustomPaint(
                 size: const Size(180, 216),
                 painter: AvatarPainter(
-                  pose: _pose,
+                  pose: _talking(_pose),
                   gaze: _gaze,
                   glow: m.glow,
                   bob: _bob,
