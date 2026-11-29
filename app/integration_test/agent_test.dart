@@ -86,6 +86,14 @@ void main() {
     expect(req.token, isNot(step.awaitingConfirmation!.token));
     await setActionRules(rules: const []);
 
+    // General questions are answered from the built-in knowledge, on this device.
+    expect(
+      await answerQuestion(text: 'What is 47 plus 38?'),
+      '47 plus 38 is 85.',
+    );
+    expect(await answerQuestion(text: 'what is a fork?'), contains('utensil'));
+    expect(await answerQuestion(text: 'Tidy my desk, please'), isNull);
+
     // Language: what the user says maps onto the agent's own predicates.
     var heard = await interpretUtterance(
       text: 'Tidy my desk, please',

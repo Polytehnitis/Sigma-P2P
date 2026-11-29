@@ -763,6 +763,16 @@ pub fn interpret_utterance(text: String, recognition_confidence: f32) -> Result<
     })
 }
 
+/// Answers a general question from Sigma's built-in knowledge, on this device: sums and
+/// differences ("what is 47 plus 38?"), everyday things ("what is a fork?", "can I fill a
+/// mug?"), animals and other concepts ("what is a dog?") and the faculty directory ("where
+/// is Brenna Argall's office?"). None when the knowledge has no answer.
+pub fn answer_question(text: String) -> Result<Option<String>> {
+    let a = agent()?;
+    let answer = a.engine.lock().unwrap().answer_text(&text);
+    Ok(answer)
+}
+
 /// What the speech recognizer should lean towards (see `language::recognition_hint`). Works
 /// before the agent starts too, with the command words only.
 #[flutter_rust_bridge::frb(ignore)]

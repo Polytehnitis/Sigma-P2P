@@ -306,6 +306,10 @@ impl SigmaEngine {
                     .filter_map(|(h, _)| props.graph.get(h).and_then(|a| a.get("word")).and_then(|w| w.iter().next()))
                     .map(String::as_str)
                     .collect();
+                // "what is your name?" names a property ("name") with no words: not an answer.
+                if ws.is_empty() {
+                    return None;
+                }
                 return Some(format!("The {n} words I know: {}.", ws.join(", ")));
             }
         }

@@ -22,6 +22,10 @@ abstract class VoiceActions {
   /// A sentence on what Sigma is doing and why.
   String explain();
 
+  /// The answer to a general question from Sigma's built-in knowledge ("what is 47 plus
+  /// 38?", "what is a fork?"), or null when it has none.
+  Future<String?> answer(String question);
+
   /// The action waiting for the user's confirmation, if any.
   String? get pendingAction;
 
@@ -63,8 +67,27 @@ class VoiceCommands {
   VoiceCommands(this.actions);
   final VoiceActions actions;
 
-  Future<VoiceReply> handle(Interpretation i) async {
+  /// Acts on one utterance. `said` is the text as heard or typed (the interpretation's
+  /// normalized form drops the punctuation and possessives a question may need).
+  ///
+  /// Commands and taught phrases come first, so "what next?" still thinks. Anything else is
+  /// first asked of Sigma's knowledge, and only then read as a guessed goal or observation.
+  Future<VoiceReply> handle(Interpretation i, {String? said}) async {
     final intent = i.intent;
+    final direct =
+        intent != null &&
+        (i.route == InterpretationRoute.taught ||
+            i.route == InterpretationRoute.fastPath);
+    if (!direct) {
+      final question = (said ?? i.normalized).trim();
+      if (question.isNotEmpty) {
+        final answer = await actions.answer(question);
+        if (answer != null && answer.isNotEmpty) return VoiceReply(answer);
+      }
+      if (intent == null) {
+        if (smallTalk(i.normalized) case final reply?) return VoiceReply(reply);
+      }
+    }
     if (intent == null) {
       final options = [for (final a in i.alternatives) a.intent];
       return VoiceReply(
@@ -131,4 +154,42 @@ class VoiceCommands {
         return VoiceReply(actions.explain());
     }
   }
+}
+
+/// Replies to greetings and questions about Sigma itself, which are not commands or
+/// knowledge. Null for anything else.
+String? smallTalk(String normalized) {
+  final words = normalized
+      .toLowerCase()
+      .replaceAll(RegExp(r"[^a-z' ]"), ' ')
+      .split(RegExp(r'\s+'))
+      .where((w) => w.isNotEmpty && w != 'sigma')
+      .join(' ');
+  const greetings = {
+    'hi',
+    'hello',
+    'hey',
+    'hi there',
+    'hello there',
+    'hey there',
+    'good morning',
+    'good afternoon',
+    'good evening',
+  };
+  if (greetings.contains(words)) {
+    return 'Hello! Ask me something, like what is a fork, '
+        'or tell me what to do.';
+  }
+  const identity = {
+    'who are you',
+    'what are you',
+    'what is your name',
+    'what your name',
+    'your name',
+  };
+  if (identity.contains(words)) {
+    return "I'm Sigma, your cognitive agent. I run on your own devices, "
+        'learn skills, and answer what I know.';
+  }
+  return null;
 }
