@@ -11,11 +11,13 @@
 
 pub mod actions;
 pub mod appraisal;
+pub mod console;
 pub mod crypto;
 pub mod decision;
 pub mod demos;
 pub mod desktop;
 mod exact;
+pub mod explain;
 pub mod field;
 pub mod files;
 pub mod generalize;
@@ -1803,6 +1805,8 @@ mod tests;
 mod tests_actions;
 #[cfg(test)]
 mod tests_affine;
+#[cfg(test)]
+mod tests_console;
 #[cfg(test)]
 mod tests_continuous;
 #[cfg(test)]
