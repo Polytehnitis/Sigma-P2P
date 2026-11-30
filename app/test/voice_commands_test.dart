@@ -69,6 +69,9 @@ Interpretation heard(
   String text = 'something',
   List<ScoredIntent> alternatives = const [],
   InterpretationRoute? route,
+  List<SpokenIntent> then = const [],
+  String? question,
+  String? followUp,
 }) => Interpretation(
   normalized: text,
   intent: i,
@@ -77,6 +80,9 @@ Interpretation heard(
       route ??
       (i == null ? InterpretationRoute.noMatch : InterpretationRoute.fastPath),
   alternatives: alternatives,
+  then: then,
+  question: question,
+  followUp: followUp,
 );
 
 void main() {
@@ -84,7 +90,47 @@ void main() {
   late VoiceCommands voice;
   setUp(() {
     actions = FakeActions();
-    voice = VoiceCommands(actions);
+    voice = VoiceCommands(actions, stepPause: Duration.zero);
+  });
+
+  test('several commands said at once run in order', () async {
+    final r = await voice.handle(
+      heard(
+        intent(
+          IntentKind.setGoal,
+          predicate: 'desktop.open(notepad)',
+          value: 1,
+        ),
+        then: [
+          intent(
+            IntentKind.setGoal,
+            predicate: 'desktop.type(hello)',
+            value: 1,
+          ),
+        ],
+      ),
+    );
+    expect(actions.calls, [
+      'goal desktop.open(notepad)',
+      'goal desktop.type(hello)',
+    ]);
+    expect(r.text, contains('open(notepad)'));
+    expect(r.text, contains('type(hello)'));
+  });
+
+  test('a command missing its object is asked about, once', () async {
+    final r = await voice.handle(
+      heard(
+        null,
+        text: 'open',
+        question: 'What should I open?',
+        followUp: 'open',
+      ),
+    );
+    expect(r.text, 'What should I open?');
+    expect(actions.calls, isEmpty);
+    expect(voice.takeFollowUp(), 'open');
+    expect(voice.takeFollowUp(), isNull);
   });
 
   test('a spoken goal is pushed', () async {
