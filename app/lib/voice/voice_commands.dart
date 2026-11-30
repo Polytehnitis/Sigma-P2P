@@ -239,7 +239,8 @@ String? smallTalk(String normalized) {
 const _questionWords = {
   'what', 'who', 'whom', 'whose', 'where', 'which', 'when', 'why', 'how', //
   'is', 'are', 'was', 'were', 'can', 'could', 'does', 'do', 'did', 'will', //
-  'add', 'subtract', 'calculate', 'compute', 'tell',
+  'add', 'subtract', 'calculate', 'compute', 'tell', //
+  'list', 'show', 'read', // "list my Documents folder", "read the folder names"
 };
 
 /// Whether `text` asks something (rather than tells Sigma to do something or that something

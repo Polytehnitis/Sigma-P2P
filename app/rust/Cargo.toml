@@ -16,6 +16,8 @@ sigma-voice.workspace = true
 flutter_rust_bridge = "=2.13.0"
 tokio.workspace = true
 anyhow.workspace = true
+# Where the user's Desktop and Documents really are (on Windows, maybe inside OneDrive).
+dirs = "6"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }
