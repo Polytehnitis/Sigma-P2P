@@ -53,6 +53,7 @@ pub mod parametric;
 pub mod parse;
 pub mod particles;
 pub mod plm;
+pub mod procedures;
 pub mod program;
 pub mod rosie;
 pub mod routines;
@@ -1975,6 +1976,8 @@ mod tests_owl;
 mod tests_parse;
 #[cfg(test)]
 mod tests_particles;
+#[cfg(test)]
+mod tests_procedures;
 #[cfg(test)]
 mod tests_rl;
 #[cfg(test)]

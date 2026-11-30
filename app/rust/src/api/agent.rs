@@ -16,16 +16,16 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::runtime::Runtime;
 
-struct Agent {
+pub(crate) struct Agent {
     rt: Runtime,
-    store: Arc<FactorStore>,
+    pub(crate) store: Arc<FactorStore>,
     identity: NodeIdentity,
-    engine: Arc<Mutex<SigmaEngine>>,
+    pub(crate) engine: Arc<Mutex<SigmaEngine>>,
     node: Arc<SkillMeshNode>,
     /// Holds the token of the action awaiting the user's confirmation.
     gate: Mutex<ConfirmationGate>,
     /// Phrases the user taught, this device's and synced ones.
-    phrases: Arc<Mutex<language::PhraseBook>>,
+    pub(crate) phrases: Arc<Mutex<language::PhraseBook>>,
     /// Keyboard, mouse and screen; created when the user first turns one of them on.
     desktop: Mutex<Option<DesktopControl>>,
     /// Stops desktop control without waiting for `desktop` (which an action may hold).
@@ -41,11 +41,11 @@ struct Agent {
 
 static AGENT: OnceLock<Agent> = OnceLock::new();
 
-fn agent() -> Result<&'static Agent> {
+pub(crate) fn agent() -> Result<&'static Agent> {
     AGENT.get().ok_or_else(|| anyhow!("call init_agent first"))
 }
 
-fn err(e: impl std::fmt::Display) -> anyhow::Error {
+pub(crate) fn err(e: impl std::fmt::Display) -> anyhow::Error {
     anyhow!("{e}")
 }
 
@@ -167,6 +167,9 @@ pub struct CognitiveStep {
     /// Routines ("when X, do Y") that fired on this step's observations, as they were said.
     /// Their goals were pushed.
     pub routines_fired: Vec<String>,
+    /// Sigma noticed the user giving the same commands again and again and learned them as
+    /// a skill on its own: what to tell the user (see `skills`).
+    pub skill_notice: Option<String>,
 }
 
 /// One desktop or file action the actuator performed or refused.
@@ -391,6 +394,8 @@ pub fn run_cognitive_step(evidence: Vec<Evidence>, active_goals: Vec<String>) ->
         for action in &requested {
             engine.take_requested_action(action.trim()).map_err(err)?;
         }
+        // The user's own commands, so Sigma can notice ones they keep repeating.
+        let skill_notice = super::skills::note_user_commands(&requested);
         // A learned chunk is kept and follows the user to their paired devices. A variablized
         // one names none of the user's own things, so it is offered to the swarm too; a ground
         // one describes the user's own situations and is not.
@@ -407,9 +412,9 @@ pub fn run_cognitive_step(evidence: Vec<Evidence>, active_goals: Vec<String>) ->
         // A fresh single-use token per step; the previous step's prompt is superseded.
         gate.revoke();
         let confirmation = gate.issue(&engine).map(|(p, token)| ConfirmationRequest { action: p.action, token });
-        (out, confirmation, engine.take_motor_commands(), engine.undo_stack())
+        (out, confirmation, engine.take_motor_commands(), engine.undo_stack(), skill_notice)
     };
-    let (out, awaiting_confirmation, motor_commands, undo_stack) = out;
+    let (out, awaiting_confirmation, motor_commands, undo_stack, skill_notice) = out;
     // Engine lock released: Stop and other calls stay responsive while the actions run.
     desktop_events.extend(perform_actions(a, &motor_commands));
     if let Some(impasse) = out.impasse.clone() {
@@ -448,6 +453,7 @@ pub fn run_cognitive_step(evidence: Vec<Evidence>, active_goals: Vec<String>) ->
         desktop_events,
         desktop: status(a),
         routines_fired,
+        skill_notice,
     })
 }
 
@@ -525,6 +531,11 @@ fn status(a: &Agent) -> DesktopStatus {
     }
 }
 
+/// Whether the user lets Sigma use the keyboard and mouse now.
+pub(crate) fn desktop_control_on() -> bool {
+    agent().is_ok_and(|a| a.desktop.lock().unwrap().as_ref().is_some_and(DesktopControl::control_enabled))
+}
+
 /// Whether this device's keyboard and mouse can be handed to Sigma at all.
 #[flutter_rust_bridge::frb(sync)]
 pub fn desktop_control_supported() -> bool {
@@ -585,6 +596,8 @@ pub fn set_screen_perception(enabled: bool) -> Result<DesktopStatus> {
 /// for confirmation. Works while an action is running: typing stops within a few characters.
 pub fn stop_desktop_control() -> Result<DesktopStatus> {
     let a = agent()?;
+    // Stop also stops Sigma watching the user for a lesson.
+    super::skills::stop_watching();
     if let Some(switch) = a.desktop_stop.lock().unwrap().as_ref() {
         switch.stop();
     }

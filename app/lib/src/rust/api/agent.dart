@@ -7,7 +7,7 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `agent`, `err`, `info`, `load_plan`, `ontology_info`, `perform_actions`, `perform_file_action`, `perform_released`, `provenance`, `status`, `tell_one`, `with_desktop`
+// These functions are ignored because they are not marked as `pub`: `agent`, `desktop_control_on`, `err`, `info`, `load_plan`, `log_web_error`, `look_up`, `ontology_info`, `open_in_browser`, `perform_actions`, `perform_file_action`, `perform_released`, `provenance`, `read_folder`, `screen_items`, `search_web`, `status`, `tell_one`, `with_desktop`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Agent`, `Told`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `eq`, `eq`, `fmt`, `fmt`, `from`, `from`, `from`, `try_from`
 // These functions are ignored (category: IgnoreBecauseExplicitAttribute): `recognition_hint`
@@ -397,6 +397,10 @@ class CognitiveStep {
   /// Their goals were pushed.
   final List<String> routinesFired;
 
+  /// Sigma noticed the user giving the same commands again and again and learned them as
+  /// a skill on its own: what to tell the user (see `skills`).
+  final String? skillNotice;
+
   const CognitiveStep({
     required this.goalStack,
     this.selectedAction,
@@ -412,6 +416,7 @@ class CognitiveStep {
     required this.desktopEvents,
     required this.desktop,
     required this.routinesFired,
+    this.skillNotice,
   });
 
   @override
@@ -429,7 +434,8 @@ class CognitiveStep {
       undoStack.hashCode ^
       desktopEvents.hashCode ^
       desktop.hashCode ^
-      routinesFired.hashCode;
+      routinesFired.hashCode ^
+      skillNotice.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -449,7 +455,8 @@ class CognitiveStep {
           undoStack == other.undoStack &&
           desktopEvents == other.desktopEvents &&
           desktop == other.desktop &&
-          routinesFired == other.routinesFired;
+          routinesFired == other.routinesFired &&
+          skillNotice == other.skillNotice;
 }
 
 class ConfirmationRequest {
