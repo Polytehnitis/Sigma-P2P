@@ -1,6 +1,7 @@
 //! Perception and motor buffers, episodic and semantic memory.
 
 use super::*;
+use crate::memory::{EpisodeQuery, EPISODIC_CAPACITY};
 use crate::tests::{signed, skill_backup, skill_sync};
 use PredicateRole::*;
 
@@ -112,4 +113,76 @@ fn semantic_memory_classifies_and_completes_working_memory() {
     store.restore_engine(&mut restored).unwrap();
     assert_eq!(restored.semantic, engine.semantic);
     assert_eq!(restored.episodic, engine.episodic);
+}
+
+fn lived(memory: &mut EpisodicMemory, steps: &[(&str, &[(&str, usize)])]) {
+    for (action, state) in steps {
+        let state = state.iter().map(|(n, x)| (n.to_string(), *x)).collect();
+        memory.record(vec!["GoalTidy".into()], state, Some(action.to_string()));
+    }
+}
+
+#[test]
+fn deliberate_episodic_queries_exclude_bound_and_step_through_time() {
+    let mut m = EpisodicMemory::default();
+    lived(
+        &mut m,
+        &[
+            ("Wake", &[("Kitchen", 1), ("Lights", 0)]),
+            ("Backup", &[("Kitchen", 1), ("Lights", 1)]),
+            ("Coffee", &[("Kitchen", 1), ("Lights", 1)]),
+            ("Read", &[("Kitchen", 0), ("Lights", 1)]),
+        ],
+    );
+    // A plain cue recalls the newest match; excluding a value rules those episodes down.
+    let q = EpisodeQuery::cue(&[("Kitchen", 1)]);
+    assert_eq!(m.query(&q).unwrap().episode.action.as_deref(), Some("Coffee"));
+    let q = q.excluding("Lights", 1);
+    assert_eq!(m.query(&q).unwrap().episode.action.as_deref(), Some("Wake"));
+    // Time bounds and the action are hard constraints.
+    let q = EpisodeQuery::cue(&[("Lights", 1)]).before(3);
+    assert_eq!(m.query(&q).unwrap().episode.time, 2);
+    assert!(m.query(&EpisodeQuery::cue(&[]).after(4)).is_none());
+    // "What did I do after the backup?": find it, then step forward (and back).
+    let backup = m.query(&EpisodeQuery::default().with_action("Backup")).unwrap().episode;
+    assert_eq!(m.next(backup.time).and_then(|e| e.action.as_deref()), Some("Coffee"));
+    assert_eq!(m.previous(backup.time).and_then(|e| e.action.as_deref()), Some("Wake"));
+    assert!(m.next(4).is_none() && m.previous(1).is_none());
+    assert_eq!(m.at(3).unwrap().action.as_deref(), Some("Coffee"));
+    assert_eq!(m.between(2, 3).count(), 2);
+    let engine = SigmaEngine { episodic: m, ..SigmaEngine::default() };
+    let (done, next) = engine.after_action("Backup").unwrap();
+    assert_eq!((done.time, next.and_then(|e| e.action)), (2, Some("Coffee".into())));
+}
+
+#[test]
+fn episodic_capacity_is_a_device_setting_kept_across_saves_and_syncs() {
+    let mut nas = EpisodicMemory::default();
+    nas.set_capacity(5000);
+    for i in 0..3000 {
+        nas.record(vec![], vec![("Step".into(), i % 2)], None);
+    }
+    assert_eq!(nas.episodes.len(), 3000, "a NAS keeps more than the default");
+    let mut phone = EpisodicMemory::default();
+    assert!(phone.merge(&nas));
+    assert_eq!(phone.episodes.len(), EPISODIC_CAPACITY, "a phone keeps the newest");
+    assert_eq!(phone.episodes.back(), nas.episodes.back());
+
+    // The setting survives a save and a restore, so later saves do not truncate the history.
+    let path = std::env::temp_dir().join(format!("sigma-epcap-{}.redb", rand::random::<u64>()));
+    let store = FactorStore::open(&path).unwrap();
+    let mut engine = SigmaEngine::new();
+    engine.episodic = nas.clone();
+    store.save_memories(&engine).unwrap();
+    store.save_memories(&engine).unwrap();
+    let mut restored = SigmaEngine::new();
+    store.restore_engine(&mut restored).unwrap();
+    assert_eq!((restored.episodic.capacity(), restored.episodic.episodes.len()), (5000, 3000));
+    drop(store);
+    let _ = std::fs::remove_file(path);
+
+    // Lowering the capacity forgets the oldest at once.
+    nas.set_capacity(10);
+    assert_eq!(nas.episodes.len(), 10);
+    assert_eq!(nas.episodes.front().unwrap().time, 2991);
 }
