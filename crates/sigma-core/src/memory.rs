@@ -39,7 +39,7 @@ pub struct EpisodeRecall {
 
 /// Episodes are timestamped with a Lamport clock, so replicas of one memory on several of the
 /// user's devices can be merged (see [`merge`](Self::merge)) and still order sensibly.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EpisodicMemory {
     pub episodes: VecDeque<Episode>,
     clock: u64,
@@ -47,6 +47,78 @@ pub struct EpisodicMemory {
     /// lands on an episode merged in from another device.
     #[serde(skip)]
     last: Option<Vec<u8>>,
+    /// Episodes this replica keeps (a device setting, not part of the memory: see
+    /// [`set_capacity`](Self::set_capacity)).
+    #[serde(skip, default = "default_capacity")]
+    capacity: usize,
+}
+
+fn default_capacity() -> usize {
+    EPISODIC_CAPACITY
+}
+
+impl Default for EpisodicMemory {
+    fn default() -> Self {
+        Self { episodes: VecDeque::new(), clock: 0, last: None, capacity: EPISODIC_CAPACITY }
+    }
+}
+
+/// Most episodes any replica may keep.
+pub const MAX_EPISODIC_CAPACITY: usize = 1 << 20;
+
+/// A deliberate episodic query, as Soar's epmem commands: a cue of values the episode should
+/// hold, values it should not (Soar's negative query), the goals it served, and bounds on when
+/// it happened (`before` and `after` are exclusive Lamport times).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EpisodeQuery {
+    pub goals: Vec<String>,
+    pub cue: Vec<(String, usize)>,
+    pub exclude: Vec<(String, usize)>,
+    /// Only episodes whose action was this one.
+    pub action: Option<String>,
+    /// Only rewarded (`Some(true)`) or unrewarded (`Some(false)`) episodes.
+    pub rewarded: Option<bool>,
+    pub before: Option<u64>,
+    pub after: Option<u64>,
+}
+
+impl EpisodeQuery {
+    pub fn cue(cue: &[(&str, usize)]) -> Self {
+        Self { cue: cue.iter().map(|(n, x)| (n.to_string(), *x)).collect(), ..Self::default() }
+    }
+
+    pub fn excluding(mut self, name: &str, value: usize) -> Self {
+        self.exclude.push((name.into(), value));
+        self
+    }
+
+    pub fn with_goal(mut self, goal: &str) -> Self {
+        self.goals.push(goal.into());
+        self
+    }
+
+    pub fn with_action(mut self, action: &str) -> Self {
+        self.action = Some(action.into());
+        self
+    }
+
+    pub fn before(mut self, time: u64) -> Self {
+        self.before = Some(time);
+        self
+    }
+
+    pub fn after(mut self, time: u64) -> Self {
+        self.after = Some(time);
+        self
+    }
+
+    /// Whether `e` passes the query's hard constraints (time, action, reward).
+    pub fn admits(&self, e: &Episode) -> bool {
+        self.before.is_none_or(|t| e.time < t)
+            && self.after.is_none_or(|t| e.time > t)
+            && self.action.as_ref().is_none_or(|a| e.action.as_ref() == Some(a))
+            && self.rewarded.is_none_or(|r| (e.reward > 0.0) == r)
+    }
 }
 
 impl PartialEq for EpisodicMemory {
@@ -70,8 +142,24 @@ fn preferred(a: Episode, b: Episode) -> Episode {
 }
 
 impl EpisodicMemory {
+    /// Episodes this replica keeps before the oldest is forgotten.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Keeps up to `n` episodes (at least 1, at most [`MAX_EPISODIC_CAPACITY`]): an always-on
+    /// device such as a NAS can keep the whole history while a phone keeps the newest. It is a
+    /// setting of this replica: a merge keeps the newest `capacity` of the union, so replicas
+    /// with the same capacity converge. Lowering it forgets the oldest episodes at once.
+    pub fn set_capacity(&mut self, n: usize) {
+        self.capacity = n.clamp(1, MAX_EPISODIC_CAPACITY);
+        while self.episodes.len() > self.capacity {
+            self.episodes.pop_front();
+        }
+    }
+
     pub fn record(&mut self, goals: Vec<String>, state: Vec<(String, usize)>, action: Option<String>) {
-        if self.episodes.len() == EPISODIC_CAPACITY {
+        while self.episodes.len() >= self.capacity.max(1) {
             self.episodes.pop_front();
         }
         self.clock += 1;
@@ -91,7 +179,7 @@ impl EpisodicMemory {
         }
     }
 
-    /// CRDT join with another replica: the union of both, newest [`EPISODIC_CAPACITY`] kept.
+    /// CRDT join with another replica: the union of both, newest [`capacity`](Self::capacity) kept.
     /// Commutative, associative and idempotent, so devices converge in any sync order.
     /// Returns whether `self` changed.
     pub fn merge(&mut self, other: &EpisodicMemory) -> bool {
@@ -105,13 +193,50 @@ impl EpisodicMemory {
                 }
             }
         }
-        let skip = all.len().saturating_sub(EPISODIC_CAPACITY);
+        let skip = all.len().saturating_sub(self.capacity.max(1));
         let episodes: VecDeque<Episode> = all.into_values().skip(skip).collect();
         let clock = self.clock.max(other.clock);
         let changed = episodes != self.episodes || clock != self.clock;
         self.episodes = episodes;
         self.clock = clock;
         changed
+    }
+
+    /// The episode recorded at Lamport time `time`.
+    pub fn at(&self, time: u64) -> Option<&Episode> {
+        let i = self.episodes.binary_search_by_key(&time, |e| e.time).ok()?;
+        self.episodes.get(i)
+    }
+
+    /// The episode right after the one at `time` (Soar's `next`), if it is still kept.
+    pub fn next(&self, time: u64) -> Option<&Episode> {
+        let i = self.episodes.partition_point(|e| e.time <= time);
+        self.episodes.get(i)
+    }
+
+    /// The episode right before the one at `time` (Soar's `previous`).
+    pub fn previous(&self, time: u64) -> Option<&Episode> {
+        let i = self.episodes.partition_point(|e| e.time < time);
+        i.checked_sub(1).and_then(|i| self.episodes.get(i))
+    }
+
+    /// The episodes from `from` to `to` (inclusive), oldest first.
+    pub fn between(&self, from: u64, to: u64) -> impl Iterator<Item = &Episode> {
+        self.episodes.iter().filter(move |e| (from..=to).contains(&e.time))
+    }
+
+    /// The episode that best answers a deliberate query: the cue's values matched and its
+    /// excluded values absent, under its constraints, with recency as the prior. The same
+    /// Bayesian partial matching as [`recall`](Self::recall), with each excluded value an
+    /// episode holds counting as a mismatch.
+    pub fn query(&self, q: &EpisodeQuery) -> Option<EpisodeRecall> {
+        let exclusion = |e: &Episode| {
+            q.exclude
+                .iter()
+                .map(|(n, x)| if e.state.iter().any(|(m, y)| m == n && y == x) { NOISE } else { 1.0 - NOISE })
+                .product::<f32>()
+        };
+        self.score(&q.goals, &q.cue, |e| if q.admits(e) { exclusion(e) } else { 0.0 })
     }
 
     /// The episode that best explains `cue` (goals plus values), with recency as the prior.
@@ -122,11 +247,22 @@ impl EpisodicMemory {
         cue: &[(String, usize)],
         filter: impl Fn(&Episode) -> bool,
     ) -> Option<EpisodeRecall> {
+        self.score(goals, cue, |e| if filter(e) { 1.0 } else { 0.0 })
+    }
+
+    /// Recall with a per-episode `weight` (0 rules an episode out).
+    fn score(
+        &self,
+        goals: &[String],
+        cue: &[(String, usize)],
+        weight: impl Fn(&Episode) -> f32,
+    ) -> Option<EpisodeRecall> {
         let scores: Vec<f32> = self
             .episodes
             .iter()
             .map(|e| {
-                if !filter(e) {
+                let w = weight(e);
+                if w <= 0.0 {
                     return 0.0;
                 }
                 let age = (self.clock - e.time) as f32;
@@ -136,7 +272,7 @@ impl EpisodicMemory {
                     Some(_) => NOISE,
                     None => 0.5,
                 });
-                goal_match.chain(value_match).product::<f32>() * (-RECENCY * age).exp()
+                w * goal_match.chain(value_match).product::<f32>() * (-RECENCY * age).exp()
             })
             .collect();
         let total: f32 = scores.iter().sum();
@@ -288,5 +424,21 @@ impl SemanticMemory {
             })
             .collect();
         Some(SemanticRecall { categories: post, predicted })
+    }
+}
+
+impl crate::SigmaEngine {
+    /// The deliberate episodic query `q` over the whole stored history (see
+    /// [`EpisodicMemory::query`]).
+    pub fn query_episodes(&self, q: &EpisodeQuery) -> Option<EpisodeRecall> {
+        self.episodic.query(q)
+    }
+
+    /// The newest episode in which `action` was taken, and the one after it: "what did I do
+    /// after the backup?".
+    pub fn after_action(&self, action: &str) -> Option<(Episode, Option<Episode>)> {
+        let done = self.episodic.episodes.iter().rev().find(|e| e.action.as_deref() == Some(action))?.clone();
+        let next = self.episodic.next(done.time).cloned();
+        Some((done, next))
     }
 }
