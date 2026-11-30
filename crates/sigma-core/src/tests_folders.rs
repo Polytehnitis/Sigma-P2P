@@ -10,7 +10,10 @@ fn req(text: &str) -> Option<FolderRequest> {
 #[test]
 fn folder_requests_are_read() {
     let known = |k, only_folders| Some(FolderRequest { place: Place::Known(k), only_folders });
-    assert_eq!(req("Can you read the folder names?"), known(Known::Desktop, true));
+    assert_eq!(
+        req("Can you read the folder names?"),
+        Some(FolderRequest { place: Place::OnScreen, only_folders: true })
+    );
     assert_eq!(req("what folders are on my desktop?"), known(Known::Desktop, true));
     assert_eq!(req("list my documents folder"), known(Known::Documents, false));
     assert_eq!(req("What's in my Downloads?"), known(Known::Downloads, false));
@@ -49,4 +52,27 @@ fn folders_are_described_by_name() {
     assert_eq!(find_named("projects", std::slice::from_ref(&dir)), Some(dir.join("Projects")));
     assert!(describe(&dir.join("missing"), "it", true).is_err());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn screen_requests_are_read_and_said() {
+    use crate::folders::{describe_screen, screen_request};
+    for yes in ["What is on the screen?", "read the screen", "what can you see", "What's in this window?"] {
+        assert!(screen_request(yes), "{yes}");
+    }
+    for no in ["what is a fork", "open notepad", "list my documents folder"] {
+        assert!(!screen_request(no), "{no}");
+    }
+    let items = vec![
+        ("Projects".to_string(), "item".to_string()),
+        ("Save".to_string(), "button".to_string()),
+        ("Projects".to_string(), "item".to_string()),
+        ("Notes".to_string(), "item".to_string()),
+    ];
+    assert_eq!(describe_screen(&items, true), "On the screen I see: Projects, Notes.");
+    assert_eq!(
+        describe_screen(&items, false),
+        "On the screen I see: Projects, Notes. And these controls: Save (button)."
+    );
+    assert_eq!(describe_screen(&[], false), "I don't see anything with a name on the screen.");
 }

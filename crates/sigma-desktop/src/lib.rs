@@ -91,6 +91,17 @@ pub struct Frame {
     pub rgba: Vec<u8>,
 }
 
+/// Something on screen with a name: a desktop icon, a folder in Explorer, a button.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenItem {
+    pub name: String,
+    /// What it is, in plain words: "item" (a folder, file or desktop icon, or a list entry),
+    /// "button", "menu item", "tab", "link", "check box", "option".
+    pub kind: String,
+    /// Where to click it.
+    pub center: (i32, i32),
+}
+
 /// A screen to look at.
 pub trait Screen: Send {
     fn bounds(&mut self) -> Result<Bounds, String>;
@@ -98,6 +109,53 @@ pub trait Screen: Send {
     fn capture(&mut self) -> Result<Frame, String>;
     /// The focused app's name, if the platform tells.
     fn focused_app(&mut self) -> Option<String>;
+    /// The named things on screen: the front window (Sigma's own left out) and the desktop
+    /// icons, front window first.
+    fn items(&mut self) -> Result<Vec<ScreenItem>, String> {
+        Err("I can only read what is on the screen on Windows for now".into())
+    }
+}
+
+/// A name as people say it: Explorer's Quick Access wrappers ("Start of Quick Access -
+/// Desktop (pinned)") and markers dropped.
+pub fn clean_name(name: &str) -> String {
+    let mut n = name.trim();
+    for prefix in ["Start of Quick Access - ", "End of Quick Access - "] {
+        if let Some(rest) = n.strip_prefix(prefix) {
+            n = rest.trim();
+        }
+    }
+    // "5. 3D Model File": a numbered entry.
+    if let Some((num, rest)) = n.split_once(". ") {
+        if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+            n = rest.trim();
+        }
+    }
+    n.strip_suffix("(pinned)").map_or(n, str::trim).to_string()
+}
+
+/// The item called `name` among `items`: the same name (case and a trailing " folder"
+/// ignored), else one whose name starts with it, else one that contains it.
+pub fn find_item<'a>(items: &'a [ScreenItem], name: &str) -> Option<&'a ScreenItem> {
+    let clean = |s: &str| {
+        let s = s.trim().to_lowercase();
+        for kind in [" folder", " icon", " shortcut", " file"] {
+            if let Some(stripped) = s.strip_suffix(kind) {
+                return stripped.trim().to_string();
+            }
+        }
+        s
+    };
+    let want = clean(name);
+    if want.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = items.iter().map(|i| clean(&i.name)).collect();
+    let pick = |f: &dyn Fn(&str) -> bool| names.iter().position(|n| f(n)).map(|k| &items[k]);
+    pick(&|n| n == want)
+        .or_else(|| pick(&|n| n.strip_suffix(".lnk").or(n.strip_suffix(".exe")) == Some(want.as_str())))
+        .or_else(|| pick(&|n| n.starts_with(&want)))
+        .or_else(|| if want.chars().count() >= 3 { pick(&|n| n.contains(&want)) } else { None })
 }
 
 /// Turns desktop control off from anywhere. Clones share one switch.
@@ -221,6 +279,12 @@ impl DesktopControl {
         self.set_perception(false);
     }
 
+    /// The named things on screen (see [`Screen::items`]). Reading names changes nothing, so
+    /// it works with control off: the user asked to be told.
+    pub fn screen_items(&mut self) -> Result<Vec<ScreenItem>, String> {
+        self.screen.items()
+    }
+
     /// Performs `action`. `None` when it is not a desktop action (another actuator's job);
     /// otherwise what was done, in plain words, or why not.
     pub fn execute(&mut self, action: &str) -> Option<Result<String, String>> {
@@ -248,7 +312,7 @@ impl DesktopControl {
                 std::thread::sleep(wait);
             }
         }
-        let result = self.run(action, here);
+        let result = self.run(action, here, bounds);
         self.last_action = Some(Instant::now());
         if let Ok(p) = self.input.cursor() {
             self.placed = Some(p);
@@ -256,7 +320,7 @@ impl DesktopControl {
         result.map(|()| action.describe())
     }
 
-    fn run(&mut self, action: &DesktopAction, here: (i32, i32)) -> Result<(), String> {
+    fn run(&mut self, action: &DesktopAction, here: (i32, i32), bounds: Bounds) -> Result<(), String> {
         let input = &mut self.input;
         match action {
             DesktopAction::MoveTo { x, y } => {
@@ -327,7 +391,28 @@ impl DesktopControl {
                 }
                 result
             }
+            DesktopAction::ClickOn { button, count, name } => {
+                let items = self.screen.items()?;
+                let item = find_item(&items, name).ok_or_else(|| format!("I can't see \"{name}\" on the screen"))?;
+                if !bounds.contains(item.center) {
+                    return Err(format!("\"{}\" is off the screen", item.name));
+                }
+                input.move_to(item.center.0, item.center.1)?;
+                for _ in 0..*count {
+                    input.button(*button, Press::Click)?;
+                }
+                Ok(())
+            }
             DesktopAction::Open(name) => {
+                // Something on screen by that name (a desktop icon, a folder in Explorer)
+                // is double-clicked.
+                if let Some(item) = self.screen.items().ok().and_then(|items| find_item(&items, name).cloned()) {
+                    if bounds.contains(item.center) {
+                        input.move_to(item.center.0, item.center.1)?;
+                        input.button(MouseButton::Left, Press::Click)?;
+                        return input.button(MouseButton::Left, Press::Click);
+                    }
+                }
                 // The system's search: Start on Windows, Spotlight (cmd+space) on macOS, the
                 // activities overview on Linux. Then the name, then Enter on the best match.
                 if cfg!(target_os = "macos") {

@@ -47,6 +47,9 @@ pub enum Place {
     /// A folder by its name ("my Projects folder"), looked for in the home folder, the
     /// desktop and Documents.
     Named(String),
+    /// No place was said ("can you read the folder names?"): what is on screen, where the
+    /// host can read it, else the desktop.
+    OnScreen,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -134,8 +137,59 @@ pub fn folder_request(text: &str) -> Option<FolderRequest> {
         let name = original.map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_string()).unwrap_or(name.into());
         return Some(FolderRequest { place: Place::Named(name), only_folders });
     }
-    // "Can you read the folder names?": the desktop, where folders are seen.
-    Some(FolderRequest { place: Place::Known(Known::Desktop), only_folders })
+    // "Can you read the folder names?": the ones the user is looking at.
+    Some(FolderRequest { place: Place::OnScreen, only_folders })
+}
+
+/// Whether the words ask what is on the screen: "what is on the screen?", "read the
+/// screen", "what can you see?", "what do you see on my screen?".
+pub fn screen_request(text: &str) -> bool {
+    let lower = text.trim().trim_end_matches(['?', '.', '!']).trim().to_lowercase().replace("what's", "what is");
+    let screen = lower.contains("screen") || lower.contains("window");
+    let asks = lower.contains("what is on")
+        || lower.contains("what is in")
+        || lower.starts_with("read")
+        || lower.contains("read the")
+        || lower.contains("read what")
+        || lower.contains("list")
+        || lower.contains("names");
+    (screen && asks)
+        || ["what do you see", "what can you see", "what you see", "can you see anything", "what is in front of you"]
+            .iter()
+            .any(|p| lower.contains(p))
+}
+
+/// Says the named things on screen, `(name, kind)` in screen order: "item" ones (folders,
+/// files, desktop icons) first, then buttons, tabs and the rest. `only_items` keeps the
+/// items alone ("the folder names").
+pub fn describe_screen(items: &[(String, String)], only_items: bool) -> String {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut names = Vec::new();
+    let mut controls = Vec::new();
+    for (name, kind) in items {
+        if !seen.insert((name.to_lowercase(), kind == "item")) {
+            continue;
+        }
+        if kind == "item" {
+            names.push(name.clone());
+        } else if !only_items {
+            controls.push(format!("{name} ({kind})"));
+        }
+    }
+    let list = |v: &[String]| {
+        let more = v.len().saturating_sub(MAX_NAMES);
+        let mut s = v.iter().take(MAX_NAMES).cloned().collect::<Vec<_>>().join(", ");
+        if more > 0 {
+            s.push_str(&format!(" and {more} more"));
+        }
+        s
+    };
+    match (names.is_empty(), controls.is_empty()) {
+        (true, true) => "I don't see anything with a name on the screen.".into(),
+        (false, true) => format!("On the screen I see: {}.", list(&names)),
+        (true, false) => format!("On the screen I see these controls: {}.", list(&controls)),
+        (false, false) => format!("On the screen I see: {}. And these controls: {}.", list(&names), list(&controls)),
+    }
 }
 
 /// Finds a folder by name directly inside one of `roots` (case ignored).

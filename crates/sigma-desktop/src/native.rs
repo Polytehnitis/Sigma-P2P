@@ -133,6 +133,88 @@ mod xcap_screen {
             let windows = xcap::Window::all().ok()?;
             windows.into_iter().find(|w| w.is_focused().unwrap_or(false))?.app_name().ok()
         }
+
+        #[cfg(windows)]
+        fn items(&mut self) -> Result<Vec<crate::ScreenItem>, String> {
+            super::uia::items()
+        }
+    }
+}
+
+/// Windows UI Automation: the names of what is on screen, as screen readers see them.
+#[cfg(windows)]
+mod uia {
+    use crate::ScreenItem;
+    use uiautomation::types::{ControlType, TreeScope};
+    use uiautomation::{UIAutomation, UIElement};
+
+    /// Elements looked at in one window, at most (a huge list stays quick).
+    const MAX_ELEMENTS: usize = 3000;
+    /// Named items returned, at most.
+    const MAX_ITEMS: usize = 400;
+
+    fn err(e: uiautomation::Error) -> String {
+        format!("I can't read the screen: {e}")
+    }
+
+    /// The desktop and its icons ("Program Manager", or the WorkerW that holds them).
+    fn is_desktop(w: &UIElement) -> bool {
+        w.get_classname().is_ok_and(|c| c == "Progman" || c == "WorkerW")
+    }
+
+    fn kind(t: ControlType) -> Option<&'static str> {
+        Some(match t {
+            ControlType::ListItem | ControlType::DataItem | ControlType::TreeItem => "item",
+            ControlType::Button | ControlType::SplitButton => "button",
+            ControlType::MenuItem => "menu item",
+            ControlType::TabItem => "tab",
+            ControlType::Hyperlink => "link",
+            ControlType::CheckBox => "check box",
+            ControlType::RadioButton => "option",
+            _ => return None,
+        })
+    }
+
+    pub(super) fn items() -> Result<Vec<ScreenItem>, String> {
+        // COM may already be set up on this thread in another mode (Flutter's): then use it.
+        let ua = UIAutomation::new().or_else(|_| UIAutomation::new_direct()).map_err(err)?;
+        let root = ua.get_root_element().map_err(err)?;
+        let all = ua.create_true_condition().map_err(err)?;
+        let windows = root.find_all(TreeScope::Children, &all).map_err(err)?;
+        let me = std::process::id();
+        // Top-level windows come front to back: the first one that is not Sigma's own, not
+        // the taskbar and not the desktop is the one the user is looking at.
+        let front = windows.iter().find(|w| {
+            w.get_process_id().ok() != Some(me)
+                && !w.is_offscreen().unwrap_or(true)
+                && !is_desktop(w)
+                && w.get_classname().map_or(true, |c| c != "Shell_TrayWnd" && c != "Shell_SecondaryTrayWnd")
+        });
+        let mut out = Vec::new();
+        for w in front.into_iter().chain(windows.iter().filter(|w| is_desktop(w))) {
+            let Ok(elements) = w.find_all(TreeScope::Descendants, &all) else { continue };
+            for e in elements.iter().take(MAX_ELEMENTS) {
+                let Some(kind) = e.get_control_type().ok().and_then(kind) else { continue };
+                if e.is_offscreen().unwrap_or(true) {
+                    continue;
+                }
+                let name = crate::clean_name(&e.get_name().unwrap_or_default());
+                if name.is_empty() {
+                    continue;
+                }
+                let Ok(r) = e.get_bounding_rectangle() else { continue };
+                // No real place on screen (a box at the very corner): it cannot be clicked.
+                if r.get_width() <= 0 || r.get_height() <= 0 || (r.get_left() <= 0 && r.get_top() <= 0) {
+                    continue;
+                }
+                let center = (r.get_left() + r.get_width() / 2, r.get_top() + r.get_height() / 2);
+                out.push(ScreenItem { name, kind: kind.to_string(), center });
+                if out.len() == MAX_ITEMS {
+                    return Ok(out);
+                }
+            }
+        }
+        Ok(out)
     }
 }
 
