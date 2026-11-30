@@ -184,6 +184,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   TaughtPhrase dco_decode_taught_phrase(dynamic raw);
 
   @protected
+  TellFileReport dco_decode_tell_file_report(dynamic raw);
+
+  @protected
   int dco_decode_u_32(dynamic raw);
 
   @protected
@@ -383,6 +386,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   TaughtPhrase sse_decode_taught_phrase(SseDeserializer deserializer);
+
+  @protected
+  TellFileReport sse_decode_tell_file_report(SseDeserializer deserializer);
 
   @protected
   int sse_decode_u_32(SseDeserializer deserializer);
@@ -629,6 +635,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_taught_phrase(TaughtPhrase self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_tell_file_report(
+    TellFileReport self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_u_32(int self, SseSerializer serializer);

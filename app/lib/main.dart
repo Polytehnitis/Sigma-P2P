@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -734,6 +735,41 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
     return reply;
   }
 
+  /// Reads a text file of facts, rules and routines (as AD-CASPAR's `feed()`).
+  Future<void> _tellFile() => _guard(() async {
+    final file = await FilePicker.pickFile(
+      dialogTitle: 'Tell Sigma what a text file says',
+    );
+    if (file == null) return;
+    final report = await tellFile(contents: await file.readAsBytes());
+    final told = await toldSentences();
+    final routines = await routineSentences();
+    setState(() {
+      _told = told;
+      _routines = routines;
+    });
+    final failed = report.failed.isEmpty
+        ? ''
+        : ' Not understood: ${report.failed.take(3).map((f) => '"$f"').join(', ')}'
+              '${report.failed.length > 3 ? ' and ${report.failed.length - 3} more' : ''}.';
+    _toast(
+      'Read ${file.name}: ${report.told} fact(s) and rule(s), '
+      '${report.routines} routine(s).$failed',
+    );
+  });
+
+  /// Saves what Sigma was told, and what follows from it, as a spreadsheet (CSV).
+  Future<void> _exportTold() => _guard(() async {
+    final csv = await exportTold();
+    final saved = await FilePicker.saveFile(
+      dialogTitle: 'Export what you told Sigma',
+      fileName: 'sigma-told.csv',
+      bytes: Uint8List.fromList(utf8.encode(csv)),
+      mimeType: 'text/csv',
+    );
+    if (saved != null) _toast('Exported ${_told.length} sentence(s)');
+  });
+
   Future<void> _forgetRoutine(String sentence) => _guard(() async {
     await forgetRoutine(sentence: sentence);
     final routines = await routineSentences();
@@ -1145,6 +1181,18 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
                     onPressed: _busy ? null : _importOntology,
                     icon: const Icon(Icons.upload_file),
                     label: const Text('Import OWL file'),
+                  ),
+                  OutlinedButton.icon(
+                    key: const Key('tell-file'),
+                    onPressed: _busy ? null : _tellFile,
+                    icon: const Icon(Icons.description),
+                    label: const Text('Tell from a text file'),
+                  ),
+                  OutlinedButton.icon(
+                    key: const Key('export-told'),
+                    onPressed: _busy || _told.isEmpty ? null : _exportTold,
+                    icon: const Icon(Icons.table_view),
+                    label: const Text('Export to spreadsheet'),
                   ),
                 ],
               ),
