@@ -10,3 +10,6 @@ sigma-net.workspace = true
 tokio.workspace = true
 anyhow.workspace = true
 clap = { version = "4.5", features = ["derive"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+serde_json = "1.0"
