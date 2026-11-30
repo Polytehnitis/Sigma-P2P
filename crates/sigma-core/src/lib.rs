@@ -42,6 +42,7 @@ pub mod memory;
 pub mod mind;
 pub mod neural;
 pub mod opencyc;
+pub mod owl;
 pub mod parametric;
 pub mod parse;
 pub mod particles;
@@ -444,6 +445,11 @@ pub struct SigmaEngine {
     /// Factors of installed knowledge that no stacked goal reaches, left out of message passing
     /// during a decision cycle (see [`SigmaEngine::idle_knowledge_mask`]).
     idle: Option<Vec<bool>>,
+    /// Imported OWL ontologies (see [`owl`]), whose knowledge bases are in `knowledge`.
+    ontologies: Vec<Arc<owl::InstalledOntology>>,
+    /// While a retrieval runs, the factors connected to its knowledge base: the others cannot
+    /// change its result, so they sit out message passing (see [`SigmaEngine::ask`]).
+    scope: std::sync::RwLock<Option<Vec<bool>>>,
 }
 
 impl SigmaEngine {
@@ -1310,7 +1316,46 @@ impl SigmaEngine {
     /// knowledge during a decision cycle.
     pub(crate) fn masked(&self, fi: usize) -> bool {
         let out = |m: &Option<Vec<bool>>| m.as_ref().is_some_and(|mask| mask.get(fi) == Some(&false));
-        out(&self.attended) || out(&self.idle)
+        out(&self.attended) || out(&self.idle) || self.scope.read().is_ok_and(|s| out(&s))
+    }
+
+    /// Every factor connected to variable `start` (memory factors included), as a mask.
+    pub(crate) fn component_mask(&self, start: usize) -> Vec<bool> {
+        let slots = self.slots_by_var();
+        let mut mask = vec![false; self.factors.len()];
+        let mut seen = vec![false; self.vars.len()];
+        let mut queue = vec![start];
+        seen[start] = true;
+        while let Some(v) = queue.pop() {
+            for &(fi, _) in &slots[v] {
+                if std::mem::replace(&mut mask[fi], true) {
+                    continue;
+                }
+                for &u in &self.factors[fi].vars {
+                    if !std::mem::replace(&mut seen[u], true) {
+                        queue.push(u);
+                    }
+                }
+            }
+        }
+        mask
+    }
+
+    /// Runs `f` with message passing limited to the factors in `mask`.
+    pub(crate) fn scoped<R>(&self, mask: Vec<bool>, f: impl FnOnce() -> R) -> R {
+        struct Reset<'a>(&'a std::sync::RwLock<Option<Vec<bool>>>);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut s) = self.0.write() {
+                    *s = None;
+                }
+            }
+        }
+        if let Ok(mut s) = self.scope.write() {
+            *s = Some(mask);
+        }
+        let _reset = Reset(&self.scope);
+        f()
     }
 
     fn satisfied(&self, v: usize) -> bool {
@@ -1456,7 +1501,8 @@ impl SigmaEngine {
         let maximize = self.inference == Inference::MaxProduct;
         let variational = self.inference == Inference::VariationalMessagePassing;
         let ep = self.inference == Inference::ExpectationPropagation;
-        let masked = |fi: usize| self.masked(fi);
+        let masked_factors: Vec<bool> = (0..self.factors.len()).map(|fi| self.masked(fi)).collect();
+        let masked = |fi: usize| masked_factors[fi];
         // Factors that sit out keep their uniform messages and cost nothing.
         let work: usize = (0..self.factors.len())
             .filter(|&fi| !masked(fi))
@@ -1843,6 +1889,8 @@ mod tests_neural;
 mod tests_opencyc;
 #[cfg(test)]
 mod tests_options;
+#[cfg(test)]
+mod tests_owl;
 #[cfg(test)]
 mod tests_parse;
 #[cfg(test)]
