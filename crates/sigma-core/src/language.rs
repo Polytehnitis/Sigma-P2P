@@ -123,7 +123,8 @@ pub fn normalize(text: &str) -> String {
 }
 
 /// Light suffix stripping, enough to tie "mounted", "mounting" and "mounts" to "mount", then
-/// a few synonyms.
+/// a few synonyms. Other words for the same thing are found in WordNet when matching
+/// (see [`Utterance::match_words`]).
 fn stem(word: &str) -> String {
     let base = strip_suffix(word);
     synonym(&base).map_or(base, String::from)
@@ -437,6 +438,17 @@ impl Utterance {
         }
     }
 
+    /// How well some word of the utterance, or two neighbouring words ("turn on"), can mean
+    /// the predicate word `w` in WordNet (see [`crate::wordnet::WordNet::same_meaning`]).
+    /// Stopwords alone never match.
+    fn wordnet_match(&self, w: &str) -> f32 {
+        let wn = crate::wordnet::wordnet();
+        let mut candidates: Vec<String> =
+            self.words.iter().filter(|x| !STOPWORDS.contains(&x.as_str())).cloned().collect();
+        candidates.extend(self.words.windows(2).map(|p| format!("{} {}", p[0], p[1])));
+        candidates.iter().map(|c| wn.same_meaning_any(c, w)).fold(0.0, f32::max)
+    }
+
     /// Words that carry meaning (stopwords, negations and cue words dropped).
     fn content(&self) -> Vec<String> {
         self.words
@@ -456,6 +468,8 @@ impl Utterance {
         let mut flipped = false;
         for w in words {
             let direct = self.stems.iter().map(|s| similarity(s, w)).fold(0.0, f32::max);
+            // Another word for the same thing ("switch on" for "power", "duplicate" for "copy").
+            let direct = if direct < WORD_MATCH { direct.max(self.wordnet_match(w)) } else { direct };
             let un = self
                 .stems
                 .iter()
