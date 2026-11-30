@@ -261,6 +261,36 @@ void main() {
       expect(actions.calls, ['tell Cuba is a hostile nation.']);
     });
 
+    test('a routine or a dated statement is told, not asked', () async {
+      actions.told['When the NAS is mounted, back up my files.'] = 'OK.';
+      final r = await voice.handle(
+        heard(null, text: 'when the nas is mounted back up my files'),
+        said: 'When the NAS is mounted, back up my files.',
+      );
+      expect(r.text, 'OK.');
+      expect(actions.calls, [
+        'tell When the NAS is mounted, back up my files.',
+      ]);
+      actions.calls.clear();
+      // Not a statement after all: then it is asked.
+      actions.answers['What is 47 plus 38.'] = '85.';
+      final a = await voice.handle(
+        heard(null, text: 'what is 47 plus 38'),
+        said: 'What is 47 plus 38.',
+      );
+      expect(a.text, '85.');
+      expect(actions.calls, [
+        'tell What is 47 plus 38.',
+        'ask What is 47 plus 38.',
+      ]);
+      expect(
+        looksLikeStatement('When the door opens, water the plants'),
+        isTrue,
+      );
+      expect(looksLikeStatement('When did Obama become president?'), isFalse);
+      expect(looksLikeStatement('when is the meeting'), isFalse);
+    });
+
     test('a question about it is asked, not told', () async {
       actions.answers['Is Cuba hostile?'] = 'Yes.';
       final r = await voice.handle(

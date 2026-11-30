@@ -53,6 +53,7 @@ pub mod particles;
 pub mod plm;
 pub mod program;
 pub mod rosie;
+pub mod routines;
 pub mod soar_rules;
 pub mod storage;
 pub mod substate;
@@ -478,6 +479,8 @@ pub struct SigmaEngine {
     ontologies: Vec<Arc<owl::InstalledOntology>>,
     /// What the user told Sigma in plain English, and what follows from it (see [`told`]).
     told: told::ToldKb,
+    /// "When X, do Y" routines (see [`routines`]).
+    routines: routines::Routines,
     /// While a retrieval runs, the factors connected to its knowledge base: the others cannot
     /// change its result, so they sit out message passing (see [`SigmaEngine::ask`]).
     scope: std::sync::RwLock<Option<Vec<bool>>>,
@@ -1953,6 +1956,8 @@ mod tests_particles;
 mod tests_rl;
 #[cfg(test)]
 mod tests_rosie;
+#[cfg(test)]
+mod tests_routines;
 #[cfg(test)]
 mod tests_smaller;
 #[cfg(test)]

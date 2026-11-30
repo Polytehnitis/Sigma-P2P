@@ -209,3 +209,31 @@ fn told_sentences_are_stored_in_order_and_synced() {
     assert!(engine.answer_text("Is Colonel West a criminal?").unwrap().starts_with("I don't know"));
     assert!(a.save_told(&"x".repeat(crate::told::MAX_SENTENCE + 1)).is_err());
 }
+
+#[test]
+fn sentences_from_a_file_and_a_spreadsheet_back() {
+    use crate::told::split_sentences;
+    let text = "# AD-CASPAR's west25\nColonel West is American. Cuba is a hostile nation.\n\nmissiles are weapons\nMr. West sells missiles to Cuba; the end\n";
+    assert_eq!(
+        split_sentences(text),
+        [
+            "Colonel West is American.",
+            "Cuba is a hostile nation.",
+            "missiles are weapons",
+            "Mr. West sells missiles to Cuba; the end"
+        ]
+    );
+    let kb = kb(WEST);
+    let csv = kb.to_csv();
+    let rows: Vec<&str> = csv.trim_end().split("\r\n").collect();
+    assert!(rows[0].ends_with("kind,sentence,logic"));
+    assert_eq!(rows.len(), 1 + WEST.len() + 2, "two derived facts: {csv}");
+    assert!(rows[2].starts_with("fact,Cuba is a hostile nation,nation(cuba) ∧ hostile(cuba)"));
+    assert!(rows[5].starts_with(
+        "rule,\"When an American sells weapons to a hostile nation, that American is a criminal\",\"american(?1)"
+    ));
+    assert!(
+        rows.iter().any(|r| r.starts_with("derived,\"from: When an American") && r.ends_with("criminal(colonel west)")),
+        "{csv}"
+    );
+}

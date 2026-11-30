@@ -292,43 +292,72 @@ impl FactorStore {
     /// Keeps a sentence the user told Sigma (see [`crate::told`]). It is a register, so it
     /// reaches the user's paired devices and nowhere else.
     pub fn save_told(&self, sentence: &str) -> StoreResult<()> {
-        let sentence = sentence.trim();
-        if sentence.is_empty() || sentence.chars().count() > crate::told::MAX_SENTENCE {
-            return Err("sentence is empty or too long".into());
-        }
-        let value = postcard::to_allocvec(&sentence.to_string())?;
-        self.write(|tx| stamp(tx, &keys::told(sentence), Some(value)))
+        self.save_sentence(&keys::told(sentence), sentence, crate::told::MAX_SENTENCE)
     }
 
     /// Forgets a told sentence, on all of the user's paired devices. Returns whether it was
     /// kept.
     pub fn delete_told(&self, sentence: &str) -> StoreResult<bool> {
-        let key = keys::told(sentence);
-        let state = self.export_sync_state()?;
-        if state.registers.get(&key).is_none_or(|r| r.value.is_none()) {
-            return Ok(false);
-        }
-        self.write(|tx| stamp(tx, &key, None))?;
-        Ok(true)
+        self.delete_sentence(&keys::told(sentence))
     }
 
     /// Every told sentence, this device's and those synced from paired devices, in the order
     /// they were told. Malformed or oversized ones are skipped.
     pub fn load_told(&self) -> StoreResult<Vec<String>> {
+        self.load_sentences(keys::TOLD, crate::told::MAX_SENTENCE, crate::told::MAX_TOLD)
+    }
+
+    /// Keeps a "when X, do Y" routine (see [`crate::routines`]), as its sentence. It is a
+    /// register, so it reaches the user's paired devices and nowhere else.
+    pub fn save_routine(&self, sentence: &str) -> StoreResult<()> {
+        self.save_sentence(&keys::routine(sentence), sentence, crate::routines::MAX_ROUTINE)
+    }
+
+    /// Forgets a routine, on all of the user's paired devices. Returns whether it was kept.
+    pub fn delete_routine(&self, sentence: &str) -> StoreResult<bool> {
+        self.delete_sentence(&keys::routine(sentence))
+    }
+
+    /// Every routine sentence, this device's and those synced from paired devices, oldest
+    /// first.
+    pub fn load_routines(&self) -> StoreResult<Vec<String>> {
+        self.load_sentences(keys::ROUTINE, crate::routines::MAX_ROUTINE, crate::routines::MAX_ROUTINES)
+    }
+
+    fn save_sentence(&self, key: &str, sentence: &str, max: usize) -> StoreResult<()> {
+        let sentence = sentence.trim();
+        if sentence.is_empty() || sentence.chars().count() > max {
+            return Err("sentence is empty or too long".into());
+        }
+        let value = postcard::to_allocvec(&sentence.to_string())?;
+        self.write(|tx| stamp(tx, key, Some(value)))
+    }
+
+    fn delete_sentence(&self, key: &str) -> StoreResult<bool> {
         let state = self.export_sync_state()?;
-        let mut told: Vec<(u64, String)> = Vec::new();
-        for (key, register) in state.registers.range(keys::TOLD.to_string()..) {
-            let Some(normalized) = key.strip_prefix(keys::TOLD) else { break };
+        if state.registers.get(key).is_none_or(|r| r.value.is_none()) {
+            return Ok(false);
+        }
+        self.write(|tx| stamp(tx, key, None))?;
+        Ok(true)
+    }
+
+    /// Sentences kept under `prefix` (keyed by their normalized text), oldest first.
+    fn load_sentences(&self, prefix: &str, max_len: usize, max: usize) -> StoreResult<Vec<String>> {
+        let state = self.export_sync_state()?;
+        let mut out: Vec<(u64, String)> = Vec::new();
+        for (key, register) in state.registers.range(prefix.to_string()..) {
+            let Some(normalized) = key.strip_prefix(prefix) else { break };
             let sentence = register.value.as_deref().and_then(|v| postcard::from_bytes::<String>(v).ok());
             if let Some(s) = sentence {
-                if s.chars().count() <= crate::told::MAX_SENTENCE && crate::language::normalize(&s) == normalized {
-                    told.push((register.stamp.clock, s));
+                if s.chars().count() <= max_len && crate::language::normalize(&s) == normalized {
+                    out.push((register.stamp.clock, s));
                 }
             }
         }
-        told.sort();
-        told.truncate(crate::told::MAX_TOLD);
-        Ok(told.into_iter().map(|(_, s)| s).collect())
+        out.sort();
+        out.truncate(max);
+        Ok(out.into_iter().map(|(_, s)| s).collect())
     }
 
     /// Keeps an imported ontology (see [`crate::owl`]), replacing one of the same name. It is a
@@ -445,6 +474,7 @@ impl FactorStore {
         let mut compiled = Vec::new();
         // A paired device told (or forgot) something: everything told is read again, in order.
         let mut told = false;
+        let mut routines = false;
         for key in &report.changed {
             if let Some(name) = key.strip_prefix(keys::SKILL) {
                 match self.load_skill(name)? {
@@ -477,6 +507,8 @@ impl FactorStore {
                 }
             } else if key.starts_with(keys::TOLD) {
                 told = true;
+            } else if key.starts_with(keys::ROUTINE) {
+                routines = true;
             } else if key == keys::GOALS {
                 engine.goal_stack = self.load_goal_stack()?;
             } else if key == keys::PREFERENCES {
@@ -515,6 +547,9 @@ impl FactorStore {
         }
         if told {
             engine.load_told(&self.load_told()?);
+        }
+        if routines {
+            engine.load_routines(&self.load_routines()?, &self.load_phrases()?);
         }
         Ok(compiled)
     }
