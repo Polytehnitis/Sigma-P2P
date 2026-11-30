@@ -143,6 +143,46 @@ mod xcap_screen {
         fn close_window(&mut self, name: Option<&str>) -> Result<String, String> {
             super::uia::close_window(name)
         }
+
+        #[cfg(windows)]
+        fn windows(&mut self) -> Result<Vec<crate::WindowInfo>, String> {
+            super::uia::windows()
+        }
+
+        #[cfg(windows)]
+        fn invoke(&mut self, name: &str) -> Result<String, String> {
+            super::uia::invoke(name)
+        }
+
+        #[cfg(target_os = "macos")]
+        fn windows(&mut self) -> Result<Vec<crate::WindowInfo>, String> {
+            // System furniture that comes and goes on its own is not a window the user opened.
+            const SYSTEM: [&str; 7] = [
+                "Dock",
+                "Window Server",
+                "Control Center",
+                "Spotlight",
+                "SystemUIServer",
+                "Notification Center",
+                "TextInputMenuAgent",
+            ];
+            let me = std::process::id();
+            let mut out = Vec::new();
+            for w in xcap::Window::all().map_err(|e| e.to_string())? {
+                let app = w.app_name().unwrap_or_default();
+                if w.pid().ok() == Some(me) || SYSTEM.contains(&app.as_str()) {
+                    continue;
+                }
+                let Ok(id) = w.id() else { continue };
+                let info = crate::WindowInfo { id: id.into(), title: w.title().unwrap_or_default(), app };
+                if w.is_focused().unwrap_or(false) {
+                    out.insert(0, info);
+                } else {
+                    out.push(info);
+                }
+            }
+            Ok(out)
+        }
     }
 }
 
@@ -218,7 +258,61 @@ mod uia {
         Ok(title)
     }
 
+    /// The top-level windows, front first: Sigma's own, the desktop, the taskbar and the
+    /// shell's pop-ups (Start, search: CoreWindow) left out. Minimized ones come last.
+    pub(super) fn windows() -> Result<Vec<crate::WindowInfo>, String> {
+        let ua = UIAutomation::new().or_else(|_| UIAutomation::new_direct()).map_err(err)?;
+        let root = ua.get_root_element().map_err(err)?;
+        let all = ua.create_true_condition().map_err(err)?;
+        let windows = root.find_all(TreeScope::Children, &all).map_err(err)?;
+        let me = std::process::id();
+        let (mut shown, mut hidden) = (Vec::new(), Vec::new());
+        for w in &windows {
+            let class = w.get_classname().unwrap_or_default();
+            if w.get_process_id().ok() == Some(me)
+                || is_desktop(w)
+                || matches!(class.as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow")
+            {
+                continue;
+            }
+            let Ok(handle) = w.get_native_window_handle() else { continue };
+            let id = isize::from(handle) as u64;
+            if id == 0 {
+                continue;
+            }
+            let info = crate::WindowInfo { id, title: w.get_name().unwrap_or_default(), app: class };
+            if w.is_offscreen().unwrap_or(true) {
+                hidden.push(info);
+            } else {
+                shown.push(info);
+            }
+        }
+        shown.extend(hidden);
+        Ok(shown)
+    }
+
+    /// Presses the thing called `name` in the front window (or on the desktop) with UI
+    /// Automation's Invoke pattern, as a screen reader would.
+    pub(super) fn invoke(name: &str) -> Result<String, String> {
+        use uiautomation::patterns::UIInvokePattern;
+        let found = named_elements()?;
+        let items: Vec<ScreenItem> = found.iter().map(|(i, _)| i.clone()).collect();
+        let item = crate::find_item(&items, name).ok_or_else(|| format!("I can't see \"{name}\" on the screen"))?;
+        let k = items.iter().position(|i| i == item).expect("found among them");
+        let pattern = found[k]
+            .1
+            .get_pattern::<UIInvokePattern>()
+            .map_err(|_| format!("\"{}\" can't be pressed that way", item.name))?;
+        pattern.invoke().map_err(err)?;
+        Ok(item.name.clone())
+    }
+
     pub(super) fn items() -> Result<Vec<ScreenItem>, String> {
+        Ok(named_elements()?.into_iter().map(|(i, _)| i).collect())
+    }
+
+    /// The named things in the front window and on the desktop, with their elements.
+    fn named_elements() -> Result<Vec<(ScreenItem, UIElement)>, String> {
         // COM may already be set up on this thread in another mode (Flutter's): then use it.
         let ua = UIAutomation::new().or_else(|_| UIAutomation::new_direct()).map_err(err)?;
         let root = ua.get_root_element().map_err(err)?;
@@ -251,7 +345,7 @@ mod uia {
                     continue;
                 }
                 let center = (r.get_left() + r.get_width() / 2, r.get_top() + r.get_height() / 2);
-                out.push(ScreenItem { name, kind: kind.to_string(), center });
+                out.push((ScreenItem { name, kind: kind.to_string(), center }, e.clone()));
                 if out.len() == MAX_ITEMS {
                     return Ok(out);
                 }
@@ -318,8 +412,54 @@ mod x11_screen {
         }
 
         fn focused_app(&mut self) -> Option<String> {
+            let window = self.active_window()?;
+            self.app_of(window)
+        }
+
+        fn windows(&mut self) -> Result<Vec<crate::WindowInfo>, String> {
+            let list = self
+                .atom("_NET_CLIENT_LIST_STACKING")
+                .and_then(|a| self.property(self.root, a, AtomEnum::WINDOW.into()))
+                .ok_or("the window manager does not list its windows")?;
+            let utf8 = self.atom("UTF8_STRING");
+            let net_name = self.atom("_NET_WM_NAME");
+            let pid_atom = self.atom("_NET_WM_PID");
+            let me = std::process::id();
+            let active = self.active_window();
+            let mut out = Vec::new();
+            // Bottom to top in the list: reversed, so the front window comes first.
+            for chunk in list.as_chunks::<4>().0.iter().rev() {
+                let window = u32::from_ne_bytes(*chunk);
+                let pid = pid_atom
+                    .and_then(|a| self.property(window, a, AtomEnum::CARDINAL.into()))
+                    .and_then(|p| Some(u32::from_ne_bytes(p.get(..4)?.try_into().ok()?)));
+                if pid == Some(me) {
+                    continue;
+                }
+                let title = net_name
+                    .zip(utf8)
+                    .and_then(|(n, u)| self.property(window, n, u))
+                    .or_else(|| self.property(window, AtomEnum::WM_NAME.into(), AtomEnum::STRING.into()))
+                    .map(|t| String::from_utf8_lossy(&t).into_owned())
+                    .unwrap_or_default();
+                let info = crate::WindowInfo { id: window.into(), title, app: self.app_of(window).unwrap_or_default() };
+                if Some(window) == active {
+                    out.insert(0, info);
+                } else {
+                    out.push(info);
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    impl X11Screen {
+        fn active_window(&self) -> Option<Window> {
             let active = self.property(self.root, self.atom("_NET_ACTIVE_WINDOW")?, AtomEnum::WINDOW.into())?;
-            let window = u32::from_ne_bytes(active.get(..4)?.try_into().ok()?);
+            Some(u32::from_ne_bytes(active.get(..4)?.try_into().ok()?))
+        }
+
+        fn app_of(&self, window: Window) -> Option<String> {
             // WM_CLASS is "instance\0class\0"; the class names the app.
             let class = self.property(window, AtomEnum::WM_CLASS.into(), AtomEnum::STRING.into())?;
             let mut parts = class.split(|b| *b == 0).filter(|p| !p.is_empty());

@@ -185,3 +185,21 @@ fn a_tampered_journal_cannot_reach_outside_the_backup() {
     undo_last_backup(&plan.destination).unwrap();
     assert_eq!(read(&outside), "keep me");
 }
+
+#[test]
+fn a_finished_backup_is_checked_file_by_file() {
+    let (_base, plan) = setup("verify");
+    let s = back_up(&plan).unwrap();
+    assert!(verify(&plan, &s).is_empty(), "{:?}", verify(&plan, &s));
+    // A copy that went missing, and a source that changed after it was copied, are found.
+    fs::remove_file(backup(&plan).join("letter.txt")).unwrap();
+    write(&plan.sources[0].join("taxes/2026.csv"), "1,2,3,4");
+    touch_later(&plan.sources[0].join("taxes/2026.csv"), 30);
+    let problems = verify(&plan, &s);
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    assert!(problems.iter().any(|(p, why)| p.ends_with("letter.txt") && why.contains("no copy")));
+    assert!(problems.iter().any(|(p, why)| p.ends_with("2026.csv") && why.contains("differs")));
+    // Running again repairs both, and the check agrees.
+    let again = back_up(&plan).unwrap();
+    assert!(verify(&plan, &again).is_empty());
+}

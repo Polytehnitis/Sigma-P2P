@@ -76,6 +76,9 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
   DesktopStatus? _desktop;
   List<DesktopEvent> _desktopLog = const [];
 
+  /// What came of the last desktop or file action, as Sigma checked it.
+  ActionOutcome? _lastOutcome;
+
   /// Desktop avatar mode: the window becomes a small always-on-top companion.
   bool _avatar = false;
   final _avatarWindow = AvatarWindow();
@@ -363,6 +366,10 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
       }
     });
     final failed = step.desktopEvents.where((e) => !e.ok).firstOrNull;
+    final shown = failed ?? step.desktopEvents.lastOrNull;
+    _lastOutcome = shown == null
+        ? null
+        : ActionOutcome(ok: shown.ok, message: shown.message);
     final backedUp = step.desktopEvents
         .where((e) => e.ok && e.action.startsWith('files.'))
         .lastOrNull;
@@ -781,6 +788,9 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
 
   @override
   bool get desktopControl => _desktop?.control ?? false;
+
+  @override
+  ActionOutcome? get lastActionOutcome => _lastOutcome;
 
   @override
   String actionWords(String action) => _actionWords(action);
