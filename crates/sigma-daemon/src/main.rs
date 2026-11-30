@@ -58,10 +58,18 @@ struct Args {
     /// at `/` redraws as skills arrive and syncs change beliefs; `/graph.json` is the snapshot.
     #[arg(long, value_name = "ADDR")]
     serve_graph: Option<std::net::SocketAddr>,
-    /// Ask the starting knowledge a question in English (e.g. "where is Brenna Argall?"),
+    /// Ask the starting and imported knowledge a question in English (e.g. "where is Brenna Argall?"),
     /// print the answer and exit (repeatable).
     #[arg(long, value_name = "QUESTION")]
     ask: Vec<String>,
+    /// Import an OWL 2 ontology (RDF/XML, Turtle, N-Triples, OWL/XML or functional syntax) to
+    /// expand Sigma's knowledge: its classes, individuals and property assertions. It is kept
+    /// in the store and reaches your paired devices (repeatable).
+    #[arg(long, value_name = "FILE")]
+    import_owl: Vec<PathBuf>,
+    /// Forget an imported ontology, on all your devices (repeatable; see the names at startup).
+    #[arg(long, value_name = "NAME")]
+    forget_ontology: Vec<String>,
     /// Start without the built-in knowledge (facts of the smem-question-answering,
     /// Soar-Lean-Agents and Rosie Soar agents).
     #[arg(long)]
@@ -179,11 +187,47 @@ async fn main() -> Result<()> {
         }
     }
 
+    for path in &args.import_owl {
+        let source = std::fs::read(path).map_err(|e| anyhow!("--import-owl {}: {e}", path.display()))?;
+        let source = String::from_utf8_lossy(&source);
+        let file = path.file_name().and_then(|f| f.to_str()).unwrap_or("ontology");
+        let (ontology, format) = sigma_core::owl::parse_ontology(&source, file)
+            .map_err(|e| anyhow!("--import-owl {}: {e}", path.display()))?;
+        // Every part must compile before it is kept.
+        ontology.knowledge().map_err(|e| anyhow!("--import-owl {}: {e}", path.display()))?;
+        store.save_ontology(&ontology).map_err(|e| anyhow!("--import-owl {}: {e}", path.display()))?;
+        let s = ontology.summary();
+        println!(
+            "Imported \"{}\" ({}): {} classes, {} individuals, {} facts",
+            s.name,
+            format.name(),
+            s.classes,
+            s.individuals,
+            s.facts
+        );
+    }
+    for name in &args.forget_ontology {
+        if !store.delete_ontology(name).map_err(|e| anyhow!(e))? {
+            return Err(anyhow!("--forget-ontology {name}: no imported ontology has that name"));
+        }
+        println!("Forgot \"{name}\"");
+    }
+
     let mut engine = SigmaEngine::new();
     let restored = store.restore_engine(&mut engine).map_err(|e| anyhow!(e))?;
     if !args.no_starting_knowledge {
         // Built in, signed by this node at every start: never stored, synced or offered.
         engine.install_starting_knowledge(&identity).map_err(|e| anyhow!("starting knowledge: {e}"))?;
+    }
+    // Imported by the user (here or on a paired device), signed by this node at every start.
+    for (name, e) in store.install_ontologies(&mut engine).map_err(|e| anyhow!(e))? {
+        eprintln!("skipping ontology {name}: {e}");
+    }
+    let ontologies = engine.ontologies();
+    println!("Ontologies:          {}", ontologies.len());
+    for o in ontologies {
+        let s = o.ontology.summary();
+        println!("  \"{}\": {} classes, {} individuals, {} facts", s.name, s.classes, s.individuals, s.facts);
     }
     if !args.ask.is_empty() {
         for q in &args.ask {
