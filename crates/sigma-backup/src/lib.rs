@@ -19,12 +19,17 @@
 //!   reversed. [`undo_last_backup`] reverses the newest run not yet undone: it removes the
 //!   copies the run added and moves the versions it replaced back. It touches nothing outside
 //!   `Sigma Backup`.
+//! * **Checked.** A copy that fails (a file another program has locked, say) is tried once
+//!   more after a moment. Afterwards [`verify`] walks the sources again and checks that every
+//!   file has an up-to-date copy, so a backup that missed something says so.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// How long a failed copy waits before its second try.
+const RETRY_PAUSE: Duration = Duration::from_millis(300);
 /// The folder a backup goes into, inside the plan's destination.
 pub const ROOT_DIR: &str = "Sigma Backup";
 /// Sigma's own bookkeeping inside [`ROOT_DIR`]: journals and replaced versions.
@@ -229,6 +234,49 @@ pub fn back_up(plan: &BackupPlan) -> Result<BackupSummary, String> {
     Ok(summary)
 }
 
+/// Checks the backup `summary` made of `plan`: every file in the sources (the ones that were
+/// there) has a copy of the same size and modification time. Returns the files that do not,
+/// with why, leaving out the ones `summary` already lists as failed.
+pub fn verify(plan: &BackupPlan, summary: &BackupSummary) -> Vec<(PathBuf, String)> {
+    let canonical_root = fs::canonicalize(&summary.root).ok();
+    let mut problems = Vec::new();
+    for (label, source) in labels(&plan.sources).into_iter().zip(&plan.sources) {
+        if source.exists() {
+            check_copies(source, &summary.root.join(&label), canonical_root.as_deref(), &mut problems);
+        }
+    }
+    problems.retain(|(p, _)| !summary.failed.iter().any(|(f, _)| p.starts_with(f)));
+    problems
+}
+
+fn check_copies(src: &Path, copy: &Path, canonical_root: Option<&Path>, problems: &mut Vec<(PathBuf, String)>) {
+    let Ok(meta) = fs::symlink_metadata(src) else { return };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    if meta.is_dir() {
+        if canonical_root.is_some_and(|r| fs::canonicalize(src).is_ok_and(|c| c.starts_with(r))) {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(src) else { return };
+        for child in entries.filter_map(|e| e.ok().map(|e| e.path())) {
+            let Some(name) = child.file_name().and_then(|n| n.to_str()) else { continue };
+            if name.ends_with(PARTIAL) || name.contains(['\n', '\r']) {
+                continue;
+            }
+            check_copies(&child, &copy.join(name), canonical_root, problems);
+        }
+    } else if meta.is_file() {
+        match fs::metadata(copy) {
+            Err(_) => problems.push((src.to_path_buf(), "it has no copy in the backup".into())),
+            Ok(c) if c.len() != meta.len() || !same_time(c.modified().ok(), meta.modified().ok()) => {
+                problems.push((src.to_path_buf(), "its copy differs (it may have changed during the backup)".into()))
+            }
+            Ok(_) => {}
+        }
+    }
+}
+
 /// A name for each source inside the backup: its own name, numbered when two share one.
 fn labels(sources: &[PathBuf]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -336,13 +384,19 @@ impl Copier<'_> {
         let mut partial = target.clone().into_os_string();
         partial.push(PARTIAL);
         let partial = PathBuf::from(partial);
-        let copied = (|| {
+        let copy_once = || {
             let bytes = fs::copy(src, &partial)?;
             if let Ok(t) = meta.modified() {
                 File::options().write(true).open(&partial)?.set_modified(t)?;
             }
             Ok::<u64, io::Error>(bytes)
-        })();
+        };
+        // A file another program has open can fail once and copy a moment later.
+        let copied = copy_once().or_else(|_| {
+            let _ = fs::remove_file(&partial);
+            std::thread::sleep(RETRY_PAUSE);
+            copy_once()
+        });
         let bytes = match copied {
             Ok(b) => b,
             Err(e) => {

@@ -185,6 +185,8 @@ impl FactorStore {
             tx.open_table(MEMORIES)?.insert("models", models.as_slice())?;
             // Activation of knowledge identifiers stays on this device.
             tx.open_table(MEMORIES)?.insert("activation", postcard::to_allocvec(&engine.activation)?.as_slice())?;
+            // So do the action schemas planning learned (see [`crate::planner`]).
+            tx.open_table(MEMORIES)?.insert("schemas", postcard::to_allocvec(&engine.schemas)?.as_slice())?;
             for action in engine.models.actions() {
                 let bytes = postcard::to_allocvec(&engine.models.action_model(&action))?;
                 stamp(tx, &keys::model(&action), Some(bytes))?;
@@ -649,6 +651,9 @@ impl FactorStore {
         }
         if let Some(a) = memories.get("activation")?.and_then(|g| postcard::from_bytes(g.value()).ok()) {
             engine.activation = a;
+        }
+        if let Some(g) = memories.get("schemas")? {
+            engine.schemas = crate::planner::ActionSchemas::decode(g.value());
         }
         if let Some(g) = memories.get("models")? {
             engine.models = LearnedModels::decode(g.value())?;

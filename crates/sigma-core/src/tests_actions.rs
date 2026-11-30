@@ -214,3 +214,32 @@ fn manifests_persist_only_from_trusted_authors() {
     store.restore_engine(&mut engine).unwrap();
     assert!(engine.needs_confirmation("ActionMountNAS"));
 }
+
+#[test]
+fn what_came_of_an_action_is_learned_from() {
+    let id = NodeIdentity::generate();
+    let mut engine = backup_engine(&id, vec![ActionSpec::reversible("ActionMountNAS", "ActionUnmountNAS")]);
+    assert_eq!(engine.cognitive_cycle().selected_action.as_deref(), Some("ActionMountNAS"));
+    engine.take_motor_commands();
+    assert_eq!(engine.undo_stack(), ["ActionMountNAS"]);
+    let before = engine.factors.iter().map(|f| f.utility_score).sum::<f32>();
+    // The mount failed: nothing to undo, the decision's chain is weakened, the episode says so.
+    engine.action_result("ActionMountNAS", false);
+    assert!(engine.undo_stack().is_empty());
+    assert!(engine.factors.iter().map(|f| f.utility_score).sum::<f32>() < before);
+    assert_eq!(engine.episodic.outcomes("ActionMountNAS"), (0, 1));
+
+    // An action the user asked for directly gets an episode of its own.
+    engine.take_requested_action("desktop.move(10,10)").unwrap();
+    engine.take_motor_commands();
+    engine.action_result("desktop.move(10,10)", true);
+    assert_eq!(engine.episodic.outcomes("desktop.move(10,10)"), (1, 0));
+    assert_eq!(engine.undo_stack(), ["desktop.move(10,10)"], "it worked, so it can be undone");
+    engine.take_requested_action("desktop.open(notepad)").unwrap();
+    engine.action_result("desktop.open(notepad)", false);
+    engine.take_requested_action("desktop.open(notepad)").unwrap();
+    engine.action_result("desktop.open(notepad)", false);
+    assert_eq!(engine.episodic.outcomes("desktop.open(notepad)"), (0, 2));
+    // The failure colours the next appraisal.
+    assert!(engine.cognitive_cycle().appraisal.desirability < 0.0);
+}

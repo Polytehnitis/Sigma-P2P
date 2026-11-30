@@ -8,6 +8,12 @@
 //! confirmation is decided in the engine ([`sigma_core::desktop`]); this crate only
 //! performs what reached the motor buffer.
 //!
+//! Every action is checked after it is done (see [`check`]): an opened app's window has to
+//! appear, a closed one has to go, a click has to change something on screen. When the check
+//! fails Sigma retries or tries another way, and when that fails too it says so in plain
+//! words rather than claiming success. What worked for a name is remembered and tried first
+//! next time.
+//!
 //! Screen perception is a separate opt-in. It looks at a small grayscale thumbnail of the
 //! screen and the focused app, and reports binary predicates (see [`PERCEPTS`]). Frames
 //! never leave the device and are not stored.
@@ -17,11 +23,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+pub mod check;
 #[cfg(all(feature = "native", any(windows, target_os = "macos", target_os = "linux")))]
 mod native;
 pub mod recorder;
 
 pub use recorder::Recorder;
+
+pub use check::{ActionReport, CheckTiming, OpenMethod, Outcome};
 
 /// Predicate: the screen changed noticeably since the last cycle.
 pub const SCREEN_CHANGED: &str = "desktop.screen_changed";
@@ -105,6 +114,16 @@ pub struct ScreenItem {
     pub center: (i32, i32),
 }
 
+/// A top-level window, as the window list shows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowInfo {
+    /// The platform's handle, to tell windows apart while they live.
+    pub id: u64,
+    pub title: String,
+    /// The app (or window class) it belongs to, when the platform tells.
+    pub app: String,
+}
+
 /// A screen to look at.
 pub trait Screen: Send {
     fn bounds(&mut self) -> Result<Bounds, String>;
@@ -122,6 +141,18 @@ pub trait Screen: Send {
     fn close_window(&mut self, name: Option<&str>) -> Result<String, String> {
         let _ = name;
         Err("I can only close windows on Windows for now".into())
+    }
+    /// The open top-level windows that are not Sigma's own, front first (system pop-ups such
+    /// as the Start menu left out). Used to check that a window opened or closed.
+    fn windows(&mut self) -> Result<Vec<WindowInfo>, String> {
+        Err("I can't list the open windows here".into())
+    }
+    /// Presses the thing on screen called `name` through the accessibility interface instead
+    /// of the mouse (UI Automation's Invoke on Windows): another way when a click did nothing.
+    /// Returns its name.
+    fn invoke(&mut self, name: &str) -> Result<String, String> {
+        let _ = name;
+        Err("I can only press things by name on Windows".into())
     }
 }
 
@@ -210,6 +241,10 @@ pub struct DesktopControl {
     app: Option<String>,
     last_action: Option<Instant>,
     min_interval: Duration,
+    /// How long checks wait for an action's effect.
+    timing: CheckTiming,
+    /// How each name was last opened successfully (lowercase name), tried first next time.
+    open_methods: std::collections::BTreeMap<String, OpenMethod>,
 }
 
 impl DesktopControl {
@@ -225,6 +260,8 @@ impl DesktopControl {
             app: None,
             last_action: None,
             min_interval: MIN_INTERVAL,
+            timing: CheckTiming::default(),
+            open_methods: Default::default(),
         }
     }
 
@@ -243,6 +280,12 @@ impl DesktopControl {
 
     pub fn with_min_interval(mut self, d: Duration) -> Self {
         self.min_interval = d;
+        self
+    }
+
+    /// How long checks wait for an action's effect (tests use short waits).
+    pub fn with_check_timing(mut self, timing: CheckTiming) -> Self {
+        self.timing = timing;
         self
     }
 
@@ -296,12 +339,38 @@ impl DesktopControl {
 
     /// Performs `action`. `None` when it is not a desktop action (another actuator's job);
     /// otherwise what was done, in plain words, or why not.
+    /// A failed or unchecked action is `Err` or `Ok` as [`ActionReport::into_result`] says;
+    /// [`Self::perform_checked`] tells them apart.
     pub fn execute(&mut self, action: &str) -> Option<Result<String, String>> {
-        let parsed = DesktopAction::parse(action)?;
-        Some(parsed.map_err(|e| format!("cannot perform {action}: {e}")).and_then(|a| self.perform(&a)))
+        self.perform_checked(action).map(ActionReport::into_result)
     }
 
-    fn perform(&mut self, action: &DesktopAction) -> Result<String, String> {
+    /// Performs `action` and checks that it worked (see [`check`]). `None` when it is not a
+    /// desktop action.
+    pub fn perform_checked(&mut self, action: &str) -> Option<ActionReport> {
+        let parsed = DesktopAction::parse(action)?;
+        Some(match parsed {
+            Err(e) => ActionReport::not_tried(format!("cannot perform {action}: {e}")),
+            Ok(a) => self.perform(&a),
+        })
+    }
+
+    fn perform(&mut self, action: &DesktopAction) -> ActionReport {
+        match self.ready(action) {
+            Ok((here, bounds)) => {
+                let report = self.perform_and_check(action, here, bounds);
+                self.last_action = Some(Instant::now());
+                if let Ok(p) = self.input.cursor() {
+                    self.placed = Some(p);
+                }
+                report
+            }
+            Err(e) => ActionReport::not_tried(e),
+        }
+    }
+
+    /// The checks before any action: control on, the failsafe, the screen, the pace.
+    fn ready(&mut self, action: &DesktopAction) -> Result<((i32, i32), Bounds), String> {
         if !self.control.is_on() {
             return Err("desktop control is off".into());
         }
@@ -321,12 +390,7 @@ impl DesktopControl {
                 std::thread::sleep(wait);
             }
         }
-        let result = self.run(action, here, bounds);
-        self.last_action = Some(Instant::now());
-        if let Ok(p) = self.input.cursor() {
-            self.placed = Some(p);
-        }
-        result.map(|()| action.describe())
+        Ok((here, bounds))
     }
 
     fn run(&mut self, action: &DesktopAction, here: (i32, i32), bounds: Bounds) -> Result<(), String> {
@@ -424,38 +488,49 @@ impl DesktopControl {
                 }
                 Ok(())
             }
-            DesktopAction::Open(name) => {
+            DesktopAction::Open(name) => match self.item_on_screen(name, bounds) {
                 // Something on screen by that name (a desktop icon, a folder in Explorer)
-                // is double-clicked.
-                if let Some(item) = self.screen.items().ok().and_then(|items| find_item(&items, name).cloned()) {
-                    if bounds.contains(item.center) {
-                        input.move_to(item.center.0, item.center.1)?;
-                        input.button(MouseButton::Left, Press::Click)?;
-                        return input.button(MouseButton::Left, Press::Click);
-                    }
-                }
-                // The system's search: Start on Windows, Spotlight (cmd+space) on macOS, the
-                // activities overview on Linux. Then the name, then Enter on the best match.
-                if cfg!(target_os = "macos") {
-                    input.key(Key::Meta, Press::Down)?;
-                    let space = input.key(Key::Space, Press::Click);
-                    input.key(Key::Meta, Press::Up)?;
-                    space?;
-                } else {
-                    input.key(Key::Meta, Press::Click)?;
-                }
-                std::thread::sleep(OPEN_SEARCH_WAIT);
-                if !self.control.is_on() {
-                    return Err("stopped while opening".into());
-                }
-                input.text(name)?;
-                std::thread::sleep(OPEN_SEARCH_WAIT);
-                if !self.control.is_on() {
-                    return Err("stopped while opening".into());
-                }
-                input.key(Key::Enter, Press::Click)
-            }
+                // is double-clicked; otherwise the system's search finds it.
+                Some(item) => self.open_with(OpenMethod::DoubleClick, name, Some(&item)),
+                None => self.open_with(OpenMethod::Search, name, None),
+            },
         }
+    }
+
+    /// The thing on screen called `name`, if it is there and on the screen.
+    fn item_on_screen(&mut self, name: &str, bounds: Bounds) -> Option<ScreenItem> {
+        let items = self.screen.items().ok()?;
+        find_item(&items, name).filter(|i| bounds.contains(i.center)).cloned()
+    }
+
+    /// Opens `name` one way: double-clicking `item`, or the system's search.
+    fn open_with(&mut self, method: OpenMethod, name: &str, item: Option<&ScreenItem>) -> Result<(), String> {
+        let input = &mut self.input;
+        if let (OpenMethod::DoubleClick, Some(item)) = (method, item) {
+            input.move_to(item.center.0, item.center.1)?;
+            input.button(MouseButton::Left, Press::Click)?;
+            return input.button(MouseButton::Left, Press::Click);
+        }
+        // The system's search: Start on Windows, Spotlight (cmd+space) on macOS, the
+        // activities overview on Linux. Then the name, then Enter on the best match.
+        if cfg!(target_os = "macos") {
+            input.key(Key::Meta, Press::Down)?;
+            let space = input.key(Key::Space, Press::Click);
+            input.key(Key::Meta, Press::Up)?;
+            space?;
+        } else {
+            input.key(Key::Meta, Press::Click)?;
+        }
+        std::thread::sleep(OPEN_SEARCH_WAIT);
+        if !self.control.is_on() {
+            return Err("stopped while opening".into());
+        }
+        self.input.text(name)?;
+        std::thread::sleep(OPEN_SEARCH_WAIT);
+        if !self.control.is_on() {
+            return Err("stopped while opening".into());
+        }
+        self.input.key(Key::Enter, Press::Click)
     }
 
     /// Looks at the screen. `None` while perception is off.
@@ -512,19 +587,24 @@ pub fn app_predicate(app: &str) -> String {
 
 /// The frame reduced to THUMB_W x THUMB_H gray levels (cell averages).
 fn thumbnail(frame: &Frame) -> Result<Vec<u8>, String> {
+    thumbnail_sized(frame, THUMB_W, THUMB_H)
+}
+
+/// The frame reduced to `tw` x `th` gray levels (cell averages).
+fn thumbnail_sized(frame: &Frame, tw: usize, th: usize) -> Result<Vec<u8>, String> {
     let (w, h) = (frame.width as usize, frame.height as usize);
     if w == 0 || h == 0 || frame.rgba.len() < w * h * 4 {
         return Err("empty screen capture".into());
     }
-    let mut sums = vec![(0u64, 0u64); THUMB_W * THUMB_H];
+    let mut sums = vec![(0u64, 0u64); tw * th];
     // About four samples per cell each way are plenty for a thumbnail this small.
-    let (step_x, step_y) = ((w / (THUMB_W * 4)).max(1), (h / (THUMB_H * 4)).max(1));
+    let (step_x, step_y) = ((w / (tw * 4)).max(1), (h / (th * 4)).max(1));
     for y in (0..h).step_by(step_y) {
-        let row = y * THUMB_H / h * THUMB_W;
+        let row = y * th / h * tw;
         for x in (0..w).step_by(step_x) {
             let i = (y * w + x) * 4;
             let [r, g, b] = [frame.rgba[i], frame.rgba[i + 1], frame.rgba[i + 2]].map(u64::from);
-            let cell = &mut sums[row + x * THUMB_W / w];
+            let cell = &mut sums[row + x * tw / w];
             cell.0 += (r * 299 + g * 587 + b * 114) / 1000;
             cell.1 += 1;
         }
