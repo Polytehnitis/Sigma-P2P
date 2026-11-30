@@ -333,9 +333,9 @@ impl Scene {
         let d = sub(pb.center, pa.center);
         let mut axes: Vec<Vec3> = pa.axes.to_vec();
         axes.extend(pb.axes);
-        for i in 0..3 {
-            for j in 0..3 {
-                let c = cross(pa.axes[i], pb.axes[j]);
+        for &x in &pa.axes {
+            for &y in &pb.axes {
+                let c = cross(x, y);
                 if norm(c) > 1e-6 {
                     axes.push(c);
                 }
