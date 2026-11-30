@@ -21,6 +21,7 @@ mod exact;
 pub mod explain;
 pub mod field;
 pub mod files;
+pub mod folders;
 pub mod forgetting;
 pub mod generalize;
 #[cfg(feature = "gpu")]
@@ -1931,6 +1932,8 @@ mod tests_desktop;
 mod tests_exact;
 #[cfg(test)]
 mod tests_files;
+#[cfg(test)]
+mod tests_folders;
 #[cfg(test)]
 mod tests_forgetting;
 #[cfg(test)]

@@ -368,6 +368,8 @@ void main() {
         'Hey Sigma, who is a CS research faculty',
         'subtract 98 from 125',
         '47 plus 38',
+        'list my Documents folder',
+        'read the folder names',
         'a dog?',
       ]) {
         expect(looksLikeQuestion(q), isTrue, reason: q);

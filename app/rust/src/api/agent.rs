@@ -5,7 +5,7 @@ use anyhow::{anyhow, Context, Result};
 use sigma_backup::BackupPlan;
 use sigma_core::substate::offered_to_peers;
 use sigma_core::{
-    crypto, desktop, files, language, routines, ActionManifest, ActionSpec, ConfirmationGate, DesktopAction,
+    crypto, desktop, files, folders, language, routines, ActionManifest, ActionSpec, ConfirmationGate, DesktopAction,
     Emotion as CoreEmotion, FactorStore, ImpasseKind, NodeIdentity, PredicateRole, PredicateSchema, SigmaEngine,
     SkillPackage, QUARANTINE,
 };
@@ -951,9 +951,48 @@ pub fn interpret_utterance(text: String, recognition_confidence: f32) -> Result<
 /// mug?"), animals and other concepts ("what is a dog?"), the faculty directory ("where
 /// is Brenna Argall's office?") and imported OWL ontologies. None when the knowledge has no answer.
 pub fn answer_question(text: String) -> Result<Option<String>> {
+    // "What folders are on my desktop?": read from this device's disk, never changed.
+    if let Some(req) = folders::folder_request(&text) {
+        return Ok(Some(read_folder(&req)));
+    }
     let a = agent()?;
     let answer = a.engine.lock().unwrap().answer_text(&text);
     Ok(answer)
+}
+
+/// Lists the folder a request names, in words; a folder that cannot be found or opened is
+/// said so.
+fn read_folder(req: &folders::FolderRequest) -> String {
+    use folders::{Known, Place};
+    let known = |k: Known| match k {
+        Known::Desktop => dirs::desktop_dir(),
+        Known::Documents => dirs::document_dir(),
+        Known::Downloads => dirs::download_dir(),
+        Known::Pictures => dirs::picture_dir(),
+        Known::Music => dirs::audio_dir(),
+        Known::Videos => dirs::video_dir(),
+        Known::Home => dirs::home_dir(),
+    };
+    let (dir, place) = match &req.place {
+        Place::Known(k) => (known(*k), k.words().to_string()),
+        Place::Path(p) => {
+            let said = p.display().to_string();
+            let p = match p.strip_prefix("~") {
+                Ok(rest) => dirs::home_dir().map(|h| h.join(rest)),
+                Err(_) => Some(p.clone()),
+            };
+            (p, said)
+        }
+        Place::Named(name) => {
+            let roots: Vec<PathBuf> =
+                [Known::Home, Known::Desktop, Known::Documents].into_iter().filter_map(known).collect();
+            (folders::find_named(name, &roots), format!("your {name} folder"))
+        }
+    };
+    let Some(dir) = dir else {
+        return format!("I can't find {place} on this device.");
+    };
+    folders::describe(&dir, &place, req.only_folders).unwrap_or_else(|e| e)
 }
 
 /// Reads what the user said as a fact or a rule to remember ("Cuba is a hostile nation.",
