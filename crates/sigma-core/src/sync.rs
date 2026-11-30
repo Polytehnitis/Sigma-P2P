@@ -3,8 +3,8 @@
 //! Everything a device learns is one state-based CRDT, [`SyncState`]: the two long-term
 //! memories (each with its own join, see [`EpisodicMemory::merge`] and
 //! [`SemanticMemory::merge`]) plus a map of last-writer-wins registers for everything else
-//! (reputations, skills with their learned weights, predicates, the goal stack, taught phrases
-//! and the set of paired devices). Merging is commutative, associative and idempotent, so devices that were
+//! (reputations, skills with their learned weights, predicates, the goal stack, taught phrases,
+//! imported ontologies and the set of paired devices). Merging is commutative, associative and idempotent, so devices that were
 //! offline converge as soon as any of them meet again, in any order. The transport (paired
 //! devices only, end-to-end encrypted) lives in `sigma-net`.
 
@@ -141,6 +141,13 @@ pub mod keys {
         let (skill, offset) = suffix.rsplit_once('#')?;
         (!skill.is_empty()).then_some(())?;
         Some((skill.to_string(), offset.parse().ok()?))
+    }
+
+    /// An ontology the user imported (see [`crate::owl`]), by name.
+    pub const ONTOLOGY: &str = "ontology/";
+
+    pub fn ontology(name: &str) -> String {
+        format!("{ONTOLOGY}{name}")
     }
 
     pub fn device(pubkey: &[u8; 32]) -> String {
