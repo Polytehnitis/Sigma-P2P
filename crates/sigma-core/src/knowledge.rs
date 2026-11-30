@@ -889,5 +889,7 @@ impl SigmaEngine {
             .or_else(|| self.answer_opencyc(text, true))
             .or_else(|| self.answer_rosie(text))
             .or_else(|| self.answer_opencyc(text, false))
+            // Common sense at scale comes last: the curated knowledge above is more precise.
+            .or_else(|| self.answer_commonsense(text))
     }
 }

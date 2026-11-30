@@ -5,47 +5,51 @@ use anyhow::{anyhow, Context, Result};
 use sigma_backup::BackupPlan;
 use sigma_core::substate::offered_to_peers;
 use sigma_core::{
-    crypto, desktop, files, folders, language, routines, web, ActionManifest, ActionSpec, ConfirmationGate,
-    DesktopAction, Emotion as CoreEmotion, FactorStore, ImpasseKind, NodeIdentity, PredicateRole, PredicateSchema,
-    SigmaEngine, SkillPackage, QUARANTINE,
+    commonsense, crypto, desktop, files, folders, language, routines, web, ActionManifest, ActionSpec,
+    ConfirmationGate, DesktopAction, Emotion as CoreEmotion, FactorStore, ImpasseKind, NodeIdentity, PredicateRole,
+    PredicateSchema, SigmaEngine, SkillPackage, QUARANTINE,
 };
-use sigma_desktop::{DesktopControl, StopSwitch};
+use sigma_desktop::{ActionReport, DesktopControl, OpenMethod, Outcome, StopSwitch};
 use sigma_net::{EndpointId, SkillMeshNode};
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::runtime::Runtime;
 
-struct Agent {
+pub(crate) struct Agent {
     rt: Runtime,
-    store: Arc<FactorStore>,
+    pub(crate) store: Arc<FactorStore>,
     identity: NodeIdentity,
-    engine: Arc<Mutex<SigmaEngine>>,
+    pub(crate) engine: Arc<Mutex<SigmaEngine>>,
     node: Arc<SkillMeshNode>,
     /// Holds the token of the action awaiting the user's confirmation.
     gate: Mutex<ConfirmationGate>,
     /// Phrases the user taught, this device's and synced ones.
-    phrases: Arc<Mutex<language::PhraseBook>>,
+    pub(crate) phrases: Arc<Mutex<language::PhraseBook>>,
     /// Keyboard, mouse and screen; created when the user first turns one of them on.
     desktop: Mutex<Option<DesktopControl>>,
     /// Stops desktop control without waiting for `desktop` (which an action may hold).
     desktop_stop: Mutex<Option<StopSwitch>>,
     /// Where the user's backup plan is kept: on this device only, never synced.
     backup_plan_path: PathBuf,
+    /// How each app was last opened successfully on this device (it differs per computer).
+    open_methods_path: PathBuf,
     /// Destinations of the backups taken since start, newest last, for `files.undo_backup`.
     backups: Mutex<Vec<PathBuf>>,
     /// Goals Sigma marked achieved by its own action (a finished backup). Asking for one
     /// again opens it again.
     achieved: Mutex<HashSet<String>>,
+    /// Where this device keeps its files (`sigma_memory.redb`, `commonsense.redb`).
+    storage_dir: PathBuf,
 }
 
 static AGENT: OnceLock<Agent> = OnceLock::new();
 
-fn agent() -> Result<&'static Agent> {
+pub(crate) fn agent() -> Result<&'static Agent> {
     AGENT.get().ok_or_else(|| anyhow!("call init_agent first"))
 }
 
-fn err(e: impl std::fmt::Display) -> anyhow::Error {
+pub(crate) fn err(e: impl std::fmt::Display) -> anyhow::Error {
     anyhow!("{e}")
 }
 
@@ -167,6 +171,9 @@ pub struct CognitiveStep {
     /// Routines ("when X, do Y") that fired on this step's observations, as they were said.
     /// Their goals were pushed.
     pub routines_fired: Vec<String>,
+    /// Sigma noticed the user giving the same commands again and again and learned them as
+    /// a skill on its own: what to tell the user (see `skills`).
+    pub skill_notice: Option<String>,
 }
 
 /// One desktop or file action the actuator performed or refused.
@@ -255,6 +262,15 @@ pub fn init_agent(storage_dir: String, swarm_passphrase: String, bootstrap_peers
         }
         store.save_skill(&skill).map_err(err)?;
     }
+    // Common-sense knowledge (ConceptNet), when the user downloaded it on this device. A store
+    // that no longer opens is left alone; downloading again replaces it.
+    let commonsense_path = std::path::Path::new(&storage_dir).join(commonsense::FILE_NAME);
+    if commonsense_path.exists() {
+        match commonsense::Store::open(&commonsense_path, commonsense::Limits::default().cache_bytes) {
+            Ok(cs) => engine.set_commonsense(Some(Arc::new(cs))),
+            Err(e) => eprintln!("sigma: common-sense knowledge not loaded: {e}"),
+        }
+    }
     engine.goal_stack = store.load_goal_stack().map_err(err)?;
     engine.preferences = store.load_preferences().map_err(err)?;
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
@@ -295,6 +311,7 @@ pub fn init_agent(storage_dir: String, swarm_passphrase: String, bootstrap_peers
     // Desktop control and screen perception are off at every start, whatever they were before.
     let (desktop, desktop_stop) = (Mutex::new(None), Mutex::new(None));
     let backup_plan_path = std::path::Path::new(&storage_dir).join("backup_plan.txt");
+    let open_methods_path = std::path::Path::new(&storage_dir).join("open_methods.txt");
     let (backups, achieved) = (Mutex::new(Vec::new()), Mutex::new(HashSet::new()));
     let agent = AGENT.get_or_init(|| Agent {
         rt,
@@ -307,8 +324,10 @@ pub fn init_agent(storage_dir: String, swarm_passphrase: String, bootstrap_peers
         desktop,
         desktop_stop,
         backup_plan_path,
+        open_methods_path,
         backups,
         achieved,
+        storage_dir: PathBuf::from(&storage_dir),
     });
     Ok(info(agent, restored.len() as u32))
 }
@@ -391,10 +410,13 @@ pub fn run_cognitive_step(evidence: Vec<Evidence>, active_goals: Vec<String>) ->
         for action in &requested {
             engine.take_requested_action(action.trim()).map_err(err)?;
         }
+        // The user's own commands, so Sigma can notice ones they keep repeating.
+        let skill_notice = super::skills::note_user_commands(&requested);
         // A learned chunk is kept and follows the user to their paired devices. A variablized
         // one names none of the user's own things, so it is offered to the swarm too; a ground
         // one describes the user's own situations and is not.
-        if let Some(chunk) = &out.chunk {
+        // Chunks of a plan that reached its goal are kept the same way.
+        for chunk in out.chunk.iter().chain(&out.plan_chunks) {
             a.store.save_skill(chunk).map_err(err)?;
             if offered_to_peers(chunk) {
                 a.node.publish_local_skill(chunk.clone()).map_err(err)?;
@@ -407,9 +429,9 @@ pub fn run_cognitive_step(evidence: Vec<Evidence>, active_goals: Vec<String>) ->
         // A fresh single-use token per step; the previous step's prompt is superseded.
         gate.revoke();
         let confirmation = gate.issue(&engine).map(|(p, token)| ConfirmationRequest { action: p.action, token });
-        (out, confirmation, engine.take_motor_commands(), engine.undo_stack())
+        (out, confirmation, engine.take_motor_commands(), engine.undo_stack(), skill_notice)
     };
-    let (out, awaiting_confirmation, motor_commands, undo_stack) = out;
+    let (out, awaiting_confirmation, motor_commands, undo_stack, skill_notice) = out;
     // Engine lock released: Stop and other calls stay responsive while the actions run.
     desktop_events.extend(perform_actions(a, &motor_commands));
     if let Some(impasse) = out.impasse.clone() {
@@ -448,32 +470,76 @@ pub fn run_cognitive_step(evidence: Vec<Evidence>, active_goals: Vec<String>) ->
         desktop_events,
         desktop: status(a),
         routines_fired,
+        skill_notice,
     })
 }
 
 /// Hands the desktop and file actions among `commands` to the keyboard and mouse or the
-/// backup, in order. Once one fails, the rest are not attempted: they were chosen assuming the
-/// earlier ones happened.
+/// backup, in order, and checks that each one worked (see `sigma_desktop::check` and
+/// `sigma_backup::verify`). Once one fails, the rest are not attempted: they were chosen
+/// assuming the earlier ones happened. What came of each is given to the engine to learn from
+/// (`SigmaEngine::action_result`), and a failure is reported as one, in plain words.
 fn perform_actions(a: &Agent, commands: &[String]) -> Vec<DesktopEvent> {
     let mut events = Vec::new();
     for action in commands.iter().filter(|c| desktop::is_desktop_action(c) || files::is_file_action(c)) {
-        let result = if events.iter().any(|e: &DesktopEvent| !e.ok) {
-            Err("skipped after an earlier failure".to_string())
+        let report = if events.iter().any(|e: &DesktopEvent| !e.ok) {
+            ActionReport { outcome: Outcome::NotTried, message: "skipped after an earlier failure".into() }
         } else if files::is_file_action(action) {
             perform_file_action(a, action)
         } else {
-            match a.desktop.lock().unwrap().as_mut() {
-                Some(d) => d.execute(action).expect("a desktop action"),
-                None => Err("desktop control is off".into()),
+            let mut desktop = a.desktop.lock().unwrap();
+            match desktop.as_mut() {
+                Some(d) => {
+                    let report = d.perform_checked(action).expect("a desktop action");
+                    if report.outcome == Outcome::Worked && action.starts_with("desktop.open") {
+                        save_open_methods(a, d);
+                    }
+                    report
+                }
+                None => ActionReport { outcome: Outcome::NotTried, message: "desktop control is off".into() },
             }
         };
-        let (message, ok) = match result {
-            Ok(m) => (m, true),
-            Err(m) => (m, false),
-        };
+        let mut message = report.message;
+        match report.outcome {
+            Outcome::Worked | Outcome::Failed => {
+                let worked = report.outcome == Outcome::Worked;
+                let mut engine = a.engine.lock().unwrap();
+                engine.action_result(action, worked);
+                let (ok, failed) = engine.episodic.outcomes(action);
+                if !worked && failed >= 2 {
+                    message += &format!(" (this has failed {failed} of the {} times I tried it)", ok + failed);
+                }
+                let _ = a.store.save_memories(&engine);
+            }
+            Outcome::NotTried => a.engine.lock().unwrap().action_not_taken(action),
+            Outcome::Unchecked => {}
+        }
+        let ok = matches!(report.outcome, Outcome::Worked | Outcome::Unchecked);
         events.push(DesktopEvent { action: action.clone(), message, ok });
     }
     events
+}
+
+/// Keeps how apps were opened, so the way that works on this computer is tried first.
+fn save_open_methods(a: &Agent, d: &DesktopControl) {
+    let text: String = d.learned_open_methods().into_iter().map(|(n, m)| format!("{n}\t{}\n", m.name())).collect();
+    let _ = std::fs::write(&a.open_methods_path, text);
+}
+
+fn load_open_methods(a: &Agent, d: &mut DesktopControl) {
+    let Ok(text) = std::fs::read_to_string(&a.open_methods_path) else { return };
+    d.set_learned_open_methods(text.lines().filter_map(|l| {
+        let (name, method) = l.split_once('\t')?;
+        Some((name.to_string(), OpenMethod::parse(method)?))
+    }));
+}
+
+/// A desktop control for this computer, with what it learned before.
+fn new_desktop(a: &Agent) -> Result<DesktopControl, String> {
+    let mut d = DesktopControl::native()?;
+    load_open_methods(a, &mut d);
+    *a.desktop_stop.lock().unwrap() = Some(d.stop_switch());
+    Ok(d)
 }
 
 /// Performs one action released outside a step (confirmed or undone). Returns what was done,
@@ -485,29 +551,66 @@ fn perform_released(a: &Agent, action: &str) -> Result<Option<String>> {
     }
 }
 
-/// Runs a backup, or undoes the newest one. Sigma's backups only ever read the folders they
-/// back up; see `sigma_backup`.
-fn perform_file_action(a: &Agent, action: &str) -> Result<String, String> {
+/// Runs a backup, or undoes the newest one, and checks the result. Sigma's backups only ever
+/// read the folders they back up; see `sigma_backup`.
+fn perform_file_action(a: &Agent, action: &str) -> ActionReport {
+    let failed = |message: String| ActionReport { outcome: Outcome::Failed, message };
     match action {
         files::BACKUP => {
-            let plan = load_plan(a)?
-                .ok_or("choose the folders to back up and where to, in the Backup section, then ask again")?;
-            let summary = sigma_backup::back_up(&plan)?;
+            let plan = match load_plan(a) {
+                Ok(Some(plan)) => plan,
+                Ok(None) => {
+                    return ActionReport {
+                        outcome: Outcome::NotTried,
+                        message: "choose the folders to back up and where to, in the Backup section, then ask again"
+                            .into(),
+                    }
+                }
+                Err(e) => return failed(e),
+            };
+            let summary = match sigma_backup::back_up(&plan) {
+                Ok(s) => s,
+                Err(e) => return failed(e),
+            };
             a.backups.lock().unwrap().push(plan.destination.clone());
             // The goal is reached: it leaves the goal stack in the next cycle.
             if a.engine.lock().unwrap().set_evidence(files::BACKUP_GOAL, 1).is_ok() {
                 a.achieved.lock().unwrap().insert(files::BACKUP_GOAL.into());
             }
-            Ok(summary.message())
+            let missing = sigma_backup::verify(&plan, &summary);
+            let mut message = summary.message();
+            if let Some((p, why)) = missing.first() {
+                message = format!(
+                    "{} But when I checked the backup, {} file(s) were not backed up properly, for example {}: {why}.",
+                    message,
+                    missing.len(),
+                    p.display()
+                );
+            } else if summary.failed.is_empty() {
+                message = format!("{} I checked: every file has an up-to-date copy.", message);
+            }
+            let outcome =
+                if missing.is_empty() && summary.failed.is_empty() { Outcome::Worked } else { Outcome::Failed };
+            ActionReport { outcome, message }
         }
         files::UNDO_BACKUP => {
             let destination = match a.backups.lock().unwrap().pop() {
                 Some(d) => d,
-                None => load_plan(a)?.ok_or("there is no backup to undo")?.destination,
+                None => match load_plan(a) {
+                    Ok(Some(plan)) => plan.destination,
+                    Ok(None) => return failed("there is no backup to undo".into()),
+                    Err(e) => return failed(e),
+                },
             };
-            Ok(sigma_backup::undo_last_backup(&destination)?.message())
+            match sigma_backup::undo_last_backup(&destination) {
+                Ok(u) => {
+                    let outcome = if u.failed.is_empty() { Outcome::Worked } else { Outcome::Failed };
+                    ActionReport { outcome, message: u.message() }
+                }
+                Err(e) => failed(e),
+            }
         }
-        _ => Err("Sigma does not know this file action".into()),
+        _ => ActionReport { outcome: Outcome::NotTried, message: "Sigma does not know this file action".into() },
     }
 }
 
@@ -523,6 +626,11 @@ fn status(a: &Agent) -> DesktopStatus {
         perception: desktop.as_ref().is_some_and(DesktopControl::perception_enabled),
         focused_app: desktop.as_ref().and_then(DesktopControl::focused_app),
     }
+}
+
+/// Whether the user lets Sigma use the keyboard and mouse now.
+pub(crate) fn desktop_control_on() -> bool {
+    agent().is_ok_and(|a| a.desktop.lock().unwrap().as_ref().is_some_and(DesktopControl::control_enabled))
 }
 
 /// Whether this device's keyboard and mouse can be handed to Sigma at all.
@@ -551,9 +659,7 @@ fn with_desktop(a: &Agent, f: impl FnOnce(&mut DesktopControl)) -> Result<Deskto
     {
         let mut desktop = a.desktop.lock().unwrap();
         if desktop.is_none() {
-            let d = DesktopControl::native().map_err(err)?;
-            *a.desktop_stop.lock().unwrap() = Some(d.stop_switch());
-            *desktop = Some(d);
+            *desktop = Some(new_desktop(a).map_err(err)?);
         }
         f(desktop.as_mut().expect("just created"));
     }
@@ -585,6 +691,8 @@ pub fn set_screen_perception(enabled: bool) -> Result<DesktopStatus> {
 /// for confirmation. Works while an action is running: typing stops within a few characters.
 pub fn stop_desktop_control() -> Result<DesktopStatus> {
     let a = agent()?;
+    // Stop also stops Sigma watching the user for a lesson.
+    super::skills::stop_watching();
     if let Some(switch) = a.desktop_stop.lock().unwrap().as_ref() {
         switch.stop();
     }
@@ -622,19 +730,9 @@ pub fn confirm_action(token: String) -> Result<ConfirmedAction> {
     let action = a.gate.lock().unwrap().confirm(&mut engine, &token).map_err(err)?;
     engine.take_motor_commands();
     drop(engine);
-    let done = perform_released(a, &action);
-    let mut engine = a.engine.lock().unwrap();
-    let message = match done {
-        Ok(m) => m,
-        Err(e) => {
-            // Nothing happened, so there is nothing to undo.
-            if engine.undo_stack().last() == Some(&action) {
-                let _ = engine.undo();
-                engine.take_motor_commands();
-            }
-            return Err(anyhow!("confirmed, but could not {e}"));
-        }
-    };
+    // A failed action leaves the undo stack as it is checked (nothing happened to undo).
+    let message = perform_released(a, &action).map_err(|e| anyhow!("confirmed, but could not {e}"))?;
+    let engine = a.engine.lock().unwrap();
     Ok(ConfirmedAction { action, message, undo_stack: engine.undo_stack() })
 }
 
@@ -1120,9 +1218,7 @@ fn with_screen<T>(f: impl FnOnce(&mut DesktopControl) -> Result<T, String>) -> R
     let a = AGENT.get().ok_or("Sigma is not started yet")?;
     let mut desktop = a.desktop.lock().unwrap();
     if desktop.is_none() {
-        let d = DesktopControl::native()?;
-        *a.desktop_stop.lock().unwrap() = Some(d.stop_switch());
-        *desktop = Some(d);
+        *desktop = Some(new_desktop(a)?);
     }
     f(desktop.as_mut().expect("just created"))
 }
@@ -1419,4 +1515,232 @@ pub fn init_app() {
         std::env::set_var("RUST_LIB_BACKTRACE", "0");
     }
     flutter_rust_bridge::setup_default_user_utils();
+}
+
+// ---------------------------------------------------------------------------------------
+// Common-sense knowledge (sigma_core::commonsense)
+
+/// The common-sense knowledge on this device, and any download or import under way.
+pub struct CommonSenseStatus {
+    /// Whether a store is installed and answering.
+    pub installed: bool,
+    pub concepts: u32,
+    pub assertions: u32,
+    /// Size of the store on disk.
+    pub bytes_on_disk: u32,
+    /// Size of the download, for the consent prompt.
+    pub download_bytes: u32,
+    /// A download or import is running.
+    pub busy: bool,
+    /// What it is doing ("Downloading", "Reading", "Writing"), empty when idle.
+    pub stage: String,
+    /// From 0 to 1.
+    pub progress: f64,
+    /// Why the last download or import failed, if it did.
+    pub error: Option<String>,
+    /// Where the knowledge comes from and its license, to show the user.
+    pub attribution: String,
+}
+
+#[flutter_rust_bridge::frb(ignore)]
+#[derive(Default)]
+struct CommonSenseJob {
+    busy: bool,
+    stage: String,
+    progress: f64,
+    error: Option<String>,
+}
+
+static COMMONSENSE_JOB: Mutex<CommonSenseJob> =
+    Mutex::new(CommonSenseJob { busy: false, stage: String::new(), progress: 0.0, error: None });
+static COMMONSENSE_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How much common-sense knowledge this device has, and how a download is going.
+pub fn commonsense_status() -> Result<CommonSenseStatus> {
+    let a = agent()?;
+    let engine = a.engine.lock().unwrap();
+    let cs = engine.commonsense();
+    let job = COMMONSENSE_JOB.lock().unwrap();
+    Ok(CommonSenseStatus {
+        installed: cs.is_some(),
+        concepts: cs.map_or(0, |s| s.concepts()) as u32,
+        assertions: cs.map_or(0, |s| s.edges()) as u32,
+        bytes_on_disk: cs.and_then(|s| std::fs::metadata(s.path()).ok()).map_or(0, |m| m.len()) as u32,
+        download_bytes: commonsense::CONCEPTNET_BYTES as u32,
+        busy: job.busy,
+        stage: job.stage.clone(),
+        progress: job.progress,
+        error: job.error.clone(),
+        attribution: commonsense::ATTRIBUTION.to_string(),
+    })
+}
+
+/// Downloads ConceptNet 5.7 (about 500 MB, once) and keeps its English common sense on this
+/// device (about 65 MB), in the background: `commonsense_status` reports progress. The
+/// download is checked against its pinned digest before it replaces what is installed.
+pub fn download_commonsense() -> Result<()> {
+    start_commonsense_job(None)
+}
+
+/// Imports common-sense knowledge from a ConceptNet assertions file already on this device
+/// (`conceptnet-assertions-5.7.0.csv.gz`, or the uncompressed `.csv`), in the background.
+pub fn import_commonsense_file(path: String) -> Result<()> {
+    start_commonsense_job(Some(PathBuf::from(path)))
+}
+
+/// Stops a download or import; what was installed stays.
+pub fn cancel_commonsense() {
+    COMMONSENSE_CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Removes the common-sense knowledge from this device. False if there was none.
+pub fn forget_commonsense() -> Result<bool> {
+    let a = agent()?;
+    let had = a.engine.lock().unwrap().commonsense().is_some();
+    a.engine.lock().unwrap().set_commonsense(None);
+    let path = a.storage_dir.join(commonsense::FILE_NAME);
+    let existed = path.exists();
+    if existed {
+        std::fs::remove_file(&path)?;
+    }
+    Ok(had || existed)
+}
+
+fn set_job(f: impl FnOnce(&mut CommonSenseJob)) {
+    f(&mut COMMONSENSE_JOB.lock().unwrap());
+}
+
+fn start_commonsense_job(file: Option<PathBuf>) -> Result<()> {
+    let a = agent()?;
+    {
+        let mut job = COMMONSENSE_JOB.lock().unwrap();
+        if job.busy {
+            return Err(anyhow!("common-sense knowledge is already being installed"));
+        }
+        *job = CommonSenseJob { busy: true, stage: "Starting".into(), ..Default::default() };
+    }
+    COMMONSENSE_CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
+    let (dir, engine) = (a.storage_dir.clone(), a.engine.clone());
+    let handle = a.rt.handle().clone();
+    std::thread::spawn(move || {
+        let result = install_commonsense(&dir, &engine, file, &handle);
+        set_job(|j| {
+            j.busy = false;
+            j.stage.clear();
+            j.error = result.err();
+            if j.error.is_none() {
+                j.progress = 1.0;
+            }
+        });
+    });
+    Ok(())
+}
+
+/// Bytes from the network, as a `Read` for the importer (which runs on this thread).
+#[flutter_rust_bridge::frb(ignore)]
+struct ChannelReader {
+    rx: tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
+    buf: Vec<u8>,
+    at: usize,
+}
+
+impl std::io::Read for ChannelReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while self.at >= self.buf.len() {
+            match self.rx.blocking_recv() {
+                Some(Ok(chunk)) => (self.buf, self.at) = (chunk, 0),
+                Some(Err(e)) => return Err(std::io::Error::other(e)),
+                // The sender finished: the end of the download.
+                None => return Ok(0),
+            }
+        }
+        let n = out.len().min(self.buf.len() - self.at);
+        out[..n].copy_from_slice(&self.buf[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+fn install_commonsense(
+    dir: &std::path::Path,
+    engine: &Arc<Mutex<SigmaEngine>>,
+    file: Option<PathBuf>,
+    rt: &tokio::runtime::Handle,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    // Written beside the installed store, which stays in use until the new one is complete.
+    let staged = dir.join(format!("{}.new", commonsense::FILE_NAME));
+    let limits = commonsense::Limits::default();
+    let (total, downloading) = match &file {
+        Some(p) => (std::fs::metadata(p).map_err(|e| format!("{}: {e}", p.display()))?.len(), false),
+        None => (commonsense::CONCEPTNET_BYTES, true),
+    };
+    let mut progress = |p: &commonsense::Progress| {
+        set_job(|j| {
+            if p.writing {
+                j.stage = "Writing".into();
+                j.progress = 0.97;
+            } else {
+                j.stage = if downloading { "Downloading".into() } else { "Reading".into() };
+                j.progress = (p.bytes as f64 / total.max(1) as f64).min(1.0) * 0.95;
+            }
+        });
+        !COMMONSENSE_CANCEL.load(Ordering::SeqCst)
+    };
+    let report = match file {
+        Some(path) => {
+            let f = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let gz = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gz"));
+            // The official file is checked; another ConceptNet export is taken as it is.
+            let official = total == commonsense::CONCEPTNET_BYTES;
+            let expect = official.then_some((commonsense::CONCEPTNET_BYTES, commonsense::CONCEPTNET_BLAKE3));
+            commonsense::import_conceptnet(f, gz, &staged, &limits, expect, &mut progress)?
+        }
+        None => {
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, String>>(64);
+            rt.spawn(async move {
+                let _ = rustls::crypto::ring::default_provider().install_default();
+                let client = match reqwest::Client::builder()
+                    .user_agent(web::USER_AGENT)
+                    .connect_timeout(std::time::Duration::from_secs(20))
+                    .build()
+                {
+                    Ok(c) => c,
+                    Err(e) => return drop(tx.send(Err(e.to_string())).await),
+                };
+                let mut response =
+                    match client.get(commonsense::CONCEPTNET_URL).send().await.and_then(|r| r.error_for_status()) {
+                        Ok(r) => r,
+                        Err(e) => return drop(tx.send(Err(format!("couldn't download ConceptNet: {e}"))).await),
+                    };
+                loop {
+                    match response.chunk().await {
+                        Ok(Some(bytes)) => {
+                            // The importer stopped (cancelled or failed): stop downloading.
+                            if tx.send(Ok(bytes.to_vec())).await.is_err() {
+                                return;
+                            }
+                        }
+                        Ok(None) => return,
+                        Err(e) => return drop(tx.send(Err(format!("the download broke off: {e}"))).await),
+                    }
+                }
+            });
+            let reader = ChannelReader { rx, buf: Vec::new(), at: 0 };
+            let expect = Some((commonsense::CONCEPTNET_BYTES, commonsense::CONCEPTNET_BLAKE3));
+            commonsense::import_conceptnet(reader, true, &staged, &limits, expect, &mut progress)?
+        }
+    };
+    eprintln!("sigma: common sense installed: {} concepts, {} assertions", report.concepts, report.edges);
+    // Swap: close the old store, put the new one in its place, open it.
+    let path = dir.join(commonsense::FILE_NAME);
+    let mut e = engine.lock().unwrap();
+    e.set_commonsense(None);
+    if path.exists() {
+        std::fs::remove_file(&path).map_err(|x| format!("replacing {}: {x}", path.display()))?;
+    }
+    std::fs::rename(&staged, &path).map_err(|x| format!("installing {}: {x}", path.display()))?;
+    let store = commonsense::Store::open(&path, limits.cache_bytes)?;
+    e.set_commonsense(Some(Arc::new(store)));
+    Ok(())
 }

@@ -13,9 +13,35 @@ struct Log {
     /// What is on the fake screen, by name.
     items: Vec<ScreenItem>,
     /// Open windows, front first.
-    windows: Vec<String>,
+    windows: Vec<WindowInfo>,
+    /// The fake can list its windows (a platform that can't: false).
+    no_window_list: bool,
+    /// The window Enter (the search's best match) opens, once.
+    enter_opens: Option<String>,
+    /// The window a left click (a double-click on an icon) opens, once.
+    click_opens: Option<String>,
+    /// Clicks change the screen.
+    clicks_change_screen: bool,
+    /// Pressing by name (accessibility) changes the screen.
+    invoke_changes_screen: bool,
+    /// Close requests ignored before one works.
+    close_ignored: usize,
+    /// A close request opens this question instead of closing.
+    close_asks: Option<String>,
+    next_id: u64,
     /// What the screen shows, when a test draws it.
     frame: Option<(u32, u32, Vec<u8>)>,
+}
+
+impl Log {
+    fn open_window(&mut self, title: &str) {
+        self.next_id += 1;
+        self.windows.insert(0, WindowInfo { id: 1000 + self.next_id, title: title.into(), app: String::new() });
+    }
+}
+
+fn win(id: u64, title: &str) -> WindowInfo {
+    WindowInfo { id, title: title.into(), app: String::new() }
 }
 
 #[derive(Clone, Default)]
@@ -32,7 +58,16 @@ impl InputDevice for Fake {
         Ok(())
     }
     fn button(&mut self, b: MouseButton, p: Press) -> Result<(), String> {
-        self.0.lock().unwrap().events.push(format!("{b:?} {p:?}"));
+        let mut l = self.0.lock().unwrap();
+        l.events.push(format!("{b:?} {p:?}"));
+        if b == MouseButton::Left && p == Press::Click {
+            if let Some(w) = l.click_opens.take() {
+                l.open_window(&w);
+            }
+            if l.clicks_change_screen {
+                l.frame_gray = l.frame_gray.wrapping_add(60);
+            }
+        }
         Ok(())
     }
     fn scroll(&mut self, dy: i32) -> Result<(), String> {
@@ -51,7 +86,13 @@ impl InputDevice for Fake {
         if k == Key::F(12) {
             return Err("no such key here".into());
         }
-        self.0.lock().unwrap().events.push(format!("{k:?} {p:?}"));
+        let mut l = self.0.lock().unwrap();
+        l.events.push(format!("{k:?} {p:?}"));
+        if k == Key::Enter {
+            if let Some(w) = l.enter_opens.take() {
+                l.open_window(&w);
+            }
+        }
         Ok(())
     }
 }
@@ -61,12 +102,36 @@ impl Screen for Fake {
         let mut l = self.0.lock().unwrap();
         let k = match name {
             None => (!l.windows.is_empty()).then_some(0),
-            Some(n) => l.windows.iter().position(|w| w.to_lowercase().contains(&n.to_lowercase())),
+            Some(n) => l.windows.iter().position(|w| w.title.to_lowercase().contains(&n.to_lowercase())),
         }
         .ok_or("no such window")?;
-        let w = l.windows.remove(k);
-        l.events.push(format!("close {w}"));
-        Ok(w)
+        let title = l.windows[k].title.clone();
+        l.events.push(format!("close {title}"));
+        if let Some(q) = l.close_asks.take() {
+            l.open_window(&q);
+        } else if l.close_ignored > 0 {
+            l.close_ignored -= 1;
+        } else {
+            l.windows.remove(k);
+        }
+        Ok(title)
+    }
+    fn windows(&mut self) -> Result<Vec<WindowInfo>, String> {
+        let l = self.0.lock().unwrap();
+        if l.no_window_list {
+            return Err("no window list here".into());
+        }
+        Ok(l.windows.clone())
+    }
+    fn invoke(&mut self, name: &str) -> Result<String, String> {
+        let mut l = self.0.lock().unwrap();
+        l.events.push(format!("invoke {name}"));
+        if l.invoke_changes_screen {
+            l.frame_gray = l.frame_gray.wrapping_add(60);
+            Ok(name.into())
+        } else {
+            Err("can't be pressed that way".into())
+        }
     }
     fn items(&mut self) -> Result<Vec<ScreenItem>, String> {
         Ok(self.0.lock().unwrap().items.clone())
@@ -75,10 +140,21 @@ impl Screen for Fake {
         Ok(Bounds { x: 0, y: 0, width: 1920, height: 1080 })
     }
     fn capture(&mut self) -> Result<Frame, String> {
-        if let Some((width, height, rgba)) = self.0.lock().unwrap().frame.clone() {
+        let (drawn, g) = {
+            let l = self.0.lock().unwrap();
+            (l.frame.clone(), l.frame_gray)
+        };
+        if let Some((width, height, mut rgba)) = drawn {
+            // A click that changes the screen shows in a strip at the bottom right.
+            if g != 0 {
+                for y in height - 10..height {
+                    for x in width - 40..width {
+                        rgba[((y * width + x) * 4) as usize..][..3].fill(g);
+                    }
+                }
+            }
             return Ok(Frame { width, height, rgba });
         }
-        let g = self.0.lock().unwrap().frame_gray;
         let (width, height) = (64, 36);
         let mut rgba = vec![g; (width * height * 4) as usize];
         // The right half stays black, so a gray change moves half the cells.
@@ -97,7 +173,9 @@ impl Screen for Fake {
 fn control() -> (DesktopControl, Fake) {
     let fake = Fake::default();
     fake.0.lock().unwrap().cursor = (500, 500);
-    let c = DesktopControl::new(Box::new(fake.clone()), Box::new(fake.clone())).with_min_interval(Duration::ZERO);
+    let c = DesktopControl::new(Box::new(fake.clone()), Box::new(fake.clone()))
+        .with_min_interval(Duration::ZERO)
+        .with_check_timing(CheckTiming::instant());
     (c, fake)
 }
 
@@ -241,22 +319,101 @@ fn app_predicates_are_tidy() {
     assert_eq!(app_predicate("EXCEL.EXE"), "desktop.app.excel");
 }
 
+fn search_keys() -> Vec<&'static str> {
+    if cfg!(target_os = "macos") {
+        vec!["Meta Down", "Space Click", "Meta Up"]
+    } else {
+        vec!["Meta Click"]
+    }
+}
+
 #[test]
-fn open_searches_for_the_app_and_starts_it() {
+fn open_searches_for_the_app_and_checks_its_window_appeared() {
     let (mut c, f) = control();
     c.set_control(true);
-    assert_eq!(c.execute("desktop.open(notepad)").unwrap().unwrap(), "open \"notepad\"");
-    let search: &[&str] =
-        if cfg!(target_os = "macos") { &["Meta Down", "Space Click", "Meta Up"] } else { &["Meta Click"] };
-    let mut expected: Vec<&str> = search.to_vec();
+    f.0.lock().unwrap().enter_opens = Some("Untitled - Notepad".into());
+    let r = c.perform_checked("desktop.open(notepad)").unwrap();
+    assert_eq!(r.outcome, Outcome::Worked);
+    assert_eq!(r.message, "opened \"notepad\": I can see \"Untitled - Notepad\" open");
+    let mut expected = search_keys();
     expected.extend(["text notepad", "Enter Click"]);
     assert_eq!(events(&f), expected);
+    assert_eq!(c.learned_open_methods(), [("notepad".to_string(), OpenMethod::Search)]);
     // Stop pressed while the search opens: nothing is typed.
     let stop = c.stop_switch();
     f.0.lock().unwrap().stop_on_text = None;
     stop.stop();
     assert!(c.execute("desktop.open(notepad)").unwrap().is_err());
     assert!(events(&f).is_empty());
+}
+
+#[test]
+fn an_open_that_shows_no_window_is_a_failure_and_the_search_is_closed() {
+    let (mut c, f) = control();
+    c.set_control(true);
+    let r = c.perform_checked("desktop.open(notepad)").unwrap();
+    assert_eq!(r.outcome, Outcome::Failed);
+    assert!(r.message.contains("no window for it appeared"), "{}", r.message);
+    assert_eq!(events(&f).last().map(String::as_str), Some("Escape Click"), "the search box is not left open");
+    assert!(c.learned_open_methods().is_empty());
+}
+
+#[test]
+fn when_double_clicking_opens_nothing_the_search_is_tried_and_remembered() {
+    let (mut c, f) = control();
+    c.set_control(true);
+    {
+        let mut l = f.0.lock().unwrap();
+        l.items = vec![item("Notepad.lnk", (40, 40))];
+        l.enter_opens = Some("Untitled - Notepad".into());
+    }
+    let r = c.perform_checked("desktop.open(Notepad)").unwrap();
+    assert_eq!(r.outcome, Outcome::Worked, "{}", r.message);
+    assert!(r.message.contains("the first way didn't work"), "{}", r.message);
+    let mut expected = vec!["move 40,40", "Left Click", "Left Click"];
+    expected.extend(search_keys());
+    expected.extend(["text Notepad", "Enter Click"]);
+    assert_eq!(events(&f), expected);
+    // Next time the search comes first, though the icon is still there.
+    f.0.lock().unwrap().enter_opens = Some("Untitled - Notepad".into());
+    c.perform_checked("desktop.open(notepad)").unwrap();
+    assert_eq!(events(&f)[0], search_keys()[0]);
+    // And it survives a restart.
+    let learned = c.learned_open_methods();
+    let (mut c2, f2) = control();
+    c2.set_learned_open_methods(learned);
+    c2.set_control(true);
+    f2.0.lock().unwrap().items = vec![item("Notepad.lnk", (40, 40))];
+    f2.0.lock().unwrap().enter_opens = Some("Notepad".into());
+    assert_eq!(c2.perform_checked("desktop.open(Notepad)").unwrap().outcome, Outcome::Worked);
+    assert_eq!(events(&f2)[0], search_keys()[0]);
+}
+
+#[test]
+fn an_app_already_open_counts_when_it_comes_to_the_front() {
+    let (mut c, f) = control();
+    c.set_control(true);
+    f.0.lock().unwrap().windows = vec![win(1, "Projects"), win(2, "Spotify")];
+    // The search brings the running app to the front instead of opening another window.
+    let fake = f.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        fake.0.lock().unwrap().windows.swap(0, 1);
+    });
+    let mut c = c.with_check_timing(CheckTiming { open: Duration::from_secs(3), ..CheckTiming::instant() });
+    let r = c.perform_checked("desktop.open(spotify)").unwrap();
+    assert_eq!(r.outcome, Outcome::Worked, "{}", r.message);
+    assert!(r.message.contains("already open"), "{}", r.message);
+}
+
+#[test]
+fn without_a_window_list_an_open_says_it_was_not_checked() {
+    let (mut c, f) = control();
+    c.set_control(true);
+    f.0.lock().unwrap().no_window_list = true;
+    let r = c.perform_checked("desktop.open(notepad)").unwrap();
+    assert_eq!(r.outcome, Outcome::Unchecked);
+    assert_eq!(r.message, "open \"notepad\" (I couldn't check that it opened)");
 }
 
 fn item(name: &str, center: (i32, i32)) -> ScreenItem {
@@ -273,7 +430,11 @@ fn things_on_screen_are_found_and_clicked_by_name() {
     assert_eq!(find_item(&items, "music"), None);
 
     let (mut c, f) = control();
-    f.0.lock().unwrap().items = items;
+    {
+        let mut l = f.0.lock().unwrap();
+        l.items = items;
+        l.clicks_change_screen = true;
+    }
     c.set_control(true);
     assert_eq!(c.screen_items().unwrap().len(), 3);
     assert_eq!(c.execute("desktop.double_click_on(Projects)").unwrap().unwrap(), "double-click \"Projects\"");
@@ -281,8 +442,31 @@ fn things_on_screen_are_found_and_clicked_by_name() {
     let missing = c.execute("desktop.click_on(Music)").unwrap().unwrap_err();
     assert!(missing.contains("can't see"), "{missing}");
     // Open: what is on screen by that name is double-clicked, not searched for.
+    f.0.lock().unwrap().click_opens = Some("Untitled - Notepad".into());
     c.execute("desktop.open(Notepad)").unwrap().unwrap();
     assert_eq!(events(&f), ["move 40,40", "Left Click", "Left Click"]);
+}
+
+#[test]
+fn a_click_that_changes_nothing_is_pressed_another_way_or_reported() {
+    let (mut c, f) = control();
+    c.set_control(true);
+    f.0.lock().unwrap().items = vec![item("OK", (300, 300))];
+    // Nothing changes either way: a failure, said plainly.
+    let r = c.perform_checked("desktop.click_on(OK)").unwrap();
+    assert_eq!(r.outcome, Outcome::Failed);
+    assert!(r.message.contains("nothing on the screen changed"), "{}", r.message);
+    assert_eq!(events(&f), ["move 300,300", "Left Click", "invoke OK"]);
+    // Pressing it through accessibility works.
+    f.0.lock().unwrap().invoke_changes_screen = true;
+    let r = c.perform_checked("desktop.click_on(OK)").unwrap();
+    assert_eq!(r.outcome, Outcome::Worked);
+    assert!(r.message.contains("accessibility"), "{}", r.message);
+    // A right-click is never swapped for a press.
+    f.0.lock().unwrap().invoke_changes_screen = false;
+    let r = c.perform_checked("desktop.right_click_on(OK)").unwrap();
+    assert_eq!(r.outcome, Outcome::Failed);
+    assert_eq!(events(&f), ["move 300,300", "Left Click", "invoke OK", "move 300,300", "Right Click"]);
 }
 
 #[test]
@@ -294,12 +478,13 @@ fn quick_access_names_are_cleaned() {
 }
 
 #[test]
-fn windows_are_closed_by_name_or_the_front_one() {
+fn windows_are_closed_by_name_or_the_front_one_and_checked_gone() {
     let (mut c, f) = control();
-    f.0.lock().unwrap().windows = vec!["Untitled - Notepad".into(), "Projects".into()];
+    f.0.lock().unwrap().windows = vec![win(1, "Untitled - Notepad"), win(2, "Projects")];
     assert!(c.execute("desktop.close(notepad)").unwrap().is_err(), "control is off");
     c.set_control(true);
-    assert_eq!(c.execute("desktop.close(notepad)").unwrap().unwrap(), "close \"notepad\"");
+    let r = c.perform_checked("desktop.close(notepad)").unwrap();
+    assert_eq!((r.outcome, r.message.as_str()), (Outcome::Worked, "closed \"Untitled - Notepad\": its window is gone"));
     assert_eq!(events(&f), ["close Untitled - Notepad"]);
     c.execute("desktop.close").unwrap().unwrap();
     assert_eq!(events(&f), ["close Projects"]);
@@ -350,6 +535,7 @@ fn things_nobody_named_are_found_by_sight() {
     let (c, f) = control();
     let mut c = c.with_reader(Box::new(FakeOcr(lines)));
     f.0.lock().unwrap().frame = Some((400, 200, px));
+    f.0.lock().unwrap().clicks_change_screen = true;
     c.set_control(true);
     // Text read on screen is clicked where it is.
     assert_eq!(c.execute("desktop.click_on(Save)").unwrap().unwrap(), "click \"Save\"");
@@ -376,11 +562,57 @@ fn things_nobody_named_are_found_by_sight() {
     let missing = c.execute("desktop.click_on(the picture)").unwrap().unwrap_err();
     assert!(missing.contains("can't see"), "{missing}");
     assert!(events(&f).is_empty());
-    // Questions need no control.
+    // Questions need no control (the clicks' mark on the screen wiped first).
     c.set_control(false);
+    f.0.lock().unwrap().frame_gray = 0;
     assert_eq!(c.answer(&Question::Read).unwrap(), "On the screen it says:\nSave");
     let where_ = c.answer(&Question::Where("the icon left of Save".into())).unwrap();
     assert_eq!(where_, "The black plus icon is at the top left of the screen, next to \"Save\".");
     let d = c.answer(&Question::Describe).unwrap();
     assert!(d.starts_with("I see 1 word, 2 icons and 1 empty box."), "{d}");
+}
+
+#[test]
+fn a_window_that_stays_open_is_asked_again_or_left_to_the_user() {
+    let (mut c, f) = control();
+    c.set_control(true);
+    // Ignores the first request: asked once more.
+    {
+        let mut l = f.0.lock().unwrap();
+        l.windows = vec![win(1, "Report.docx - Word")];
+        l.close_ignored = 1;
+    }
+    let r = c.perform_checked("desktop.close(word)").unwrap();
+    assert_eq!(r.outcome, Outcome::Worked);
+    assert!(r.message.contains("second try"), "{}", r.message);
+    assert_eq!(events(&f), ["close Report.docx - Word", "close Report.docx - Word"]);
+    // Asks whether to save: that is the user's to answer, and Sigma says so.
+    {
+        let mut l = f.0.lock().unwrap();
+        l.windows = vec![win(1, "Report.docx - Word")];
+        l.close_asks = Some("Microsoft Word".into());
+    }
+    let r = c.perform_checked("desktop.close(word)").unwrap();
+    assert_eq!(r.outcome, Outcome::Failed);
+    assert!(r.message.contains("still open") && r.message.contains("save"), "{}", r.message);
+    assert_eq!(events(&f), ["close Report.docx - Word"], "the question is not dismissed");
+    // Never closes: a failure, not a claim.
+    {
+        let mut l = f.0.lock().unwrap();
+        l.windows = vec![win(1, "Stubborn")];
+        l.close_ignored = 5;
+    }
+    let r = c.perform_checked("desktop.close(stubborn)").unwrap();
+    assert_eq!(r.outcome, Outcome::Failed);
+    assert!(r.message.contains("still open"), "{}", r.message);
+}
+
+#[test]
+fn moves_are_checked_and_refusals_are_not_tried() {
+    let (mut c, _f) = control();
+    assert_eq!(c.perform_checked("desktop.move(10,10)").unwrap().outcome, Outcome::NotTried);
+    c.set_control(true);
+    assert_eq!(c.perform_checked("desktop.move(10,10)").unwrap().outcome, Outcome::Worked);
+    assert_eq!(c.perform_checked("desktop.scroll(3)").unwrap().outcome, Outcome::Unchecked);
+    assert_eq!(c.perform_checked("desktop.move(99999,10)").unwrap().outcome, Outcome::NotTried);
 }

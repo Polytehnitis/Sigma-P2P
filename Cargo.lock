@@ -4277,6 +4277,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "ed25519-dalek 2.2.0",
+ "flate2",
  "ndarray",
  "pollster",
  "postcard",
@@ -4311,6 +4312,7 @@ dependencies = [
  "sigma-vision",
  "uiautomation",
  "windows 0.62.2",
+ "windows-sys 0.61.2",
  "x11rb",
  "xcap",
 ]

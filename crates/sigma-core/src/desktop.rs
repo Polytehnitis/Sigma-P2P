@@ -32,6 +32,8 @@ pub const SPOKEN_SCROLL: i32 = 5;
 pub const MAX_SCROLL: i32 = 50;
 /// Coordinates are clamped to this range before they reach the actuator.
 pub const MAX_COORD: i32 = 32_767;
+/// Longest pause one `desktop.wait(ms)` may hold (milliseconds).
+pub const MAX_WAIT_MS: u32 = 30_000;
 
 /// A pointer button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,6 +172,9 @@ pub enum DesktopAction {
     /// double-clicked, otherwise the system's search is used: the Start
     /// menu on Windows, Spotlight on macOS, the activities search on Linux.
     Open(String),
+    /// Waits this many milliseconds before the next action (an app opening, a page
+    /// loading). Learned skills put it between their steps.
+    Wait(u32),
 }
 
 impl DesktopAction {
@@ -245,6 +250,11 @@ impl DesktopAction {
                 Ok(DesktopAction::TypeText(text.to_string()))
             }
             "open" => Ok(DesktopAction::Open(name(args)?)),
+            "wait" => match numbers(args.ok_or("wait needs milliseconds")?)?.as_slice() {
+                [ms] if *ms > 0 && *ms as u32 <= MAX_WAIT_MS => Ok(DesktopAction::Wait(*ms as u32)),
+                [_] => Err("wait out of range"),
+                _ => Err("expected one number of milliseconds"),
+            },
             "close" if args.is_none() => Ok(DesktopAction::Close(None)),
             "close" => Ok(DesktopAction::Close(Some(name(args)?))),
             "key" => {
@@ -263,7 +273,13 @@ impl DesktopAction {
     /// Whether the user must confirm this command every time. Only pointer moves and
     /// scrolling run on their own: they change nothing that cannot be put back.
     pub fn needs_confirmation(&self) -> bool {
-        !matches!(self, DesktopAction::MoveTo { .. } | DesktopAction::UndoMove | DesktopAction::Scroll { .. })
+        !matches!(
+            self,
+            DesktopAction::MoveTo { .. }
+                | DesktopAction::UndoMove
+                | DesktopAction::Scroll { .. }
+                | DesktopAction::Wait(_)
+        )
     }
 
     /// The action that undoes this one, if any.
@@ -311,6 +327,11 @@ impl DesktopAction {
             DesktopAction::Open(name) => format!("open \"{name}\""),
             DesktopAction::Close(None) => "close the front window".into(),
             DesktopAction::Close(Some(name)) => format!("close \"{name}\""),
+            DesktopAction::Wait(ms) if ms % 1000 == 0 => {
+                let s = ms / 1000;
+                format!("wait {s} second{}", if s == 1 { "" } else { "s" })
+            }
+            DesktopAction::Wait(ms) => format!("wait {:.1} seconds", *ms as f32 / 1000.0),
         }
     }
 }
@@ -348,6 +369,7 @@ impl fmt::Display for DesktopAction {
             DesktopAction::Open(name) => write!(f, "{PREFIX}open({name})"),
             DesktopAction::Close(None) => write!(f, "{PREFIX}close"),
             DesktopAction::Close(Some(name)) => write!(f, "{PREFIX}close({name})"),
+            DesktopAction::Wait(ms) => write!(f, "{PREFIX}wait({ms})"),
         }
     }
 }
@@ -500,6 +522,27 @@ pub fn from_words(text: &str) -> Option<DesktopAction> {
             let n = typed.chars().count();
             (n > 0 && n <= MAX_TEXT && !typed.chars().any(char::is_control))
                 .then(|| DesktopAction::TypeText(typed.to_string()))
+        }
+        // "wait 2 seconds", "wait a moment", "wait half a second".
+        ["wait" | "pause", args @ ..] if !args.is_empty() => {
+            let n = args.iter().find_map(|a| a.parse::<f32>().ok());
+            let unit_ms = if args.iter().any(|a| a.starts_with("milli") || *a == "ms") {
+                1.0
+            } else if args.iter().any(|a| a.starts_with("min")) {
+                60_000.0
+            } else {
+                1000.0
+            };
+            let ms = match (n, args) {
+                (Some(n), _) => n * unit_ms,
+                (None, ["half", "a", "second"]) => 500.0,
+                (None, ["a", "moment" | "second" | "sec" | "bit"]) => 1000.0,
+                (None, ["one", "second" | "sec"]) => 1000.0,
+                (None, ["a", "few", "seconds" | "secs"]) => 3000.0,
+                _ => return None,
+            };
+            let ms = ms.round();
+            (ms >= 1.0 && ms <= MAX_WAIT_MS as f32).then_some(DesktopAction::Wait(ms as u32))
         }
         // "close Notepad", "quit Chrome", "close this window", "close it".
         ["close" | "quit" | "exit", what @ ..] => {

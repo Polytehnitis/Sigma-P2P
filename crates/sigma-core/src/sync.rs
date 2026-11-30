@@ -180,6 +180,13 @@ pub mod keys {
         format!("{ROUTINE}{}", crate::language::normalize(sentence))
     }
 
+    /// A skill Sigma learned (see [`crate::procedures`]), by its normalized name.
+    pub const PROCEDURE: &str = "procedure/";
+
+    pub fn procedure(name: &str) -> String {
+        format!("{PROCEDURE}{}", crate::procedures::key(name))
+    }
+
     pub fn device(pubkey: &[u8; 32]) -> String {
         format!("{DEVICE}{}", crypto::to_hex(pubkey))
     }

@@ -117,6 +117,12 @@ const IRREGULAR: &[(&str, &str)] = &[
     ("police officers", "police officer"),
 ];
 
+/// The words a "what is …?" question may have besides the concept it asks about.
+const WHAT_WORDS: &[&str] = &[
+    "what", "is", "are", "a", "an", "the", "tell", "me", "about", "describe", "define", "do", "does", "you", "know",
+    "sigma", "please", "exactly", "s", "an", "of", "meant", "by", "mean", "means", "can", "could",
+];
+
 fn with_article(w: &str) -> String {
     if MASS.contains(&w) {
         w.to_string()
@@ -314,7 +320,8 @@ impl SigmaEngine {
                     None => format!("No, {} is not {} that I know of.", with_article(x), with_article(y)),
                 })
             }
-            [m] if asks_what => {
+            // "What is a cake?", not "what do you need to bake a cake?".
+            [m] if asks_what && rest.iter().all(|w| WHAT_WORDS.contains(&w.as_str())) => {
                 let c = &m.concept;
                 let parents = self.cyc_parents(c);
                 if parents.is_empty() {

@@ -18,7 +18,7 @@
 //! state or storage, and so cannot come from engine state, skill data or a peer: the host
 //! hands it to its UI, and the UI hands it back when the user approves.
 
-use crate::{crypto, desktop, files, NodeIdentity, SigmaEngine};
+use crate::{crypto, desktop, files, NodeIdentity, PredicateRole, SigmaEngine};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -103,6 +103,11 @@ pub struct PendingAction {
     pub id: u64,
     pub action: String,
 }
+
+/// Reward for an action whose effect the actuator saw ([`SigmaEngine::action_result`]).
+pub const ACTION_WORKED_REWARD: f32 = 0.3;
+/// Reward for an action that did not work: a failure teaches more than a success.
+pub const ACTION_FAILED_REWARD: f32 = -0.6;
 
 /// The result of [`SigmaEngine::undo`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -240,8 +245,51 @@ impl SigmaEngine {
         }
         self.safety.pending = None;
         self.push_undo(action);
+        self.note_requested(action);
         self.motor.push(action.to_string());
         Ok(())
+    }
+
+    /// Tells the engine what came of `action` once the actuator carried it out and looked for
+    /// its effect: it `worked`, or it did not. Sigma learns from it as from the user's feedback,
+    /// only more gently ([`ACTION_WORKED_REWARD`], [`ACTION_FAILED_REWARD`]):
+    ///
+    /// * An action the last decision chose has that decision's chain reinforced (or weakened),
+    ///   its episode rewarded and its reward model updated, as [`Self::reinforce_factors`] does.
+    /// * Any other (one the user asked for in so many words) is recorded as an episode of its
+    ///   own, with the reward, so recall and [`EpisodicMemory::outcomes`] know how it went.
+    /// * A failed action did nothing, so it leaves the undo stack: there is nothing to undo.
+    ///
+    /// The reward also colours the next cycle's appraisal, as feedback does.
+    ///
+    /// [`EpisodicMemory::outcomes`]: crate::EpisodicMemory::outcomes
+    pub fn action_result(&mut self, action: &str, worked: bool) {
+        let reward = if worked { ACTION_WORKED_REWARD } else { ACTION_FAILED_REWARD };
+        if !worked {
+            self.action_not_taken(action);
+        }
+        let chosen = self.last.as_ref().and_then(|l| l.action).is_some_and(|a| self.vars[a].schema.name == action);
+        if chosen {
+            self.reinforce_factors(reward);
+            return;
+        }
+        self.episodic.record(self.goal_stack.clone(), self.working_memory(), Some(action.to_string()));
+        self.episodic.reward_last(reward);
+        if let Some(&a) = self.index.get(action) {
+            if self.vars[a].schema.role == PredicateRole::Action {
+                self.learn_reward_model(a, reward);
+            }
+        }
+        self.last_reward = reward;
+    }
+
+    /// `action` left the motor buffer but was never carried out (control was off, an earlier
+    /// action failed): it leaves the undo stack, since there is nothing to undo. Nothing is
+    /// learned from it.
+    pub fn action_not_taken(&mut self, action: &str) {
+        if let Some(i) = self.safety.undo.iter().rposition(|e| e.action == action) {
+            self.safety.undo.remove(i);
+        }
     }
 
     /// Releases the action awaiting confirmation into the motor buffer because the user

@@ -11,6 +11,7 @@ import 'avatar/avatar_mood.dart';
 import 'avatar/avatar_view.dart';
 import 'avatar/avatar_window.dart';
 import 'src/rust/api/agent.dart';
+import 'src/rust/api/skills.dart';
 import 'src/rust/frb_generated.dart';
 import 'voice/speech_input.dart';
 import 'voice/speech_model.dart';
@@ -61,11 +62,21 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
   List<String> _devices = const [];
   List<OntologyInfo> _ontologies = const [];
 
+  /// Common-sense knowledge (ConceptNet) on this device, and any download under way.
+  CommonSenseStatus? _commonSense;
+  Timer? _commonSensePoll;
+
   /// What the user told Sigma in plain English, oldest first.
   List<String> _told = const [];
 
   /// "When X, do Y" routines, oldest first.
   List<String> _routines = const [];
+
+  /// Skills Sigma learned: told, shown or noticed.
+  List<LearnedSkill> _skills = const [];
+
+  /// Sigma is watching the user show it a skill.
+  bool _watching = false;
   CognitiveStep? _step;
   ConfirmationRequest? _pending;
   List<String> _undoStack = const [];
@@ -75,6 +86,9 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
   final _desktopSupported = desktopControlSupported();
   DesktopStatus? _desktop;
   List<DesktopEvent> _desktopLog = const [];
+
+  /// What came of the last desktop or file action, as Sigma checked it.
+  ActionOutcome? _lastOutcome;
 
   /// Desktop avatar mode: the window becomes a small always-on-top companion.
   bool _avatar = false;
@@ -131,6 +145,7 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
   @override
   void dispose() {
     _heartbeat?.cancel();
+    _commonSensePoll?.cancel();
     _noteTimer?.cancel();
     _handsFree = false;
     _speech?.dispose();
@@ -208,7 +223,9 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
     final ontologies = await importedOntologies();
     final told = await toldSentences();
     final routines = await routineSentences();
+    final skills = await learnedSkills();
     final plan = await backupPlan();
+    _commonSense = await commonsenseStatus();
     _backupSources.text = plan.sources.join('\n');
     _backupDestination.text = plan.destination;
     setState(() {
@@ -217,6 +234,7 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
       _ontologies = ontologies;
       _told = told;
       _routines = routines;
+      _skills = skills;
       _speechModel = SpeechModelStore(Directory('${dir.path}/sigma/speech'));
     });
     // The spoken-replies choice is kept with Sigma's other data.
@@ -297,6 +315,138 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
     _toast('Forgot "${o.name}"');
   });
 
+  /// Asks before downloading ConceptNet (about 500 MB, once), then installs it in the
+  /// background.
+  Future<void> _downloadCommonSense() => _guard(() async {
+    final status = await commonsenseStatus();
+    if (!mounted) return;
+    final mb = (status.downloadBytes / 1e6).round();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Download common-sense knowledge?'),
+        content: Text(
+          'Sigma will download ConceptNet 5.7 ($mb MB, once) and keep its '
+          'English common sense on this device (about 65 MB). It then '
+          'answers everyday questions such as "what is a knife used for?" '
+          'or "can a poodle bark?" without the internet.\n\n'
+          '${status.attribution}',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Not now'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Download'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await downloadCommonsense();
+    _watchCommonSense();
+  });
+
+  /// Installs common sense from a ConceptNet assertions file already on this device.
+  Future<void> _importCommonSense() => _guard(() async {
+    final file = await FilePicker.pickFile(
+      dialogTitle: 'ConceptNet assertions (.csv.gz)',
+    );
+    final path = file?.path;
+    if (path == null) return;
+    await importCommonsenseFile(path: path);
+    _watchCommonSense();
+  });
+
+  Future<void> _forgetCommonSense() => _guard(() async {
+    await forgetCommonsense();
+    final status = await commonsenseStatus();
+    setState(() => _commonSense = status);
+    _toast('Forgot the common-sense knowledge');
+  });
+
+  /// Polls the download or import until it ends.
+  void _watchCommonSense() {
+    _commonSensePoll?.cancel();
+    _commonSensePoll = Timer.periodic(const Duration(seconds: 1), (t) async {
+      final status = await commonsenseStatus();
+      if (!mounted) return t.cancel();
+      setState(() => _commonSense = status);
+      if (!status.busy) {
+        t.cancel();
+        _toast(
+          status.error != null
+              ? 'Common sense not installed: ${status.error}'
+              : 'Common sense installed: ${_commonSenseSummary(status)}',
+        );
+      }
+    });
+  }
+
+  String _commonSenseSummary(CommonSenseStatus s) =>
+      '${s.concepts} concepts, ${s.assertions} assertions, '
+      '${(s.bytesOnDisk / 1e6).round()} MB';
+
+  List<Widget> _commonSenseTiles() {
+    final cs = _commonSense;
+    if (cs == null) return const [];
+    return [
+      ListTile(
+        dense: true,
+        contentPadding: EdgeInsets.zero,
+        leading: const Icon(Icons.lightbulb_outline),
+        title: const Text('Common sense (ConceptNet)'),
+        subtitle: Text(
+          cs.busy
+              ? '${cs.stage}… ${(cs.progress * 100).round()}%'
+              : cs.installed
+              ? _commonSenseSummary(cs)
+              : 'Not installed. Everyday knowledge: what things are for, '
+                    'where they are, what they can do, causes and effects.',
+        ),
+        trailing: cs.busy
+            ? TextButton(
+                onPressed: () => cancelCommonsense(),
+                child: const Text('Cancel'),
+              )
+            : cs.installed
+            ? IconButton(
+                tooltip: 'Forget',
+                onPressed: _busy ? null : _forgetCommonSense,
+                icon: const Icon(Icons.delete_outline),
+              )
+            : null,
+      ),
+      if (cs.busy) LinearProgressIndicator(value: cs.progress),
+      if (!cs.busy)
+        Wrap(
+          spacing: 8,
+          children: [
+            OutlinedButton.icon(
+              key: const Key('download-commonsense'),
+              onPressed: _busy ? null : _downloadCommonSense,
+              icon: const Icon(Icons.download),
+              label: Text(
+                cs.installed
+                    ? 'Download again'
+                    : 'Download (${(cs.downloadBytes / 1e6).round()} MB)',
+              ),
+            ),
+            OutlinedButton.icon(
+              key: const Key('import-commonsense'),
+              onPressed: _busy ? null : _importCommonSense,
+              icon: const Icon(Icons.folder_open),
+              label: const Text('From a ConceptNet file'),
+            ),
+          ],
+        ),
+      if (cs.installed)
+        Text(cs.attribution, style: Theme.of(context).textTheme.bodySmall),
+    ];
+  }
+
   String _ontologySummary(OntologyInfo o) =>
       '${o.classes} classes, ${o.individuals} individuals, ${o.facts} facts';
 
@@ -363,6 +513,10 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
       }
     });
     final failed = step.desktopEvents.where((e) => !e.ok).firstOrNull;
+    final shown = failed ?? step.desktopEvents.lastOrNull;
+    _lastOutcome = shown == null
+        ? null
+        : ActionOutcome(ok: shown.ok, message: shown.message);
     final backedUp = step.desktopEvents
         .where((e) => e.ok && e.action.startsWith('files.'))
         .lastOrNull;
@@ -375,7 +529,37 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
     } else if (step.routinesFired.isNotEmpty) {
       _toast('Routine: ${step.routinesFired.join('; ')}');
     }
+    // Sigma noticed the user repeating the same commands and learned them as a skill.
+    if (step.skillNotice case final notice?) {
+      _answer(notice);
+      await _refreshSkills();
+    }
   }
+
+  // ---- Learned skills ------------------------------------------------------
+
+  Future<void> _refreshSkills() async {
+    final skills = await learnedSkills();
+    if (mounted) setState(() => _skills = skills);
+  }
+
+  /// Says Sigma's reply about a learned skill, then runs what it stands for, if anything.
+  Future<void> _applySkill(SkillReply reply) async {
+    setState(() => _watching = reply.watching);
+    _answer(reply.text);
+    if (reply.changed) await _refreshSkills();
+    if (reply.run.isNotEmpty) await _cycle(const [], reply.run);
+  }
+
+  /// The Done and Cancel buttons while Sigma watches the user show it a skill.
+  Future<void> _finishWatching(bool keep) =>
+      _guard(() async => _applySkill(await finishWatching(keepIt: keep)));
+
+  Future<void> _forgetSkill(LearnedSkill s) => _guard(() async {
+    await forgetSkill(name: s.name);
+    await _refreshSkills();
+    _toast('Forgot how to ${s.name}');
+  });
 
   // ---- Desktop control -----------------------------------------------------
 
@@ -464,6 +648,7 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
       if (!mounted) return;
       setState(() {
         _desktop = s;
+        _watching = false;
         if (_pending?.action.startsWith('desktop.') ?? false) _pending = null;
       });
       _toast('Stopped using your mouse and keyboard');
@@ -722,6 +907,13 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
   /// Typed or spoken: the language layer interprets it against Sigma's own predicates.
   Future<void> _understand(String text, double recognitionConfidence) =>
       _guard(() async {
+        // Lessons ("to make a note, open Notepad, then type hello", "watch me"), and the
+        // names of skills Sigma learned, come first.
+        final learned = await skillUtterance(text: text);
+        if (learned != null) {
+          setState(() => _suggestions = const []);
+          return _applySkill(learned);
+        }
         var i = await interpretUtterance(
           text: text,
           recognitionConfidence: recognitionConfidence,
@@ -784,6 +976,9 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
 
   @override
   bool get desktopControl => _desktop?.control ?? false;
+
+  @override
+  ActionOutcome? get lastActionOutcome => _lastOutcome;
 
   @override
   String actionWords(String action) => _actionWords(action);
@@ -1076,6 +1271,22 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
       appBar: AppBar(
         title: const Text('Sigma cognitive agent'),
         actions: [
+          if (_watching) ...[
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4),
+              child: FilledButton.icon(
+                key: const Key('watch-done'),
+                onPressed: () => _finishWatching(true),
+                icon: const Icon(Icons.check),
+                label: const Text('Done'),
+              ),
+            ),
+            TextButton(
+              key: const Key('watch-cancel'),
+              onPressed: () => _finishWatching(false),
+              child: const Text('Cancel'),
+            ),
+          ],
           if (_desktop?.control ?? false)
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 8),
@@ -1228,6 +1439,7 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
                     icon: const Icon(Icons.delete_outline),
                   ),
                 ),
+              ..._commonSenseTiles(),
               const Text(
                 'You can also tell Sigma facts and rules in plain English, '
                 'typed or spoken: "Cuba is a hostile nation.", "When an '
@@ -1280,9 +1492,48 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
                       ),
                   ],
                 ),
+              const Text(
+                'Skills: teach Sigma something new by saying the steps, '
+                '"To make a note, open Notepad, type hello, then press '
+                'ctrl+s.", or say "watch me", do it, and say "done". Use X '
+                'for what changes: "To search the web for X, open Chrome, '
+                'press ctrl+l, type X, then press enter." Sigma also learns '
+                'commands you keep giving in the same order. Learned skills '
+                'reach your paired devices.',
+              ),
+              if (_skills.isNotEmpty)
+                ExpansionTile(
+                  key: const Key('learned-skills'),
+                  tilePadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.school),
+                  title: Text('Skills I learned (${_skills.length})'),
+                  children: [
+                    for (final k in _skills)
+                      ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: Text('"${k.name}" (${k.how})'),
+                        subtitle: Text(k.steps),
+                        trailing: IconButton(
+                          tooltip: 'Forget',
+                          onPressed: _busy ? null : () => _forgetSkill(k),
+                          icon: const Icon(Icons.delete_outline),
+                        ),
+                      ),
+                  ],
+                ),
               Wrap(
                 spacing: 8,
                 children: [
+                  if (canWatch())
+                    OutlinedButton.icon(
+                      key: const Key('watch-me'),
+                      onPressed: _busy || _watching
+                          ? null
+                          : () => _understand('watch me', 1),
+                      icon: const Icon(Icons.visibility),
+                      label: const Text('Show Sigma a skill'),
+                    ),
                   OutlinedButton.icon(
                     key: const Key('import-owl'),
                     onPressed: _busy ? null : _importOntology,

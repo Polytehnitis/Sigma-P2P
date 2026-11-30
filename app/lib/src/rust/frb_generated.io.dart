@@ -4,6 +4,7 @@
 // ignore_for_file: unused_import, unused_element, unnecessary_import, duplicate_ignore, invalid_use_of_internal_member, annotate_overrides, non_constant_identifier_names, curly_braces_in_flow_control_structures, prefer_const_literals_to_create_immutables, unused_field
 
 import 'api/agent.dart';
+import 'api/skills.dart';
 import 'api/speech.dart';
 
 import 'dart:async';
@@ -53,10 +54,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DecisionImpasse dco_decode_box_autoadd_decision_impasse(dynamic raw);
 
   @protected
+  SkillReply dco_decode_box_autoadd_skill_reply(dynamic raw);
+
+  @protected
   SpokenIntent dco_decode_box_autoadd_spoken_intent(dynamic raw);
 
   @protected
   CognitiveStep dco_decode_cognitive_step(dynamic raw);
+
+  @protected
+  CommonSenseStatus dco_decode_common_sense_status(dynamic raw);
 
   @protected
   ConfirmationRequest dco_decode_confirmation_request(dynamic raw);
@@ -86,6 +93,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   double dco_decode_f_32(dynamic raw);
 
   @protected
+  double dco_decode_f_64(dynamic raw);
+
+  @protected
   FeedbackResult dco_decode_feedback_result(dynamic raw);
 
   @protected
@@ -104,6 +114,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   InterpretationRoute dco_decode_interpretation_route(dynamic raw);
 
   @protected
+  LearnedSkill dco_decode_learned_skill(dynamic raw);
+
+  @protected
   List<String> dco_decode_list_String(dynamic raw);
 
   @protected
@@ -117,6 +130,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<Evidence> dco_decode_list_evidence(dynamic raw);
+
+  @protected
+  List<LearnedSkill> dco_decode_list_learned_skill(dynamic raw);
 
   @protected
   List<OntologyInfo> dco_decode_list_ontology_info(dynamic raw);
@@ -163,6 +179,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   DecisionImpasse? dco_decode_opt_box_autoadd_decision_impasse(dynamic raw);
 
   @protected
+  SkillReply? dco_decode_opt_box_autoadd_skill_reply(dynamic raw);
+
+  @protected
   SpokenIntent? dco_decode_opt_box_autoadd_spoken_intent(dynamic raw);
 
   @protected
@@ -176,6 +195,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SkillProvenance dco_decode_skill_provenance(dynamic raw);
+
+  @protected
+  SkillReply dco_decode_skill_reply(dynamic raw);
 
   @protected
   SpeechEngine dco_decode_speech_engine(dynamic raw);
@@ -236,12 +258,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  SkillReply sse_decode_box_autoadd_skill_reply(SseDeserializer deserializer);
+
+  @protected
   SpokenIntent sse_decode_box_autoadd_spoken_intent(
     SseDeserializer deserializer,
   );
 
   @protected
   CognitiveStep sse_decode_cognitive_step(SseDeserializer deserializer);
+
+  @protected
+  CommonSenseStatus sse_decode_common_sense_status(
+    SseDeserializer deserializer,
+  );
 
   @protected
   ConfirmationRequest sse_decode_confirmation_request(
@@ -275,6 +305,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   double sse_decode_f_32(SseDeserializer deserializer);
 
   @protected
+  double sse_decode_f_64(SseDeserializer deserializer);
+
+  @protected
   FeedbackResult sse_decode_feedback_result(SseDeserializer deserializer);
 
   @protected
@@ -295,6 +328,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  LearnedSkill sse_decode_learned_skill(SseDeserializer deserializer);
+
+  @protected
   List<String> sse_decode_list_String(SseDeserializer deserializer);
 
   @protected
@@ -310,6 +346,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<Evidence> sse_decode_list_evidence(SseDeserializer deserializer);
+
+  @protected
+  List<LearnedSkill> sse_decode_list_learned_skill(
+    SseDeserializer deserializer,
+  );
 
   @protected
   List<OntologyInfo> sse_decode_list_ontology_info(
@@ -370,6 +411,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  SkillReply? sse_decode_opt_box_autoadd_skill_reply(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   SpokenIntent? sse_decode_opt_box_autoadd_spoken_intent(
     SseDeserializer deserializer,
   );
@@ -385,6 +431,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   SkillProvenance sse_decode_skill_provenance(SseDeserializer deserializer);
+
+  @protected
+  SkillReply sse_decode_skill_reply(SseDeserializer deserializer);
 
   @protected
   SpeechEngine sse_decode_speech_engine(SseDeserializer deserializer);
@@ -453,6 +502,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_skill_reply(
+    SkillReply self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_spoken_intent(
     SpokenIntent self,
     SseSerializer serializer,
@@ -460,6 +515,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_cognitive_step(CognitiveStep self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_common_sense_status(
+    CommonSenseStatus self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_confirmation_request(
@@ -501,6 +562,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_f_32(double self, SseSerializer serializer);
 
   @protected
+  void sse_encode_f_64(double self, SseSerializer serializer);
+
+  @protected
   void sse_encode_feedback_result(
     FeedbackResult self,
     SseSerializer serializer,
@@ -525,6 +589,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_learned_skill(LearnedSkill self, SseSerializer serializer);
+
+  @protected
   void sse_encode_list_String(List<String> self, SseSerializer serializer);
 
   @protected
@@ -544,6 +611,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_list_evidence(List<Evidence> self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_list_learned_skill(
+    List<LearnedSkill> self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_list_ontology_info(
@@ -621,6 +694,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_skill_reply(
+    SkillReply? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_spoken_intent(
     SpokenIntent? self,
     SseSerializer serializer,
@@ -640,6 +719,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
     SkillProvenance self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_skill_reply(SkillReply self, SseSerializer serializer);
 
   @protected
   void sse_encode_speech_engine(SpeechEngine self, SseSerializer serializer);
