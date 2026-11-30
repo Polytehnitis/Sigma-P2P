@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 pub const MAX_OPERATOR_DEPTH: usize = 8;
 
 /// A decomposed operator being carried out in a substate.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OperatorFrame {
     /// The selected action.
     pub operator: String,
@@ -31,6 +31,14 @@ pub struct OperatorFrame {
     pub parent: Option<String>,
     /// Cycles since it was selected.
     pub cycles: u32,
+    /// The state it was selected in, and that state's features (for its utility).
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub features: Vec<String>,
+    /// Reward received while it was carried out, discounted per cycle from its selection.
+    #[serde(default)]
+    pub reward: f32,
 }
 
 impl SigmaEngine {
@@ -77,6 +85,9 @@ impl SigmaEngine {
             goal: goal.clone(),
             parent: self.goal_stack.last().cloned(),
             cycles: 0,
+            state: self.last.as_ref().map(|l| l.state.clone()).unwrap_or_else(|| self.state_key()),
+            features: self.last.as_ref().map(|l| l.features.clone()).unwrap_or_else(|| self.q_features()),
+            reward: 0.0,
         });
         if !self.goal_stack.contains(&goal) {
             self.goal_stack.push(goal);
@@ -97,8 +108,11 @@ impl SigmaEngine {
                 i += 1;
                 continue;
             }
-            // This frame and every frame above it end.
+            // This frame and every frame above it end, and are credited.
             let ended: Vec<OperatorFrame> = self.operator_stack.drain(i..).collect();
+            for f in ended.iter().rev() {
+                self.credit_operator(f);
+            }
             if parent_gone {
                 // Retracted: its goal and what was stacked for it go.
                 if let Some(at) = self.goal_stack.iter().position(|g| *g == ended[0].goal) {
@@ -119,5 +133,29 @@ impl SigmaEngine {
             f.cycles += 1;
         }
         applied
+    }
+
+    /// Adds this cycle's reward to every operator being carried out, discounted by how long
+    /// ago each was selected.
+    pub(crate) fn accumulate_operator_reward(&mut self, reward: f32) {
+        if reward == 0.0 || !reward.is_finite() {
+            return;
+        }
+        for f in &mut self.operator_stack {
+            f.reward += crate::graph_memory::Q_DISCOUNT.powi(f.cycles as i32) * reward;
+        }
+    }
+
+    /// Hierarchical reinforcement learning: a decomposed operator's utility is backed up when
+    /// it ends, as one semi-Markov step. Its return is the discounted reward received while it
+    /// ran plus the discounted best utility of the state it ended in:
+    /// `Q(s, o) += Q_RATE · (R + γ^k · max_b Q(s', b) − Q(s, o))`, for an operator that ran `k`
+    /// cycles. Its sub-operators learn their own utilities as usual.
+    fn credit_operator(&mut self, f: &OperatorFrame) {
+        use crate::graph_memory::{Q_DISCOUNT, Q_RATE};
+        let k = f.cycles as i32 + 1;
+        let q = self.models.q_value(&f.operator, &f.state, &f.features);
+        let target = f.reward + Q_DISCOUNT.powi(k) * self.best_future_utility();
+        self.apply_q_step(&f.operator, &f.state, &f.features, Q_RATE * (target - q));
     }
 }

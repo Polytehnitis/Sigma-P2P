@@ -45,6 +45,19 @@ const MAX_STRUCTURE_DOMAIN: usize = 8;
 const EXACT_SHARE: f32 = 0.5;
 /// Longest feature name kept.
 const MAX_FEATURE: usize = 256;
+/// Most decisions kept eligible for credit.
+pub const MAX_TRACES: usize = 64;
+/// Eligibility below which a decision is dropped from the traces.
+pub const MIN_ELIGIBILITY: f32 = 0.01;
+
+/// A decision eligible for a share of later temporal-difference errors.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Eligibility {
+    pub action: String,
+    pub state: String,
+    pub features: Vec<String>,
+    pub eligibility: f32,
+}
 
 /// One transition as lived: the action, and the evidence before and after it.
 #[derive(Clone, Debug, PartialEq)]
@@ -93,42 +106,91 @@ impl SigmaEngine {
         self.q_value(&self.vars[action].schema.name)
     }
 
+    /// The best backed-up utility of any action in the state working memory describes now (0
+    /// when no goal is left: a terminal state).
+    pub(crate) fn best_future_utility(&self) -> f32 {
+        if self.goal_stack.is_empty() {
+            return 0.0;
+        }
+        let (next, next_features) = (self.state_key(), self.q_features());
+        (0..self.vars.len())
+            .filter(|&b| self.vars[b].schema.role == PredicateRole::Action && !internal(&self.vars[b].schema.name))
+            .map(|b| self.models.q_value(&self.vars[b].schema.name, &next, &next_features))
+            .fold(0.0, f32::max)
+    }
+
     /// One temporal-difference backup of `Q(state, action)` after `reward`, now that the agent
     /// is in the state working memory describes (terminal when no goal is left). `features`
     /// are the features of the state the action was chosen in.
+    ///
+    /// With `td_lambda > 0`, earlier decisions share the same error through eligibility traces
+    /// (Soar-RL's `trace-decay-rate`): each earlier `(state, action)` moves by `Q_RATE · δ · e`,
+    /// where its eligibility `e` decays by `Q_DISCOUNT · td_lambda` per decision. A reward at the
+    /// end of a sequence then reaches its first steps at once instead of one backup per visit.
     pub(crate) fn back_up_utility(&mut self, state: &str, features: &[String], action: usize, reward: f32) {
         let an = self.vars[action].schema.name.clone();
-        let future = if self.goal_stack.is_empty() {
-            0.0
-        } else {
-            let (next, next_features) = (self.state_key(), self.q_features());
-            (0..self.vars.len())
-                .filter(|&b| self.vars[b].schema.role == PredicateRole::Action && !internal(&self.vars[b].schema.name))
-                .map(|b| self.models.q_value(&self.vars[b].schema.name, &next, &next_features))
-                .fold(0.0, f32::max)
-        };
+        let future = self.best_future_utility();
         let q = self.models.q_value(&an, state, features);
-        let step = Q_RATE * (reward + Q_DISCOUNT * future - q);
-        if step == 0.0 {
+        let delta = reward + Q_DISCOUNT * future - q;
+        // Earlier decisions first (their eligibility decays), then this one, fully eligible.
+        let decay = Q_DISCOUNT * self.td_lambda.clamp(0.0, 1.0);
+        let mut traces = std::mem::take(&mut self.eligibility);
+        if decay > 0.0 {
+            for t in &mut traces {
+                self.apply_q_step(&t.action, &t.state, &t.features, Q_RATE * delta * t.eligibility);
+                t.eligibility *= decay;
+            }
+            traces.retain(|t| t.eligibility >= MIN_ELIGIBILITY);
+            traces.push(Eligibility {
+                action: an.clone(),
+                state: state.into(),
+                features: features.to_vec(),
+                eligibility: decay,
+            });
+            while traces.len() > MAX_TRACES {
+                traces.remove(0);
+            }
+        }
+        // No traces without λ, and none past a terminal state (the end of an episode).
+        if decay <= 0.0 || self.goal_stack.is_empty() {
+            traces.clear();
+        }
+        self.eligibility = traces;
+        self.apply_q_step(&an, state, features, Q_RATE * delta);
+    }
+
+    /// Moves `Q(state, action)` by `step`: the exact state takes half, the features share the
+    /// other half.
+    pub(crate) fn apply_q_step(&mut self, an: &str, state: &str, features: &[String], step: f32) {
+        if step == 0.0 || !step.is_finite() {
             return;
         }
         let per_action =
             |m: &std::collections::BTreeMap<(String, String), f32>| m.keys().filter(|(a, _)| *a == an).count();
         let clamp = |w: f32| w.clamp(-MAX_Q, MAX_Q);
-        // The exact state takes half the step, the features share the other half.
-        let key = (an.clone(), state.to_string());
+        let key = (an.to_string(), state.to_string());
         if self.models.utilities.contains_key(&key) || per_action(&self.models.utilities) < MAX_Q_STATES {
             let w = self.models.utilities.entry(key).or_insert(0.0);
             *w = clamp(*w + EXACT_SHARE * step);
         }
         let share = (1.0 - EXACT_SHARE) * step / features.len().max(1) as f32;
         for f in features {
-            let key = (an.clone(), f.clone());
+            let key = (an.to_string(), f.clone());
             if self.models.q_features.contains_key(&key) || per_action(&self.models.q_features) < MAX_Q_STATES {
                 let w = self.models.q_features.entry(key).or_insert(0.0);
                 *w = clamp(*w + share);
             }
         }
+    }
+
+    /// Forgets the eligibility traces (the end of an episode of learning).
+    pub fn clear_eligibility(&mut self) {
+        self.eligibility.clear();
+    }
+
+    /// The decisions still eligible for credit, oldest first.
+    pub fn eligibility_traces(&self) -> &[Eligibility] {
+        &self.eligibility
     }
 
     /// Keeps a lived transition for structure learning, and runs a pass every

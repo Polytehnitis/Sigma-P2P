@@ -455,6 +455,12 @@ pub struct SigmaEngine {
     decompositions: HashMap<String, String>,
     /// Decomposed operators being carried out, outermost first.
     operator_stack: Vec<operators::OperatorFrame>,
+    /// Eligibility-trace decay λ of utility learning (Soar-RL's `trace-decay-rate`): 0, the
+    /// default, backs up only the last decision; 1 shares each error with every earlier one,
+    /// discounted.
+    pub td_lambda: f32,
+    /// Decisions still eligible for credit (see [`generalize::Eligibility`]).
+    eligibility: Vec<generalize::Eligibility>,
 }
 
 impl SigmaEngine {
@@ -954,8 +960,12 @@ impl SigmaEngine {
         if let Some((a, state, features)) =
             self.last.as_ref().and_then(|l| Some((l.action?, l.state.clone(), l.features.clone())))
         {
-            self.back_up_utility(&state, &features, a, self.last_reward);
+            // A decomposed operator is credited when it ends, over its whole duration.
+            if !self.operator_stack.iter().any(|f| f.operator == self.vars[a].schema.name && f.cycles == 0) {
+                self.back_up_utility(&state, &features, a, self.last_reward);
+            }
         }
+        self.accumulate_operator_reward(self.last_reward);
         // Memories and models join the graph; the last action's models learn what followed it.
         self.rebuild_memory_factors();
         self.idle = self.idle_knowledge_mask();
@@ -1873,6 +1883,8 @@ mod tests_options;
 mod tests_parse;
 #[cfg(test)]
 mod tests_particles;
+#[cfg(test)]
+mod tests_rl;
 #[cfg(test)]
 mod tests_rosie;
 #[cfg(test)]
