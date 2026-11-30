@@ -9,7 +9,7 @@ use sigma_core::{
     DesktopAction, Emotion as CoreEmotion, FactorStore, ImpasseKind, NodeIdentity, PredicateRole, PredicateSchema,
     SigmaEngine, SkillPackage, QUARANTINE,
 };
-use sigma_desktop::{DesktopControl, StopSwitch};
+use sigma_desktop::{ActionReport, DesktopControl, OpenMethod, Outcome, StopSwitch};
 use sigma_net::{EndpointId, SkillMeshNode};
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
@@ -32,6 +32,8 @@ struct Agent {
     desktop_stop: Mutex<Option<StopSwitch>>,
     /// Where the user's backup plan is kept: on this device only, never synced.
     backup_plan_path: PathBuf,
+    /// How each app was last opened successfully on this device (it differs per computer).
+    open_methods_path: PathBuf,
     /// Destinations of the backups taken since start, newest last, for `files.undo_backup`.
     backups: Mutex<Vec<PathBuf>>,
     /// Goals Sigma marked achieved by its own action (a finished backup). Asking for one
@@ -295,6 +297,7 @@ pub fn init_agent(storage_dir: String, swarm_passphrase: String, bootstrap_peers
     // Desktop control and screen perception are off at every start, whatever they were before.
     let (desktop, desktop_stop) = (Mutex::new(None), Mutex::new(None));
     let backup_plan_path = std::path::Path::new(&storage_dir).join("backup_plan.txt");
+    let open_methods_path = std::path::Path::new(&storage_dir).join("open_methods.txt");
     let (backups, achieved) = (Mutex::new(Vec::new()), Mutex::new(HashSet::new()));
     let agent = AGENT.get_or_init(|| Agent {
         rt,
@@ -307,6 +310,7 @@ pub fn init_agent(storage_dir: String, swarm_passphrase: String, bootstrap_peers
         desktop,
         desktop_stop,
         backup_plan_path,
+        open_methods_path,
         backups,
         achieved,
     });
@@ -452,28 +456,71 @@ pub fn run_cognitive_step(evidence: Vec<Evidence>, active_goals: Vec<String>) ->
 }
 
 /// Hands the desktop and file actions among `commands` to the keyboard and mouse or the
-/// backup, in order. Once one fails, the rest are not attempted: they were chosen assuming the
-/// earlier ones happened.
+/// backup, in order, and checks that each one worked (see `sigma_desktop::check` and
+/// `sigma_backup::verify`). Once one fails, the rest are not attempted: they were chosen
+/// assuming the earlier ones happened. What came of each is given to the engine to learn from
+/// (`SigmaEngine::action_result`), and a failure is reported as one, in plain words.
 fn perform_actions(a: &Agent, commands: &[String]) -> Vec<DesktopEvent> {
     let mut events = Vec::new();
     for action in commands.iter().filter(|c| desktop::is_desktop_action(c) || files::is_file_action(c)) {
-        let result = if events.iter().any(|e: &DesktopEvent| !e.ok) {
-            Err("skipped after an earlier failure".to_string())
+        let report = if events.iter().any(|e: &DesktopEvent| !e.ok) {
+            ActionReport { outcome: Outcome::NotTried, message: "skipped after an earlier failure".into() }
         } else if files::is_file_action(action) {
             perform_file_action(a, action)
         } else {
-            match a.desktop.lock().unwrap().as_mut() {
-                Some(d) => d.execute(action).expect("a desktop action"),
-                None => Err("desktop control is off".into()),
+            let mut desktop = a.desktop.lock().unwrap();
+            match desktop.as_mut() {
+                Some(d) => {
+                    let report = d.perform_checked(action).expect("a desktop action");
+                    if report.outcome == Outcome::Worked && action.starts_with("desktop.open") {
+                        save_open_methods(a, d);
+                    }
+                    report
+                }
+                None => ActionReport { outcome: Outcome::NotTried, message: "desktop control is off".into() },
             }
         };
-        let (message, ok) = match result {
-            Ok(m) => (m, true),
-            Err(m) => (m, false),
-        };
+        let mut message = report.message;
+        match report.outcome {
+            Outcome::Worked | Outcome::Failed => {
+                let worked = report.outcome == Outcome::Worked;
+                let mut engine = a.engine.lock().unwrap();
+                engine.action_result(action, worked);
+                let (ok, failed) = engine.episodic.outcomes(action);
+                if !worked && failed >= 2 {
+                    message += &format!(" (this has failed {failed} of the {} times I tried it)", ok + failed);
+                }
+                let _ = a.store.save_memories(&engine);
+            }
+            Outcome::NotTried => a.engine.lock().unwrap().action_not_taken(action),
+            Outcome::Unchecked => {}
+        }
+        let ok = matches!(report.outcome, Outcome::Worked | Outcome::Unchecked);
         events.push(DesktopEvent { action: action.clone(), message, ok });
     }
     events
+}
+
+/// Keeps how apps were opened, so the way that works on this computer is tried first.
+fn save_open_methods(a: &Agent, d: &DesktopControl) {
+    let text: String = d.learned_open_methods().into_iter().map(|(n, m)| format!("{n}\t{}\n", m.name())).collect();
+    let _ = std::fs::write(&a.open_methods_path, text);
+}
+
+fn load_open_methods(a: &Agent, d: &mut DesktopControl) {
+    let Ok(text) = std::fs::read_to_string(&a.open_methods_path) else { return };
+    d.set_learned_open_methods(text.lines().filter_map(|l| {
+        let (name, method) = l.split_once('\t')?;
+        Some((name.to_string(), OpenMethod::parse(method)?))
+    }));
+}
+
+/// A desktop control for this computer, with what it learned before.
+fn new_desktop(a: &Agent) -> Result<DesktopControl, String> {
+    let mut d = DesktopControl::native()?;
+    load_open_methods(a, &mut d);
+    *a.desktop_stop.lock().unwrap() = Some(d.stop_switch());
+    Ok(d)
 }
 
 /// Performs one action released outside a step (confirmed or undone). Returns what was done,
@@ -485,29 +532,66 @@ fn perform_released(a: &Agent, action: &str) -> Result<Option<String>> {
     }
 }
 
-/// Runs a backup, or undoes the newest one. Sigma's backups only ever read the folders they
-/// back up; see `sigma_backup`.
-fn perform_file_action(a: &Agent, action: &str) -> Result<String, String> {
+/// Runs a backup, or undoes the newest one, and checks the result. Sigma's backups only ever
+/// read the folders they back up; see `sigma_backup`.
+fn perform_file_action(a: &Agent, action: &str) -> ActionReport {
+    let failed = |message: String| ActionReport { outcome: Outcome::Failed, message };
     match action {
         files::BACKUP => {
-            let plan = load_plan(a)?
-                .ok_or("choose the folders to back up and where to, in the Backup section, then ask again")?;
-            let summary = sigma_backup::back_up(&plan)?;
+            let plan = match load_plan(a) {
+                Ok(Some(plan)) => plan,
+                Ok(None) => {
+                    return ActionReport {
+                        outcome: Outcome::NotTried,
+                        message: "choose the folders to back up and where to, in the Backup section, then ask again"
+                            .into(),
+                    }
+                }
+                Err(e) => return failed(e),
+            };
+            let summary = match sigma_backup::back_up(&plan) {
+                Ok(s) => s,
+                Err(e) => return failed(e),
+            };
             a.backups.lock().unwrap().push(plan.destination.clone());
             // The goal is reached: it leaves the goal stack in the next cycle.
             if a.engine.lock().unwrap().set_evidence(files::BACKUP_GOAL, 1).is_ok() {
                 a.achieved.lock().unwrap().insert(files::BACKUP_GOAL.into());
             }
-            Ok(summary.message())
+            let missing = sigma_backup::verify(&plan, &summary);
+            let mut message = summary.message();
+            if let Some((p, why)) = missing.first() {
+                message = format!(
+                    "{} But when I checked the backup, {} file(s) were not backed up properly, for example {}: {why}.",
+                    message,
+                    missing.len(),
+                    p.display()
+                );
+            } else if summary.failed.is_empty() {
+                message = format!("{} I checked: every file has an up-to-date copy.", message);
+            }
+            let outcome =
+                if missing.is_empty() && summary.failed.is_empty() { Outcome::Worked } else { Outcome::Failed };
+            ActionReport { outcome, message }
         }
         files::UNDO_BACKUP => {
             let destination = match a.backups.lock().unwrap().pop() {
                 Some(d) => d,
-                None => load_plan(a)?.ok_or("there is no backup to undo")?.destination,
+                None => match load_plan(a) {
+                    Ok(Some(plan)) => plan.destination,
+                    Ok(None) => return failed("there is no backup to undo".into()),
+                    Err(e) => return failed(e),
+                },
             };
-            Ok(sigma_backup::undo_last_backup(&destination)?.message())
+            match sigma_backup::undo_last_backup(&destination) {
+                Ok(u) => {
+                    let outcome = if u.failed.is_empty() { Outcome::Worked } else { Outcome::Failed };
+                    ActionReport { outcome, message: u.message() }
+                }
+                Err(e) => failed(e),
+            }
         }
-        _ => Err("Sigma does not know this file action".into()),
+        _ => ActionReport { outcome: Outcome::NotTried, message: "Sigma does not know this file action".into() },
     }
 }
 
@@ -551,9 +635,7 @@ fn with_desktop(a: &Agent, f: impl FnOnce(&mut DesktopControl)) -> Result<Deskto
     {
         let mut desktop = a.desktop.lock().unwrap();
         if desktop.is_none() {
-            let d = DesktopControl::native().map_err(err)?;
-            *a.desktop_stop.lock().unwrap() = Some(d.stop_switch());
-            *desktop = Some(d);
+            *desktop = Some(new_desktop(a).map_err(err)?);
         }
         f(desktop.as_mut().expect("just created"));
     }
@@ -622,19 +704,9 @@ pub fn confirm_action(token: String) -> Result<ConfirmedAction> {
     let action = a.gate.lock().unwrap().confirm(&mut engine, &token).map_err(err)?;
     engine.take_motor_commands();
     drop(engine);
-    let done = perform_released(a, &action);
-    let mut engine = a.engine.lock().unwrap();
-    let message = match done {
-        Ok(m) => m,
-        Err(e) => {
-            // Nothing happened, so there is nothing to undo.
-            if engine.undo_stack().last() == Some(&action) {
-                let _ = engine.undo();
-                engine.take_motor_commands();
-            }
-            return Err(anyhow!("confirmed, but could not {e}"));
-        }
-    };
+    // A failed action leaves the undo stack as it is checked (nothing happened to undo).
+    let message = perform_released(a, &action).map_err(|e| anyhow!("confirmed, but could not {e}"))?;
+    let engine = a.engine.lock().unwrap();
     Ok(ConfirmedAction { action, message, undo_stack: engine.undo_stack() })
 }
 
@@ -1093,9 +1165,7 @@ fn screen_items() -> Result<Vec<(String, String)>, String> {
     let a = AGENT.get().ok_or("Sigma is not started yet")?;
     let mut desktop = a.desktop.lock().unwrap();
     if desktop.is_none() {
-        let d = DesktopControl::native()?;
-        *a.desktop_stop.lock().unwrap() = Some(d.stop_switch());
-        *desktop = Some(d);
+        *desktop = Some(new_desktop(a)?);
     }
     let items = desktop.as_mut().expect("just created").screen_items()?;
     Ok(items.into_iter().map(|i| (i.name, i.kind)).collect())

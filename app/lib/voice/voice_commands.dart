@@ -42,6 +42,17 @@ abstract class VoiceActions {
 
   /// Plain words for a desktop action (`desktop.double_click` -> "double-click").
   String actionWords(String action);
+
+  /// What came of the last desktop or file action Sigma carried out, as it checked it
+  /// (null when the last step ran none).
+  ActionOutcome? get lastActionOutcome;
+}
+
+/// Whether an action worked, as Sigma checked it, and what it saw.
+class ActionOutcome {
+  const ActionOutcome({required this.ok, required this.message});
+  final bool ok;
+  final String message;
 }
 
 /// The answer to one utterance: what Sigma says, and readings to offer when it is unsure.
@@ -143,7 +154,18 @@ class VoiceCommands {
           );
         }
         await actions.setGoal(p);
-        // Sigma cannot find things on the screen by name yet: a click is where the pointer is.
+        // Sigma checks what its actions did, and says so: a failure is never an "OK".
+        final outcome = actions.lastActionOutcome;
+        if (outcome != null && !outcome.ok) {
+          final m = outcome.message;
+          return VoiceReply(
+            m.startsWith('I ') ? 'Sorry, $m.' : "Sorry, I couldn't $words: $m.",
+          );
+        }
+        if (outcome != null && outcome.message != words) {
+          return VoiceReply('Done: ${outcome.message}.');
+        }
+        // A plain click is where the pointer is.
         final here = p.contains('click') && !p.contains('(')
             ? ' where the mouse pointer is'
             : '';

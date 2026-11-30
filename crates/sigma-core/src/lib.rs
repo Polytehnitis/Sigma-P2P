@@ -70,7 +70,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-pub use actions::{ActionManifest, ActionSpec, ConfirmationGate, PendingAction, Undone};
+pub use actions::{
+    ActionManifest, ActionSpec, ConfirmationGate, PendingAction, Undone, ACTION_FAILED_REWARD, ACTION_WORKED_REWARD,
+};
 pub use crypto::NodeIdentity;
 pub use decision::{Preference, PreferenceKind, Selection};
 pub use desktop::DesktopAction;

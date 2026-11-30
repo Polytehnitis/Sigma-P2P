@@ -168,6 +168,12 @@ impl EpisodicMemory {
         self.episodes.push_back(episode);
     }
 
+    /// How often `action` worked and failed, by the rewards its episodes carry: (worked, failed).
+    pub fn outcomes(&self, action: &str) -> (usize, usize) {
+        let mine = self.episodes.iter().filter(|e| e.action.as_deref() == Some(action));
+        mine.fold((0, 0), |(w, f), e| (w + usize::from(e.reward > 0.0), f + usize::from(e.reward < 0.0)))
+    }
+
     /// Attaches feedback to the episode this replica recorded last (after a restart: the newest).
     pub fn reward_last(&mut self, reward: f32) {
         let e = match &self.last {
