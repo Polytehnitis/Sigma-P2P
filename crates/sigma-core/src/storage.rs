@@ -286,6 +286,61 @@ impl FactorStore {
         Ok(book)
     }
 
+    /// Keeps an imported ontology (see [`crate::owl`]), replacing one of the same name. It is a
+    /// register, so it reaches the user's paired devices and nowhere else.
+    pub fn save_ontology(&self, ontology: &crate::owl::Ontology) -> StoreResult<()> {
+        ontology.validate()?;
+        let value = postcard::to_allocvec(ontology)?;
+        self.write(|tx| stamp(tx, &keys::ontology(&ontology.name), Some(value)))
+    }
+
+    /// Forgets an imported ontology, on all of the user's paired devices. Returns whether it
+    /// was stored.
+    pub fn delete_ontology(&self, name: &str) -> StoreResult<bool> {
+        if self.load_ontology(name)?.is_none() {
+            return Ok(false);
+        }
+        self.write(|tx| stamp(tx, &keys::ontology(name), None))?;
+        Ok(true)
+    }
+
+    /// One stored ontology, if it is there and valid.
+    pub fn load_ontology(&self, name: &str) -> StoreResult<Option<crate::owl::Ontology>> {
+        let tx = self.db.begin_read()?;
+        let row = tx.open_table(SYNC)?.get(keys::ontology(name).as_str())?.map(|g| g.value().to_vec());
+        let register = row.map(|b| postcard::from_bytes::<Register>(&b)).transpose()?;
+        Ok(register.and_then(|r| r.value).and_then(|v| decode_ontology(name, &v)))
+    }
+
+    /// Every stored ontology, this device's and those synced from paired devices, by name.
+    /// Malformed or oversized ones are skipped.
+    pub fn load_ontologies(&self) -> StoreResult<Vec<crate::owl::Ontology>> {
+        let tx = self.db.begin_read()?;
+        let table = tx.open_table(SYNC)?;
+        let mut out = Vec::new();
+        for row in table.range(keys::ONTOLOGY..)? {
+            let (k, v) = row?;
+            let Some(name) = k.value().strip_prefix(keys::ONTOLOGY).map(String::from) else { break };
+            let register: Register = postcard::from_bytes(v.value())?;
+            out.extend(register.value.and_then(|v| decode_ontology(&name, &v)));
+        }
+        Ok(out)
+    }
+
+    /// Installs every stored ontology into `engine`, signed by this device. Returns the names
+    /// of those that could not be installed, with the reason.
+    pub fn install_ontologies(&self, engine: &mut SigmaEngine) -> StoreResult<Vec<(String, String)>> {
+        let identity = self.load_or_create_identity()?;
+        let mut failed = Vec::new();
+        for o in self.load_ontologies()? {
+            let name = o.name.clone();
+            if let Err(e) = engine.install_ontology(o, &identity) {
+                failed.push((name, e));
+            }
+        }
+        Ok(failed)
+    }
+
     /// Stores this node's action manifest after validating it. Only manifests authored by
     /// this device or one of its paired devices are accepted, and never an older version
     /// than the one stored.
@@ -361,6 +416,17 @@ impl FactorStore {
                 let row = tx.open_table(PREDICATES)?.get(name)?.map(|g| g.value().to_vec());
                 if let Some(bytes) = row {
                     let _ = engine.register_predicate(&postcard::from_bytes(&bytes)?);
+                }
+            } else if let Some(name) = key.strip_prefix(keys::ONTOLOGY) {
+                // A paired device imported (or forgot) an ontology.
+                match self.load_ontology(name)? {
+                    Some(o) => {
+                        let identity = self.load_or_create_identity()?;
+                        if engine.install_ontology(o, &identity).is_err() {
+                            engine.remove_ontology(name);
+                        }
+                    }
+                    None => _ = engine.remove_ontology(name),
                 }
             } else if key == keys::GOALS {
                 engine.goal_stack = self.load_goal_stack()?;
@@ -499,6 +565,12 @@ fn read_clock(t: &impl ReadableTable<&'static str, &'static [u8]>) -> StoreResul
 }
 
 /// Records a local write of replicated state (a no-op if the value did not change).
+/// A stored ontology, if it decodes, is valid and has the name it is stored under.
+fn decode_ontology(name: &str, bytes: &[u8]) -> Option<crate::owl::Ontology> {
+    let o: crate::owl::Ontology = postcard::from_bytes(bytes).ok()?;
+    (o.name == name && o.validate().is_ok()).then_some(o)
+}
+
 fn stamp(tx: &WriteTransaction, key: &str, value: Option<Vec<u8>>) -> StoreResult<()> {
     let mut t = tx.open_table(SYNC)?;
     let old = t.get(key)?.map(|g| g.value().to_vec());

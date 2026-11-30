@@ -274,7 +274,7 @@ pub fn soar_agent_questions() -> Vec<Question> {
 }
 
 /// `in-microtheory` -> `InMicrotheory`, `krfID` -> `KrfID`.
-fn camel(name: &str) -> String {
+pub(crate) fn camel(name: &str) -> String {
     name.split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .map(|w| {
@@ -631,6 +631,18 @@ impl SigmaEngine {
         Ok(())
     }
 
+    /// Removes an installed knowledge base and its skill. Returns whether it was installed.
+    pub fn uninstall_knowledge(&mut self, name: &str) -> bool {
+        let Some(i) = self.knowledge.iter().position(|k| k.name == name) else { return false };
+        let kb = self.knowledge.remove(i);
+        for atom in kb.atoms() {
+            self.knowledge_atoms.remove(&atom);
+        }
+        let skill = format!("knowledge:{name}");
+        self.evict_skills(|f| f.skill.skill_name == skill);
+        true
+    }
+
     /// Installs [`starting_knowledge`], signed by `author` (the node itself).
     pub fn install_starting_knowledge(&mut self, author: &NodeIdentity) -> Result<(), &'static str> {
         starting_knowledge().into_iter().try_for_each(|kb| self.install_knowledge(kb, author))
@@ -671,9 +683,16 @@ impl SigmaEngine {
     /// (working memory is left as it is), the posterior over `<prefix>Retrieved` picks the
     /// identifier, and the identifier, clamped in turn, predicts all its attributes. `None` is
     /// a retrieval failure: an unknown attribute or value, or no identifier with the whole cue.
+    ///
+    /// Only the factors connected to the knowledge base take part: the rest of the graph
+    /// cannot change the retrieval, so a retrieval costs the same however much else is loaded.
     pub fn ask(&self, kb: &str, cue: &[(String, String)]) -> Option<Retrieval> {
         let kb = self.knowledge.iter().find(|k| k.name == kb)?.clone();
         let retrieved = *self.index.get(&kb.retrieved())?;
+        self.scoped(self.component_mask(retrieved), || self.ask_in(&kb, retrieved, cue))
+    }
+
+    fn ask_in(&self, kb: &KnowledgeBase, retrieved: usize, cue: &[(String, String)]) -> Option<Retrieval> {
         let mut clamps: HashMap<usize, usize> = HashMap::new();
         for (a, v) in cue {
             if a == "@node" {
@@ -850,6 +869,8 @@ impl SigmaEngine {
                 let a = self.answer(&kb.name, &q)?;
                 Some(kb.say(&q, &a))
             })
+            // Ontologies the user imported come before the built-in concepts.
+            .or_else(|| self.answer_owl(text))
             .or_else(|| self.answer_opencyc(text, true))
             .or_else(|| self.answer_rosie(text))
             .or_else(|| self.answer_opencyc(text, false))
