@@ -86,8 +86,23 @@ String describeIntent(SpokenIntent i) {
 
 /// Turns interpretations into agent calls and a reply.
 class VoiceCommands {
-  VoiceCommands(this.actions);
+  VoiceCommands(this.actions, {this.stepPause = const Duration(seconds: 2)});
   final VoiceActions actions;
+
+  /// How long to wait after opening something before the next command said in the same
+  /// breath ("open Notepad and type hello"), so the window is there to type into.
+  final Duration stepPause;
+
+  /// After Sigma asked "What should I open?": the words to put before the answer.
+  String? _followUp;
+
+  /// Takes the words to put before this answer, if Sigma just asked what a command is about
+  /// ("open" after "What should I open?"). Asked once: the next utterance clears it.
+  String? takeFollowUp() {
+    final f = _followUp;
+    _followUp = null;
+    return f;
+  }
 
   /// Acts on one utterance. `said` is the text as heard or typed (the interpretation's
   /// normalized form drops the punctuation and possessives a question may need).
@@ -99,6 +114,11 @@ class VoiceCommands {
   /// command ("Cuba is a hostile nation.") is remembered.
   Future<VoiceReply> handle(Interpretation i, {String? said}) async {
     final intent = i.intent;
+    // "Open": the command is clear but not what to open, so ask.
+    if (intent == null && i.question != null) {
+      _followUp = i.followUp;
+      return VoiceReply(i.question!);
+    }
     final direct =
         intent != null &&
         (i.route == InterpretationRoute.taught ||
@@ -137,7 +157,22 @@ class VoiceCommands {
         suggestions: options,
       );
     }
-    return run(intent, confidence: i.confidence);
+    if (i.then.isEmpty) return run(intent, confidence: i.confidence);
+    // "Open Notepad and type hello": each command in turn, and one reply for them all.
+    final replies = <String>[];
+    var previous = intent;
+    for (final next in [intent, ...i.then]) {
+      if (next != intent &&
+          (previous.predicate ?? '').startsWith('desktop.open')) {
+        await Future<void>.delayed(stepPause);
+      }
+      final reply = await run(next, confidence: i.confidence);
+      replies.add(reply.text);
+      previous = next;
+      // Desktop control is off: say so once, and do not try the rest.
+      if (reply.text.startsWith('To ')) break;
+    }
+    return VoiceReply(replies.join(' '));
   }
 
   /// Carries out one intent (also used when the user picks a suggestion).
@@ -263,7 +298,10 @@ const _questionWords = {
   'is', 'are', 'was', 'were', 'can', 'could', 'does', 'do', 'did', 'will', //
   'add', 'subtract', 'calculate', 'compute', 'tell', //
   'list', 'show', 'read', // "list my Documents folder", "read the folder names"
-  'google', 'search', 'look', 'define', // "google Marie Curie", "look up Ada Lovelace"
+  'google',
+  'search',
+  'look',
+  'define', // "google Marie Curie", "look up Ada Lovelace"
 };
 
 /// Whether `text` asks something (rather than tells Sigma to do something or that something

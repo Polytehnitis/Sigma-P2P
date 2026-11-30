@@ -52,8 +52,10 @@ pub mod owl;
 pub mod parametric;
 pub mod parse;
 pub mod particles;
+pub mod planner;
 pub mod plm;
 pub mod program;
+pub mod rephrase;
 pub mod rosie;
 pub mod routines;
 pub mod soar_rules;
@@ -81,6 +83,7 @@ pub use language::{Intent, Interpretation, PhraseBook, Route};
 pub use map::MapEstimate;
 pub use memory::{Episode, EpisodeQuery, EpisodeRecall, EpisodicMemory, SemanticMemory, SemanticRecall};
 pub use mind::{Appraisal, Emotion, MindModel, OtherAgent};
+pub use planner::{ActionSchema, ActionSchemas, Plan, PlanReport, PlanStep, Planning};
 pub use plm::Plm;
 pub use program::{
     Conditional, Extensions, Flags, Function, Pattern, PatternKind, Piece, PredicateDef, PredicateOptions, Program,
@@ -332,6 +335,12 @@ pub struct CycleOutcome {
     pub operator_stack: Vec<operators::OperatorFrame>,
     /// Decomposed operators applied at the start of this cycle (their goal was achieved).
     pub completed_operators: Vec<String>,
+    /// What planning did this cycle, when a none impasse was settled by a plan (see
+    /// [`planner`]).
+    pub plan: Option<planner::PlanReport>,
+    /// Chunks compiled from a plan whose goal was achieved this cycle, one per step taken
+    /// (signed and compiled at the start of the next cycle when `chunk_author` is set).
+    pub plan_chunks: Vec<Skill>,
 }
 
 /// A particle message over a continuous predicate: weighted samples of its value.
@@ -500,6 +509,18 @@ pub struct SigmaEngine {
     /// While a retrieval runs, the factors connected to its knowledge base: the others cannot
     /// change its result, so they sit out message passing (see [`SigmaEngine::ask`]).
     scope: std::sync::RwLock<Option<Vec<bool>>>,
+    /// What each action needs and does, learned or declared (see [`planner`]).
+    pub schemas: planner::ActionSchemas,
+    /// Whether a none impasse is settled by planning.
+    pub planning: planner::Planning,
+    /// The plan being carried out.
+    plan: Option<planner::ActivePlan>,
+    /// What planning did in this cycle's decision.
+    plan_report: Option<planner::PlanReport>,
+    /// Actions the user asked for since the last cycle, with what held when they were taken.
+    requested: Vec<(String, planner::State)>,
+    /// The last search that found no plan: goal, state and schemas.
+    plan_failed: Option<(usize, planner::State, Vec<planner::ActionSchema>)>,
 }
 
 impl SigmaEngine {
@@ -996,6 +1017,7 @@ impl SigmaEngine {
         for chunk in std::mem::take(&mut self.pending_chunks) {
             let _ = self.compile_skill(chunk);
         }
+        self.plan_report = None;
         let forgotten = self.forget_inactive();
         // The last action's utility is backed up from the reward since and the state it led to.
         if let Some((a, state, features)) =
@@ -1013,7 +1035,14 @@ impl SigmaEngine {
         if let Some((a, before)) = self.last.as_ref().and_then(|l| Some((l.action?, l.wm.clone()))) {
             self.learn_action_models(a, &before);
             self.record_experience(a, &before);
+            // An action still awaiting confirmation was not taken: nothing to learn from yet.
+            let name = self.vars[a].schema.name.clone();
+            if self.pending_action().is_none_or(|p| p.action != name) && !self.decompositions.contains_key(&name) {
+                let before = self.state_of(&before);
+                self.learn_schema(&name, &before);
+            }
         }
+        self.learn_requested();
         self.learn_perception_models();
         if self.discover_categories {
             self.discover_category();
@@ -1021,6 +1050,7 @@ impl SigmaEngine {
         // Appraise what changed since the last cycle, before elaborating on it.
         let open = self.goal_stack.len();
         let progress = self.pop_satisfied_goals().len() as f32 / open.max(1) as f32;
+        let plan_chunks = self.settle_plan();
         let completed_operators = self.settle_operators();
         let surprise = self.surprise();
         let mut appraisal = Appraisal {
@@ -1044,6 +1074,7 @@ impl SigmaEngine {
                 replaced,
                 completed_operators,
                 forgotten,
+                plan_chunks,
                 ..CycleOutcome::default()
             };
         };
@@ -1150,6 +1181,8 @@ impl SigmaEngine {
             forgotten,
             operator_stack: Vec::new(),
             completed_operators,
+            plan: self.plan_report.take(),
+            plan_chunks,
         };
         outcome.replaced = self.replace_working_memory();
         self.touch_tested(&active);
@@ -1977,6 +2010,10 @@ mod tests_owl;
 mod tests_parse;
 #[cfg(test)]
 mod tests_particles;
+#[cfg(test)]
+mod tests_planner;
+#[cfg(test)]
+mod tests_rephrase;
 #[cfg(test)]
 mod tests_rl;
 #[cfg(test)]

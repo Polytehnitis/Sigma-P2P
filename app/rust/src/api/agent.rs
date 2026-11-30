@@ -398,7 +398,8 @@ pub fn run_cognitive_step(evidence: Vec<Evidence>, active_goals: Vec<String>) ->
         // A learned chunk is kept and follows the user to their paired devices. A variablized
         // one names none of the user's own things, so it is offered to the swarm too; a ground
         // one describes the user's own situations and is not.
-        if let Some(chunk) = &out.chunk {
+        // Chunks of a plan that reached its goal are kept the same way.
+        for chunk in out.chunk.iter().chain(&out.plan_chunks) {
             a.store.save_skill(chunk).map_err(err)?;
             if offered_to_peers(chunk) {
                 a.node.publish_local_skill(chunk.clone()).map_err(err)?;
@@ -933,6 +934,14 @@ pub struct Interpretation {
     pub route: InterpretationRoute,
     /// Other likely readings, best first, for "did you mean…?".
     pub alternatives: Vec<ScoredIntent>,
+    /// More commands said in the same breath ("open Notepad and type hello"), to carry out
+    /// after `intent`, in order.
+    pub then: Vec<SpokenIntent>,
+    /// The command is clear but not what it is about ("open"): the question to ask the user.
+    pub question: Option<String>,
+    /// With `question`: the words to put before the user's answer ("open"), so that the reply
+    /// "Notepad" is read as "open Notepad".
+    pub follow_up: Option<String>,
 }
 
 pub struct ScoredIntent {
@@ -1015,6 +1024,9 @@ pub fn interpret_utterance(text: String, recognition_confidence: f32) -> Result<
             .into_iter()
             .map(|(intent, score)| ScoredIntent { intent: intent.into(), score })
             .collect(),
+        then: i.then.into_iter().map(Into::into).collect(),
+        question: i.clarification.as_ref().map(|c| c.question.clone()),
+        follow_up: i.clarification.map(|c| c.prefix),
     })
 }
 

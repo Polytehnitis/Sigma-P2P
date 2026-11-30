@@ -245,6 +245,7 @@ impl SigmaEngine {
         }
         self.safety.pending = None;
         self.push_undo(action);
+        self.note_requested(action);
         self.motor.push(action.to_string());
         Ok(())
     }

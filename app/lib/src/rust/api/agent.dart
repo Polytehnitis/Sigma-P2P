@@ -7,7 +7,7 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `agent`, `err`, `info`, `load_plan`, `ontology_info`, `perform_actions`, `perform_file_action`, `perform_released`, `provenance`, `status`, `tell_one`, `with_desktop`
+// These functions are ignored because they are not marked as `pub`: `agent`, `err`, `info`, `load_plan`, `log_web_error`, `look_up`, `ontology_info`, `open_in_browser`, `perform_actions`, `perform_file_action`, `perform_released`, `provenance`, `read_folder`, `screen_items`, `search_web`, `status`, `tell_one`, `with_desktop`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Agent`, `Told`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `eq`, `eq`, `fmt`, `fmt`, `from`, `from`, `from`, `try_from`
 // These functions are ignored (category: IgnoreBecauseExplicitAttribute): `recognition_hint`
@@ -682,12 +682,26 @@ class Interpretation {
   /// Other likely readings, best first, for "did you mean…?".
   final List<ScoredIntent> alternatives;
 
+  /// More commands said in the same breath ("open Notepad and type hello"), to carry out
+  /// after `intent`, in order.
+  final List<SpokenIntent> then;
+
+  /// The command is clear but not what it is about ("open"): the question to ask the user.
+  final String? question;
+
+  /// With `question`: the words to put before the user's answer ("open"), so that the reply
+  /// "Notepad" is read as "open Notepad".
+  final String? followUp;
+
   const Interpretation({
     required this.normalized,
     this.intent,
     required this.confidence,
     required this.route,
     required this.alternatives,
+    required this.then,
+    this.question,
+    this.followUp,
   });
 
   @override
@@ -696,7 +710,10 @@ class Interpretation {
       intent.hashCode ^
       confidence.hashCode ^
       route.hashCode ^
-      alternatives.hashCode;
+      alternatives.hashCode ^
+      then.hashCode ^
+      question.hashCode ^
+      followUp.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -707,7 +724,10 @@ class Interpretation {
           intent == other.intent &&
           confidence == other.confidence &&
           route == other.route &&
-          alternatives == other.alternatives;
+          alternatives == other.alternatives &&
+          then == other.then &&
+          question == other.question &&
+          followUp == other.followUp;
 }
 
 enum InterpretationRoute {
