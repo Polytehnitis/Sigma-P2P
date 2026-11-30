@@ -10,6 +10,7 @@
 //! (closed world) when choosing an action.
 
 pub mod actions;
+pub mod activation;
 pub mod appraisal;
 pub mod crypto;
 pub mod decision;
@@ -444,6 +445,8 @@ pub struct SigmaEngine {
     /// Factors of installed knowledge that no stacked goal reaches, left out of message passing
     /// during a decision cycle (see [`SigmaEngine::idle_knowledge_mask`]).
     idle: Option<Vec<bool>>,
+    /// Activation of knowledge identifiers, which orders retrievals (see [`activation`]).
+    pub activation: activation::Activation,
 }
 
 impl SigmaEngine {
@@ -1801,6 +1804,8 @@ pub(crate) fn normalize(mut v: Vec<f32>) -> Vec<f32> {
 mod tests;
 #[cfg(test)]
 mod tests_actions;
+#[cfg(test)]
+mod tests_activation;
 #[cfg(test)]
 mod tests_affine;
 #[cfg(test)]

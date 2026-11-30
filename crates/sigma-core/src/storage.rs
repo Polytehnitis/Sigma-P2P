@@ -180,6 +180,8 @@ impl FactorStore {
             semantic.merge(&engine.semantic);
             write_memories(tx, &episodic, &semantic)?;
             tx.open_table(MEMORIES)?.insert("models", models.as_slice())?;
+            // Activation of knowledge identifiers stays on this device.
+            tx.open_table(MEMORIES)?.insert("activation", postcard::to_allocvec(&engine.activation)?.as_slice())?;
             for action in engine.models.actions() {
                 let bytes = postcard::to_allocvec(&engine.models.action_model(&action))?;
                 stamp(tx, &keys::model(&action), Some(bytes))?;
@@ -230,6 +232,41 @@ impl FactorStore {
         let value = intent.map(postcard::to_allocvec).transpose()?;
         self.write(|tx| stamp(tx, &keys::phrase(&key), value))?;
         Ok(key)
+    }
+
+    /// Keeps a fact stored in (`present`) or removed from knowledge base `kb` with
+    /// [`SigmaEngine::store_fact`] / [`SigmaEngine::remove_fact`]. Facts are registers, so they
+    /// reach the user's paired devices and no one else.
+    pub fn save_fact(&self, kb: &str, node: &str, attribute: &str, value: &str, present: bool) -> StoreResult<()> {
+        let bytes = postcard::to_allocvec(&(kb, node, attribute, value))?;
+        self.write(|tx| stamp(tx, &keys::fact(kb, node, attribute, value), present.then_some(bytes)))
+    }
+
+    /// Every stored fact (this device's and those synced from paired devices), as
+    /// `(kb, node, attribute, value)`. Malformed entries are skipped.
+    pub fn load_facts(&self) -> StoreResult<Vec<(String, String, String, String)>> {
+        let state = self.export_sync_state()?;
+        let mut out = Vec::new();
+        for (key, register) in state.registers.range(keys::FACT.to_string()..) {
+            if !key.starts_with(keys::FACT) {
+                break;
+            }
+            let Some(fact) = register.value.as_deref().and_then(|v| postcard::from_bytes(v).ok()) else { continue };
+            out.push(fact);
+        }
+        Ok(out)
+    }
+
+    /// Adds every stored fact to its installed knowledge base (signed by `author`). Facts for a
+    /// knowledge base that is not installed are kept for later. Returns how many were added.
+    pub fn restore_facts(&self, engine: &mut SigmaEngine, author: &crate::NodeIdentity) -> StoreResult<usize> {
+        let mut added = 0;
+        for (kb, node, attribute, value) in self.load_facts()? {
+            if engine.store_fact(&kb, &node, &attribute, &value, author).unwrap_or(false) {
+                added += 1;
+            }
+        }
+        Ok(added)
     }
 
     /// Every taught phrase, this device's and those synced from paired devices. Malformed or
@@ -379,6 +416,9 @@ impl FactorStore {
         }
         if let Some(g) = memories.get("semantic")? {
             engine.semantic = postcard::from_bytes(g.value())?;
+        }
+        if let Some(a) = memories.get("activation")?.and_then(|g| postcard::from_bytes(g.value()).ok()) {
+            engine.activation = a;
         }
         if let Some(g) = memories.get("models")? {
             engine.models = LearnedModels::decode(g.value())?;
