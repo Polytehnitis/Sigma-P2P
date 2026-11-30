@@ -58,6 +58,7 @@ pub mod routines;
 pub mod soar_rules;
 pub mod storage;
 pub mod substate;
+pub mod svs;
 pub mod sync;
 pub mod told;
 pub mod wordnet;
@@ -1980,6 +1981,8 @@ mod tests_smaller;
 mod tests_soar_rules;
 #[cfg(test)]
 mod tests_substates;
+#[cfg(test)]
+mod tests_svs;
 #[cfg(test)]
 mod tests_sync;
 #[cfg(test)]
