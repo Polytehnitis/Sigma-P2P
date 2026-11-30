@@ -196,12 +196,15 @@ void main() {
     );
     expect(await forgetOntology(name: 'geo'), isTrue);
     expect(await importedOntologies(), isEmpty);
+    // Forgotten here, so it is not answered from the ontology (it may be looked up on the web).
     expect(
       await answerQuestion(text: 'What is the capital of France?'),
-      isNull,
+      isNot('The capital of France is Paris.'),
     );
 
-    // Facts and rules told in plain English, reasoned over, kept, and forgotten.
+    // Facts and rules told in plain English, reasoned over, kept, and forgotten. (A web
+    // lookup above may have learned a fact already.)
+    final toldBefore = (await toldSentences()).length;
     for (final s in [
       'Colonel West is American.',
       'Cuba is a hostile nation.',
@@ -213,7 +216,7 @@ void main() {
       expect(await tellSigma(text: s), startsWith('Got it'), reason: s);
     }
     expect(await tellSigma(text: 'back up my files'), isNull);
-    expect(await toldSentences(), hasLength(5));
+    expect(await toldSentences(), hasLength(toldBefore + 5));
     expect(
       await answerQuestion(text: 'Is Colonel West a criminal?'),
       startsWith('Yes'),
@@ -224,7 +227,7 @@ void main() {
       'OK, I forgot that.',
     );
     expect(await forgetTold(sentence: 'Missiles are weapons.'), isTrue);
-    expect(await toldSentences(), hasLength(3));
+    expect(await toldSentences(), hasLength(toldBefore + 3));
     expect(
       await answerQuestion(text: 'Who is a criminal?'),
       startsWith("I don't know"),

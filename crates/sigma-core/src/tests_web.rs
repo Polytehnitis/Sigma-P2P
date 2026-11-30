@@ -37,6 +37,13 @@ fn only_factual_questions_about_the_world_are_searched() {
     assert!(!worth_searching("what is it?"));
     assert!(is_unknown(None));
     assert!(is_unknown(Some("I don't know.")));
+    assert!(!is_unknown(Some("I don't know. The closest thing you told me is \"x\" (75% of your question's words).")));
+    // Questions about what the user told stay with what they told.
+    let mut e = SigmaEngine::new();
+    assert!(e.should_search_web("Who is a criminal?"));
+    e.tell("When an American sells weapons to a hostile nation, that American is a criminal.").unwrap();
+    assert!(!e.should_search_web("Who is a criminal?"));
+    assert!(e.should_search_web("Who was Ada Lovelace?"));
     assert!(!is_unknown(Some("Paris.")));
 }
 
@@ -74,6 +81,12 @@ fn wikipedias_best_match_is_read() {
     let f = read_wikipedia(WIKI_DISAMBIGUATION, "what is mercury").unwrap();
     assert!(f.text.starts_with("Mercury is the first planet"));
     assert_eq!(read_wikipedia(r#"{"batchcomplete":true}"#, "x"), None);
+    // A list article's preamble is skipped (seen live for "capital of France").
+    let list = r#"{"query":{"pages":[{"title":"List of capitals of France","index":1,"extract":"This is a chronological list of capitals of France. The capital of France has been Paris since its liberation in 1944.","fullurl":"u"}]}}"#;
+    let f = read_wikipedia(list, "What is the capital of France?").unwrap();
+    assert_eq!(f.text, "The capital of France has been Paris since its liberation in 1944.");
+    let this = Found { text: "This is a list of things.".into(), source: "x".into(), url: String::new() };
+    assert!(sentences_to_learn(&this).is_empty());
 }
 
 #[test]

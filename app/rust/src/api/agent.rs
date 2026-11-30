@@ -976,10 +976,13 @@ pub fn answer_question(text: String) -> Result<Option<String>> {
     if let Some(query) = web::lookup_request(&text) {
         return Ok(Some(look_up(a, &text, &query)));
     }
-    let answer = a.engine.lock().unwrap().answer_text(&text);
+    let (answer, search) = {
+        let engine = a.engine.lock().unwrap();
+        (engine.answer_text(&text), engine.should_search_web(&text))
+    };
     // Sigma's own knowledge first; a factual question it cannot answer is looked up on the
     // web (no language model, no key), and what is found is learned.
-    if web::is_unknown(answer.as_deref()) && web::worth_searching(&text) {
+    if search && web::is_unknown(answer.as_deref()) {
         return Ok(Some(look_up(a, &text, &text)));
     }
     Ok(answer)

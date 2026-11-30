@@ -192,9 +192,13 @@ pub fn worth_searching(question: &str) -> bool {
         && !topic_words(question).is_empty()
 }
 
-/// Whether a reply from Sigma's own knowledge means it does not know.
+/// Whether a reply from Sigma's own knowledge means it does not know at all. "I don't know.
+/// The closest thing you told me is …" is about what the user told, so it is kept.
 pub fn is_unknown(reply: Option<&str>) -> bool {
-    reply.is_none_or(|r| r.trim().is_empty() || r.starts_with("I don't know"))
+    reply.is_none_or(|r| {
+        let r = r.trim();
+        r.is_empty() || r == "I don't know." || r == "I don't know"
+    })
 }
 
 /// The words a question is about ("What is the capital of France?" -> capital, france).
@@ -343,8 +347,8 @@ pub fn read_wikipedia(json: &str, question: &str) -> Option<Found> {
     let mut pages: Vec<&Value> = v.get("query")?.get("pages")?.as_array()?.iter().collect();
     pages.sort_by_key(|p| p.get("index").and_then(Value::as_u64).unwrap_or(u64::MAX));
     pages.into_iter().find_map(|p| {
-        let extract = string(p, "extract");
         let title = string(p, "title");
+        let extract = without_list_preamble(string(p, "extract"));
         let disambiguation = extract.contains("may refer to") || extract.contains("may also refer to");
         if extract.is_empty() || disambiguation || !relevant(&format!("{title} {extract}"), question) {
             return None;
@@ -352,6 +356,19 @@ pub fn read_wikipedia(json: &str, question: &str) -> Option<Found> {
         // The first two sentences: the definition and usually the fact asked about.
         Some(Found { text: first_sentences(extract, 2), source: "Wikipedia".into(), url: string(p, "fullurl").into() })
     })
+}
+
+/// A list article opens with "This is a (chronological) list of …", which says nothing; the
+/// answer is in the sentences after it.
+fn without_list_preamble(extract: &str) -> &str {
+    let first = first_sentences(extract, 1);
+    let lower = first.to_lowercase();
+    if (lower.starts_with("this is a") || lower.starts_with("this article is a")) && lower.contains("list") {
+        if let Some(i) = extract.find(first.trim_end_matches('…')).map(|i| i + first.len()) {
+            return extract.get(i..).unwrap_or("").trim();
+        }
+    }
+    extract
 }
 
 /// The answer's first sentence, made plain enough for the English reader to take as a fact,
@@ -379,7 +396,9 @@ pub fn sentences_to_learn(found: &Found) -> Vec<String> {
     let Some(verb) = words.iter().position(|w| ["is", "are", "was", "were"].contains(w)) else {
         return Vec::new();
     };
-    if verb == 0 || !(3..=25).contains(&words.len()) {
+    // "This is …", "It was …": a pronoun says nothing on its own.
+    const PRONOUNS: &[&str] = &["this", "that", "it", "these", "those", "they", "he", "she", "there", "here"];
+    if verb == 0 || !(3..=25).contains(&words.len()) || PRONOUNS.contains(&words[0].to_lowercase().as_str()) {
         return Vec::new();
     }
     let mut out = vec![format!("{clause}.")];
@@ -454,6 +473,20 @@ impl crate::SigmaEngine {
     /// What Sigma learned on the web.
     pub fn learned(&self) -> &Learned {
         &self.learned
+    }
+
+    /// Whether a question Sigma cannot answer is one to look up on the web: it is
+    /// [`worth_searching`], and it is not about what the user told (a told sentence has every
+    /// word it is about: "Who is a criminal?" after "… that American is a criminal.").
+    pub fn should_search_web(&self, question: &str) -> bool {
+        if !worth_searching(question) {
+            return false;
+        }
+        let topic = topic_words(question);
+        !self.told.entries().iter().any(|e| {
+            let words: Vec<String> = normalize(&e.sentence).split(' ').map(String::from).collect();
+            topic.iter().all(|t| words.iter().any(|w| w == t || w.strip_suffix('s') == Some(t)))
+        })
     }
 
     /// Keeps an answer found on the web, so the question is answered again offline.
