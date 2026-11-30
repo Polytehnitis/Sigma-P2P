@@ -954,25 +954,40 @@ pub fn tell_sigma(text: String) -> Result<Option<String>> {
             "You never told me that.".to_string()
         }));
     }
+    Ok(match tell_one(a, &text)? {
+        Told::Routine(reply) | Told::Fact(reply) => Some(reply),
+        Told::Not(why) => why,
+    })
+}
+
+/// What telling one sentence did.
+enum Told {
+    Routine(String),
+    Fact(String),
+    /// Not a statement; the reason when it was said like a routine.
+    Not(Option<String>),
+}
+
+fn tell_one(a: &Agent, text: &str) -> Result<Told> {
     // "When the NAS is mounted, back up my files": a routine, if its parts are the agent's
     // own predicates and goals (sigma_core::routines); otherwise maybe a rule to remember.
     let routine = {
         let engine = a.engine.lock().unwrap();
         let predicates: Vec<PredicateSchema> =
             engine.variables().iter().map(|v| v.schema.clone()).filter(|p| !p.name.starts_with('@')).collect();
-        routines::parse_routine(&text, &predicates, &a.phrases.lock().unwrap())
+        routines::parse_routine(text, &predicates, &a.phrases.lock().unwrap())
     };
     if let Ok(r) = routine {
         a.store.save_routine(&r.sentence).map_err(err)?;
         let reply = routines::describe(&r);
         a.engine.lock().unwrap().add_routine(r).map_err(err)?;
-        return Ok(Some(reply));
+        return Ok(Told::Routine(reply));
     }
     let mut engine = a.engine.lock().unwrap();
-    let reply = match engine.tell(&text) {
+    let reply = match engine.tell(text) {
         Ok(reply) => reply,
         // Said like a routine, but a part of it is not understood: say which.
-        Err(_) => return Ok(routine.err().filter(|e| e.starts_with("I don't know"))),
+        Err(_) => return Ok(Told::Not(routine.err().filter(|e| e.starts_with("I don't know")))),
     };
     let sentence = engine.told().entries().last().map(|e| e.sentence.clone()).unwrap_or_default();
     drop(engine);
@@ -980,7 +995,41 @@ pub fn tell_sigma(text: String) -> Result<Option<String>> {
         a.engine.lock().unwrap().forget_told(&sentence);
         return Err(err(e));
     }
-    Ok(Some(reply))
+    Ok(Told::Fact(reply))
+}
+
+/// What reading a text file of sentences did.
+pub struct TellFileReport {
+    /// Facts and rules remembered.
+    pub told: u32,
+    /// Routines kept.
+    pub routines: u32,
+    /// Sentences not understood.
+    pub failed: Vec<String>,
+}
+
+/// Reads a text file of facts, rules and routines, one per line or several per line (as
+/// AD-CASPAR's `feed()` of `kbs/west25.txt`). Lines starting with "#" are comments.
+pub fn tell_file(contents: Vec<u8>) -> Result<TellFileReport> {
+    let a = agent()?;
+    let text = String::from_utf8_lossy(&contents);
+    let mut report = TellFileReport { told: 0, routines: 0, failed: Vec::new() };
+    for sentence in sigma_core::told::split_sentences(&text) {
+        match tell_one(a, &sentence)? {
+            Told::Routine(_) => report.routines += 1,
+            Told::Fact(_) => report.told += 1,
+            Told::Not(_) => report.failed.push(sentence),
+        }
+    }
+    Ok(report)
+}
+
+/// Everything told and what follows from it, as a spreadsheet (CSV): each sentence with its
+/// logic, then each derived fact with the rule it came from.
+pub fn export_told() -> Result<String> {
+    let a = agent()?;
+    let engine = a.engine.lock().unwrap();
+    Ok(engine.told().to_csv())
 }
 
 /// The "when X, do Y" routines, as they were said, oldest first.

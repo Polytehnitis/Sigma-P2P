@@ -1841,6 +1841,87 @@ fn search(
 }
 
 // ---------------------------------------------------------------------------------------
+// Files
+
+/// Splits a text into sentences: one per line, and several on a line where one ends with
+/// ".", "!" or ";" before the next starts with a capital or a digit. Blank lines and lines
+/// starting with "#" are left out.
+pub fn split_sentences(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let chars: Vec<char> = line.chars().collect();
+        let mut start = 0;
+        for k in 0..chars.len() {
+            let end = matches!(chars[k], '.' | '!' | ';' | '?');
+            let next =
+                chars.get(k + 1..).and_then(|rest| rest.iter().position(|c| !c.is_whitespace()).map(|p| rest[p]));
+            let spaced = chars.get(k + 1).is_some_and(|c| c.is_whitespace());
+            // Not after "Mr." or an initial ("J. R. R. Tolkien").
+            let word: String = chars[start..k].iter().rev().take_while(|c| c.is_alphabetic()).collect();
+            let abbreviation = chars[k] == '.'
+                && (word.chars().count() == 1
+                    || is(
+                        &["rm", "srm", "sm", "rd", "ts", "forp", "rj", "rs", "sv", "cte", "tm"],
+                        &word.to_lowercase(),
+                    ));
+            if end && spaced && !abbreviation && next.is_some_and(|c| c.is_uppercase() || c.is_ascii_digit()) {
+                out.push(chars[start..=k].iter().collect::<String>().trim().to_string());
+                start = k + 1;
+            }
+        }
+        let rest: String = chars[start..].iter().collect();
+        if !rest.trim().is_empty() {
+            out.push(rest.trim().to_string());
+        }
+    }
+    out
+}
+
+fn csv_field(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+fn conjunction(atoms: &[Atom]) -> String {
+    atoms.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(" ∧ ")
+}
+
+impl ToldKb {
+    /// Everything told, and what follows from it, as a spreadsheet (CSV, which Excel,
+    /// LibreOffice and Numbers open): one row per sentence with its logic, then one row per
+    /// derived fact with the rule it came from, as AD-CASPAR exports its clauses.
+    pub fn to_csv(&self) -> String {
+        let mut out = String::from("\u{feff}kind,sentence,logic\r\n");
+        for e in &self.entries {
+            let (kind, logic) = match &e.clause {
+                Clause::Fact { atoms, negative: false } => ("fact", conjunction(atoms)),
+                Clause::Fact { atoms, negative: true } => ("negative fact", format!("¬({})", conjunction(atoms))),
+                Clause::Rule { body, head } => ("rule", format!("{} → {}", conjunction(body), conjunction(head))),
+            };
+            out.push_str(&format!("{kind},{},{}\r\n", csv_field(&e.sentence), csv_field(&logic)));
+        }
+        for (a, why) in self.closure.facts.iter().zip(&self.closure.why) {
+            if let Some(k) = why {
+                let rule = &self.entries[*k].sentence;
+                out.push_str(&format!(
+                    "derived,{},{}\r\n",
+                    csv_field(&format!("from: {rule}")),
+                    csv_field(&a.to_string())
+                ));
+            }
+        }
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------------------
 // The engine
 
 impl crate::SigmaEngine {

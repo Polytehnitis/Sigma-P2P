@@ -7,8 +7,8 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `agent`, `err`, `info`, `load_plan`, `ontology_info`, `perform_actions`, `perform_file_action`, `perform_released`, `provenance`, `status`, `with_desktop`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Agent`
+// These functions are ignored because they are not marked as `pub`: `agent`, `err`, `info`, `load_plan`, `ontology_info`, `perform_actions`, `perform_file_action`, `perform_released`, `provenance`, `status`, `tell_one`, `with_desktop`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Agent`, `Told`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `eq`, `eq`, `fmt`, `fmt`, `from`, `from`, `from`, `try_from`
 // These functions are ignored (category: IgnoreBecauseExplicitAttribute): `recognition_hint`
 
@@ -161,6 +161,15 @@ Future<String?> answerQuestion({required String text}) =>
 /// is remembered is kept, and reaches the user's paired devices.
 Future<String?> tellSigma({required String text}) =>
     RustLib.instance.api.crateApiAgentTellSigma(text: text);
+
+/// Reads a text file of facts, rules and routines, one per line or several per line (as
+/// AD-CASPAR's `feed()` of `kbs/west25.txt`). Lines starting with "#" are comments.
+Future<TellFileReport> tellFile({required List<int> contents}) =>
+    RustLib.instance.api.crateApiAgentTellFile(contents: contents);
+
+/// Everything told and what follows from it, as a spreadsheet (CSV): each sentence with its
+/// logic, then each derived fact with the rule it came from.
+Future<String> exportTold() => RustLib.instance.api.crateApiAgentExportTold();
 
 /// The "when X, do Y" routines, as they were said, oldest first.
 Future<List<String>> routineSentences() =>
@@ -865,6 +874,36 @@ class TaughtPhrase {
           runtimeType == other.runtimeType &&
           phrase == other.phrase &&
           intent == other.intent;
+}
+
+/// What reading a text file of sentences did.
+class TellFileReport {
+  /// Facts and rules remembered.
+  final int told;
+
+  /// Routines kept.
+  final int routines;
+
+  /// Sentences not understood.
+  final List<String> failed;
+
+  const TellFileReport({
+    required this.told,
+    required this.routines,
+    required this.failed,
+  });
+
+  @override
+  int get hashCode => told.hashCode ^ routines.hashCode ^ failed.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is TellFileReport &&
+          runtimeType == other.runtimeType &&
+          told == other.told &&
+          routines == other.routines &&
+          failed == other.failed;
 }
 
 class UndoResult {

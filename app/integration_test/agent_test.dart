@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:app/src/rust/api/agent.dart';
@@ -248,5 +249,19 @@ void main() {
       isTrue,
     );
     expect(await routineSentences(), isEmpty);
+
+    // A text file of sentences (as AD-CASPAR's feed()), and a spreadsheet back.
+    final report = await tellFile(
+      contents: utf8.encode(
+        '# west25\nColonel West sells missiles to Cuba. Missiles are weapons.\n'
+        'When the door is open, tidy the desk.\nzzz qqq\n',
+      ),
+    );
+    expect(report.told, 2);
+    expect(report.routines, 1);
+    expect(report.failed, ['zzz qqq']);
+    final csv = await exportTold();
+    expect(csv, contains('kind,sentence,logic'));
+    expect(csv, contains('fact,Colonel West sells missiles to Cuba'));
   });
 }

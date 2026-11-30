@@ -2,7 +2,7 @@
 //! skill store, seeds verified skills to the swarm and persists new ones 24/7. It also
 //! keeps memories, reputations and learned weights in sync with the user's paired devices.
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use clap::Parser;
 use sigma_core::{crypto, ActionManifest, ActionSpec, FactorStore, SigmaEngine};
 use sigma_net::{EndpointId, SkillMeshNode};
@@ -70,6 +70,15 @@ struct Args {
     /// Forget an imported ontology, on all your devices (repeatable; see the names at startup).
     #[arg(long, value_name = "NAME")]
     forget_ontology: Vec<String>,
+    /// Tell Sigma the facts, rules and routines in a text file, one per line or several per
+    /// line (as AD-CASPAR's `feed()`). They are kept and reach your paired devices
+    /// (repeatable).
+    #[arg(long, value_name = "FILE")]
+    tell_file: Vec<PathBuf>,
+    /// Write everything told, and what follows from it, to FILE as a spreadsheet (CSV) and
+    /// exit.
+    #[arg(long, value_name = "FILE")]
+    export_told: Option<PathBuf>,
     /// Start without the built-in knowledge (facts of the smem-question-answering,
     /// Soar-Lean-Agents and Rosie Soar agents).
     #[arg(long)]
@@ -236,7 +245,30 @@ async fn main() -> Result<()> {
     for (sentence, e) in engine.load_told(&store.load_told().map_err(|e| anyhow!(e))?) {
         eprintln!("skipping told sentence \"{sentence}\": {e}");
     }
+    for path in &args.tell_file {
+        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let (mut told, mut failed) = (0, 0);
+        for sentence in sigma_core::told::split_sentences(&text) {
+            match engine.tell(&sentence) {
+                Ok(_) => {
+                    let kept = engine.told().entries().last().map(|e| e.sentence.clone()).unwrap_or_default();
+                    store.save_told(&kept).map_err(|e| anyhow!(e))?;
+                    told += 1;
+                }
+                Err(e) => {
+                    failed += 1;
+                    eprintln!("not understood: \"{sentence}\": {e}");
+                }
+            }
+        }
+        println!("Told from {}: {told} sentence(s), {failed} not understood", path.display());
+    }
     println!("Told sentences:      {}", engine.told().entries().len());
+    if let Some(path) = &args.export_told {
+        std::fs::write(path, engine.told().to_csv())?;
+        println!("Wrote {} told sentence(s) to {}", engine.told().entries().len(), path.display());
+        return Ok(());
+    }
     let ontologies = engine.ontologies();
     println!("Ontologies:          {}", ontologies.len());
     for o in ontologies {
