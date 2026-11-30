@@ -48,6 +48,7 @@ pub mod particles;
 pub mod plm;
 pub mod program;
 pub mod rosie;
+pub mod soar_rules;
 pub mod storage;
 pub mod substate;
 pub mod sync;
@@ -1851,6 +1852,8 @@ mod tests_particles;
 mod tests_rosie;
 #[cfg(test)]
 mod tests_smaller;
+#[cfg(test)]
+mod tests_soar_rules;
 #[cfg(test)]
 mod tests_substates;
 #[cfg(test)]
