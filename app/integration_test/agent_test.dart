@@ -76,7 +76,7 @@ void main() {
     await expectLater(confirmAction(token: 'forged'), throwsA(anything));
     step = await runCognitiveStep(evidence: const [], activeGoals: const []);
     expect(
-      await confirmAction(token: step.awaitingConfirmation!.token),
+      (await confirmAction(token: step.awaitingConfirmation!.token)).action,
       'ActionSortPapers',
     );
     await expectLater(

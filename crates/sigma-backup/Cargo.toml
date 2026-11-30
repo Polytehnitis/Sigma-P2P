@@ -1,0 +1,8 @@
+[package]
+name = "sigma-backup"
+description = "Incremental, undoable backups of the user's folders for Sigma's files.backup action"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]

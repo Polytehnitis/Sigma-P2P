@@ -76,7 +76,10 @@ void main() {
       expect(step.motorCommands, isNot(contains('desktop.click(60,70)')));
       final req = step.awaitingConfirmation!;
       expect(req.action, 'desktop.click(60,70)');
-      expect(await confirmAction(token: req.token), 'desktop.click(60,70)');
+      expect(
+        (await confirmAction(token: req.token)).action,
+        'desktop.click(60,70)',
+      );
 
       // Perception: Sigma looks at the screen before each step.
       status = await setScreenPerception(enabled: true);

@@ -233,8 +233,15 @@ class AvatarMood {
 
 /// Turns a predicate name such as `ActionSortPapers` or `Does(bob,ActionX)` into
 /// words a person would say: `sort papers`.
+/// Sigma's file actions (`sigma_core::files`) in words.
+const _fileActions = {
+  'files.backup': 'back up your files',
+  'files.undo_backup': 'undo the last backup',
+};
+
 String humanize(String predicate) {
   var p = predicate.trim();
+  if (_fileActions[p] case final words?) return words;
   final call = RegExp(r'^\w+\((.*)\)$').firstMatch(p);
   if (call != null) p = call.group(1)!.split(',').last.trim();
   p = p.replaceFirst(RegExp(r'^(Action|Subgoal|Goal)(?=[A-Z0-9_]|$)'), '');
