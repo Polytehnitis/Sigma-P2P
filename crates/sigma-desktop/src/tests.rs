@@ -12,6 +12,8 @@ struct Log {
     stop_on_text: Option<StopSwitch>,
     /// What is on the fake screen, by name.
     items: Vec<ScreenItem>,
+    /// Open windows, front first.
+    windows: Vec<String>,
 }
 
 #[derive(Clone, Default)]
@@ -53,6 +55,17 @@ impl InputDevice for Fake {
 }
 
 impl Screen for Fake {
+    fn close_window(&mut self, name: Option<&str>) -> Result<String, String> {
+        let mut l = self.0.lock().unwrap();
+        let k = match name {
+            None => (!l.windows.is_empty()).then_some(0),
+            Some(n) => l.windows.iter().position(|w| w.to_lowercase().contains(&n.to_lowercase())),
+        }
+        .ok_or("no such window")?;
+        let w = l.windows.remove(k);
+        l.events.push(format!("close {w}"));
+        Ok(w)
+    }
     fn items(&mut self) -> Result<Vec<ScreenItem>, String> {
         Ok(self.0.lock().unwrap().items.clone())
     }
@@ -273,4 +286,17 @@ fn quick_access_names_are_cleaned() {
     assert_eq!(clean_name("End of Quick Access - 5. 3D Model File"), "3D Model File");
     assert_eq!(clean_name("Downloads (pinned)"), "Downloads");
     assert_eq!(clean_name("Projects"), "Projects");
+}
+
+#[test]
+fn windows_are_closed_by_name_or_the_front_one() {
+    let (mut c, f) = control();
+    f.0.lock().unwrap().windows = vec!["Untitled - Notepad".into(), "Projects".into()];
+    assert!(c.execute("desktop.close(notepad)").unwrap().is_err(), "control is off");
+    c.set_control(true);
+    assert_eq!(c.execute("desktop.close(notepad)").unwrap().unwrap(), "close \"notepad\"");
+    assert_eq!(events(&f), ["close Untitled - Notepad"]);
+    c.execute("desktop.close").unwrap().unwrap();
+    assert_eq!(events(&f), ["close Projects"]);
+    assert!(c.execute("desktop.close").unwrap().is_err());
 }

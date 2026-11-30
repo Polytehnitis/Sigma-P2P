@@ -114,6 +114,12 @@ pub trait Screen: Send {
     fn items(&mut self) -> Result<Vec<ScreenItem>, String> {
         Err("I can only read what is on the screen on Windows for now".into())
     }
+    /// Closes the window called `name` (title or app), or the front window that is not
+    /// Sigma's own. Returns the closed window's title.
+    fn close_window(&mut self, name: Option<&str>) -> Result<String, String> {
+        let _ = name;
+        Err("I can only close windows on Windows for now".into())
+    }
 }
 
 /// A name as people say it: Explorer's Quick Access wrappers ("Start of Quick Access -
@@ -403,6 +409,7 @@ impl DesktopControl {
                 }
                 Ok(())
             }
+            DesktopAction::Close(name) => self.screen.close_window(name.as_deref()).map(|_| ()),
             DesktopAction::Open(name) => {
                 // Something on screen by that name (a desktop icon, a folder in Explorer)
                 // is double-clicked.

@@ -163,6 +163,9 @@ pub enum DesktopAction {
         count: u8,
         name: String,
     },
+    /// Closes a window: the one called `name` (its title or app, "Notepad"), or with no
+    /// name the front window (Sigma's own never).
+    Close(Option<String>),
     /// Opens an app (or file, or setting) by name: what is on screen by that name is
     /// double-clicked, otherwise the system's search is used: the Start
     /// menu on Windows, Spotlight on macOS, the activities search on Linux.
@@ -242,6 +245,8 @@ impl DesktopAction {
                 Ok(DesktopAction::TypeText(text.to_string()))
             }
             "open" => Ok(DesktopAction::Open(name(args)?)),
+            "close" if args.is_none() => Ok(DesktopAction::Close(None)),
+            "close" => Ok(DesktopAction::Close(Some(name(args)?))),
             "key" => {
                 let chord = args.ok_or("key needs a key")?;
                 let keys =
@@ -304,6 +309,8 @@ impl DesktopAction {
                 format!("{what} \"{name}\"")
             }
             DesktopAction::Open(name) => format!("open \"{name}\""),
+            DesktopAction::Close(None) => "close the front window".into(),
+            DesktopAction::Close(Some(name)) => format!("close \"{name}\""),
         }
     }
 }
@@ -339,6 +346,8 @@ impl fmt::Display for DesktopAction {
                 write!(f, "{PREFIX}{verb}({name})")
             }
             DesktopAction::Open(name) => write!(f, "{PREFIX}open({name})"),
+            DesktopAction::Close(None) => write!(f, "{PREFIX}close"),
+            DesktopAction::Close(Some(name)) => write!(f, "{PREFIX}close({name})"),
         }
     }
 }
@@ -468,6 +477,22 @@ pub fn from_words(text: &str) -> Option<DesktopAction> {
             let n = typed.chars().count();
             (n > 0 && n <= MAX_TEXT && !typed.chars().any(char::is_control))
                 .then(|| DesktopAction::TypeText(typed.to_string()))
+        }
+        // "close Notepad", "quit Chrome", "close this window", "close it".
+        ["close" | "quit" | "exit", what @ ..] => {
+            let generic =
+                ["this", "the", "that", "it", "window", "app", "application", "program", "current", "front", "my"];
+            let said: Vec<&str> = rest
+                .split_whitespace()
+                .skip(1)
+                .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '.'))
+                .filter(|w| !w.is_empty() && !generic.contains(&w.to_lowercase().as_str()))
+                .collect();
+            if what.iter().all(|w| generic.contains(w)) || said.is_empty() {
+                return Some(DesktopAction::Close(None));
+            }
+            let name = said.join(" ");
+            (name.chars().count() <= MAX_APP_NAME).then_some(DesktopAction::Close(Some(name)))
         }
         ["open" | "launch", name @ ..] if !name.is_empty() => {
             let skip = ["the", "my", "a", "app", "program"];
