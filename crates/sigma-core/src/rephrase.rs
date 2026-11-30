@@ -251,8 +251,8 @@ const QUOTED_ONLY: &[&str] = &["write", "enter", "input"];
 /// "Start", "run" and "load" also start Sigma's own tasks ("start the backup"); those are
 /// not apps to open.
 const NOT_APPS: &[&str] = &[
-    "backup", "back", "backups", "scan", "sync", "update", "again", "over", "it", "that", "cycle", "routine", "routines",
-    "test", "tests", "check", "thinking",
+    "backup", "back", "backups", "scan", "sync", "update", "again", "over", "it", "that", "cycle", "routine",
+    "routines", "test", "tests", "check", "thinking",
 ];
 /// Things a window close must never be read as ("shut down the computer").
 const NOT_WINDOWS: &[&str] = &["computer", "pc", "laptop", "system", "machine", "sigma", "yourself", "everything"];
