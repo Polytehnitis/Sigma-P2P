@@ -88,9 +88,12 @@ class VoiceCommands {
             i.route == InterpretationRoute.fastPath);
     if (!direct) {
       final question = (said ?? i.normalized).trim();
+      // A guessed goal is something to do: it is never remembered as a fact instead
+      // ("turn off the lights" once became "Got it: Turn off the lights." and nothing ran).
+      final request = intent?.kind == IntentKind.setGoal;
       // "When the NAS is mounted, back up." or "Obama became president in 2009." is a
       // statement to remember, even though it starts like (or has a number like) a question.
-      final statement = looksLikeStatement(question);
+      final statement = !request && looksLikeStatement(question);
       if (statement) {
         final told = await actions.tell(question);
         if (told != null && told.isNotEmpty) return VoiceReply(told);
@@ -98,7 +101,7 @@ class VoiceCommands {
       if (looksLikeQuestion(question)) {
         final answer = await actions.answer(question);
         if (answer != null && answer.isNotEmpty) return VoiceReply(answer);
-      } else if (!statement && question.isNotEmpty) {
+      } else if (!statement && !request && question.isNotEmpty) {
         final told = await actions.tell(question);
         if (told != null && told.isNotEmpty) return VoiceReply(told);
       }

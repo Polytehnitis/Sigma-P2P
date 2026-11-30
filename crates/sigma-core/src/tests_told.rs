@@ -237,3 +237,24 @@ fn sentences_from_a_file_and_a_spreadsheet_back() {
         "{csv}"
     );
 }
+
+/// A command is not a fact: "Turn off the lights" was once read as a "turn" that "offs" the
+/// lights, and remembered instead of done.
+#[test]
+fn commands_are_not_remembered_as_facts() {
+    let mut kb = ToldKb::default();
+    for s in [
+        "Turn off the lights.",
+        "Back up my files",
+        "Back up my files now.",
+        "Go back up my files",
+        "Please turn on the heater",
+    ] {
+        assert!(kb.tell(s).is_err(), "{s} was remembered");
+    }
+    // Facts whose subject could also be a verb still are.
+    kb.tell("Rain falls.").unwrap();
+    kb.tell("Water boiled at 100 degrees.").unwrap();
+    kb.tell("Water is wet.").unwrap();
+    kb.tell("Dogs bark.").unwrap();
+}

@@ -109,6 +109,10 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
   String _transcriptStatus = 'Tap the microphone and speak';
   double? _modelProgress;
   String? _lastUtterance;
+
+  /// The last thing Sigma remembered as a fact, since its last cycle: when the user then asks
+  /// why nothing happened, the answer says so.
+  String? _toldSinceCycle;
   List<SpokenIntent> _suggestions = const [];
 
   /// Spoken replies: Sigma answers aloud with this device's own voice (on by default).
@@ -350,6 +354,7 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
     final wasOn = _desktop?.control ?? false;
     setState(() {
       _step = step;
+      _toldSinceCycle = null;
       _pending = step.awaitingConfirmation;
       _undoStack = step.undoStack;
       _desktop = step.desktop;
@@ -804,6 +809,7 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
       setState(() {
         _told = told;
         _routines = routines;
+        _toldSinceCycle = sentence;
       });
     }
     return reply;
@@ -883,7 +889,15 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
   @override
   String explain() {
     final step = _step;
-    if (step == null) return "I haven't thought about anything yet.";
+    final told = _toldSinceCycle;
+    if (told != null) {
+      return 'I took "$told" as something to remember, not something to do, '
+          "so I haven't acted on it.";
+    }
+    if (step == null) {
+      return "I haven't done anything yet: nothing you said was something I know "
+          'how to do. Tell me a goal, or tap Teach to show me.';
+    }
     final bubble = AvatarMood.of(step, online: _info != null).bubble;
     final goals = step.goalStack.map(humanize).join(', then ');
     return [
