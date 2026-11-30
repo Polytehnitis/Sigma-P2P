@@ -20,6 +20,8 @@ xcap = { version = "0.9", optional = true }
 # Windows: the names of what is on screen (UI Automation), to read them and click them by name.
 [target.'cfg(windows)'.dependencies]
 uiautomation = { version = "0.25", optional = true }
+# Which window is really on top at a point, so names in covered windows are left out.
+windows = { version = "0.62", optional = true, features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 # Linux: X11 screen capture without system libraries (x11rb is pure Rust; enigo uses it too).
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -27,4 +29,4 @@ x11rb = { version = "0.13", optional = true }
 
 [features]
 default = ["native"]
-native = ["dep:enigo", "dep:xcap", "dep:x11rb", "dep:uiautomation", "sigma-vision/native"]
+native = ["dep:enigo", "dep:xcap", "dep:x11rb", "dep:uiautomation", "dep:windows", "sigma-vision/native"]

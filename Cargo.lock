@@ -4310,6 +4310,7 @@ dependencies = [
  "sigma-core",
  "sigma-vision",
  "uiautomation",
+ "windows 0.62.2",
  "x11rb",
  "xcap",
 ]

@@ -156,6 +156,7 @@ mod uia {
     use crate::ScreenItem;
     use uiautomation::types::{ControlType, TreeScope};
     use uiautomation::{UIAutomation, UIElement};
+    use windows::Win32::Foundation::HWND;
 
     /// Elements looked at in one window, at most (a huge list stays quick).
     const MAX_ELEMENTS: usize = 3000;
@@ -222,23 +223,66 @@ mod uia {
         Ok(title)
     }
 
+    /// The top-level window really showing at (x, y) on the desktop.
+    fn top_window_at(x: i32, y: i32) -> HWND {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, WindowFromPoint, GA_ROOT};
+        // SAFETY: plain Win32 queries with no pointers held.
+        unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) }
+    }
+
+    fn class_of(hwnd: HWND) -> String {
+        use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+        let mut buf = [0u16; 64];
+        // SAFETY: the buffer outlives the call and its length is passed.
+        let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+        String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    }
+
+    fn handle(w: &UIElement) -> Option<HWND> {
+        w.get_native_window_handle().ok().map(HWND::from)
+    }
+
+    /// Whether a point of window `w` is really showing, not covered by another window. The
+    /// desktop's icons show where the desktop itself (Progman or a WorkerW) is on top.
+    fn shows(w: &UIElement, hwnd: Option<HWND>, (x, y): (i32, i32)) -> bool {
+        let top = top_window_at(x, y);
+        if is_desktop(w) {
+            let c = class_of(top);
+            return c == "Progman" || c == "WorkerW";
+        }
+        hwnd.is_some_and(|h| h == top)
+    }
+
     pub(super) fn items() -> Result<Vec<ScreenItem>, String> {
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
         // COM may already be set up on this thread in another mode (Flutter's): then use it.
         let ua = UIAutomation::new().or_else(|_| UIAutomation::new_direct()).map_err(err)?;
         let root = ua.get_root_element().map_err(err)?;
         let all = ua.create_true_condition().map_err(err)?;
         let windows = root.find_all(TreeScope::Children, &all).map_err(err)?;
         let me = std::process::id();
-        // Top-level windows come front to back: the first one that is not Sigma's own, not
-        // the taskbar and not the desktop is the one the user is looking at.
-        let front = windows.iter().find(|w| {
+        let candidate = |w: &&UIElement| {
             w.get_process_id().ok() != Some(me)
                 && !w.is_offscreen().unwrap_or(true)
                 && !is_desktop(w)
                 && w.get_classname().map_or(true, |c| c != "Shell_TrayWnd" && c != "Shell_SecondaryTrayWnd")
+        };
+        // The window the user is working in: the foreground one unless it is Sigma's own;
+        // else the first, front to back, that really shows at its own centre (a suspended
+        // app's window can be listed without being seen).
+        // SAFETY: a plain Win32 query.
+        let foreground = unsafe { GetForegroundWindow() };
+        let front = windows.iter().filter(candidate).find(|w| handle(w) == Some(foreground)).or_else(|| {
+            windows.iter().filter(candidate).find(|w| {
+                w.get_bounding_rectangle().is_ok_and(|r| {
+                    shows(w, handle(w), (r.get_left() + r.get_width() / 2, r.get_top() + r.get_height() / 2))
+                })
+            })
         });
         let mut out = Vec::new();
         for w in front.into_iter().chain(windows.iter().filter(|w| is_desktop(w))) {
+            let hwnd = handle(w);
             let Ok(elements) = w.find_all(TreeScope::Descendants, &all) else { continue };
             for e in elements.iter().take(MAX_ELEMENTS) {
                 let Some(kind) = e.get_control_type().ok().and_then(kind) else { continue };
@@ -255,6 +299,10 @@ mod uia {
                     continue;
                 }
                 let center = (r.get_left() + r.get_width() / 2, r.get_top() + r.get_height() / 2);
+                // Covered by another window: not something the user can see or click.
+                if !shows(w, hwnd, center) {
+                    continue;
+                }
                 out.push(ScreenItem { name, kind: kind.to_string(), center, size: (r.get_width(), r.get_height()) });
                 if out.len() == MAX_ITEMS {
                     return Ok(out);
