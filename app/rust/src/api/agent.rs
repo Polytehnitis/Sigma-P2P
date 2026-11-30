@@ -394,7 +394,8 @@ pub fn run_cognitive_step(evidence: Vec<Evidence>, active_goals: Vec<String>) ->
         // A learned chunk is kept and follows the user to their paired devices. A variablized
         // one names none of the user's own things, so it is offered to the swarm too; a ground
         // one describes the user's own situations and is not.
-        if let Some(chunk) = &out.chunk {
+        // Chunks of a plan that reached its goal are kept the same way.
+        for chunk in out.chunk.iter().chain(&out.plan_chunks) {
             a.store.save_skill(chunk).map_err(err)?;
             if offered_to_peers(chunk) {
                 a.node.publish_local_skill(chunk.clone()).map_err(err)?;

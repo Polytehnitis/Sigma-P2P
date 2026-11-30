@@ -1,0 +1,606 @@
+//! Open-ended planning: reaching a goal by combining actions in ways no skill describes.
+//!
+//! Skills and chunks tell Sigma what to do in situations it has met. When nothing it knows
+//! leads on (a **none** impasse), the engine plans instead, as a classical STRIPS planner
+//! does, over *action schemas*: what each action needs to hold before it is taken
+//! (preconditions) and what holds after it (effects). Facts are `(atom, value)` pairs of
+//! working memory, and an atom working memory does not hold counts as 0, as it does for
+//! goals.
+//!
+//! * **Where schemas come from.** Each time an action is taken, the facts that changed are
+//!   compared with what held before (`ActionSchemas::observe`). The first time, every fact
+//!   that held is a candidate precondition and every change a candidate effect. Later
+//!   observations keep only the preconditions that held every time the action worked, and
+//!   the effects that followed every time (the version-space learning of OBSERVER and EXPO).
+//!   A failure with every precondition holding lowers the schema's reliability, which makes
+//!   its steps cost more. The host can also declare schemas (`declare_action_schema`), and a
+//!   decomposed operator (see [`crate::operators`]) is a step that achieves its completion
+//!   goal, as an HTN method. Actions the user asks for in so many words ("open notepad") are
+//!   learned from too.
+//! * **Search.** A* forward from the current working memory, guided by the additive heuristic
+//!   of the relaxed problem (each fact's cheapest support, ignoring what actions undo): the
+//!   means-ends differences between a state and the goal, weighed by what it takes to remove
+//!   them. A goal no chain of actions can reach is reported at once, without search. Search
+//!   is bounded ([`MAX_EXPANSIONS`] states, [`MAX_PLAN_LENGTH`] steps).
+//! * **Execution and monitoring.** The plan's first step is selected and the plan is kept.
+//!   Each later cycle that still impasses takes the next step if its preconditions hold, and
+//!   plans again from where things stand when they do not (an action failed, or the world
+//!   changed).
+//! * **Chunking.** Once the goal is achieved, every step that was taken is compiled into a
+//!   chunk, as a settled substate's result is: the goal, the step's preconditions and its
+//!   effects' values before it (so the rule fires only while its work is still undone), and
+//!   the action. The next time, the decision cycle takes each step at once, with no impasse
+//!   and no search.
+//!
+//! Planning only ever *selects* one of the node's own actions, so a planned action goes
+//! through the same confirmations and undo as any other.
+
+use crate::program::Skill;
+use crate::{graph_memory, PredicateRole, SigmaEngine};
+use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
+
+/// Most steps in a plan.
+pub const MAX_PLAN_LENGTH: usize = 12;
+/// Most states one search expands.
+pub const MAX_EXPANSIONS: usize = 4096;
+/// Most schemas kept.
+pub const MAX_SCHEMAS: usize = 512;
+/// Most preconditions or effects a schema holds.
+pub const MAX_FACTS: usize = 64;
+/// Longest atom or action name in a schema.
+const MAX_NAME: usize = 256;
+
+/// A fact: an atom and the value it holds.
+pub type Fact = (String, usize);
+/// A planning state: the facts that hold with a value other than 0 (absent atoms hold 0).
+pub type State = BTreeMap<String, usize>;
+
+fn holds(state: &State, (atom, value): &Fact) -> bool {
+    state.get(atom).copied().unwrap_or(0) == *value
+}
+
+fn set(state: &mut State, (atom, value): &Fact) {
+    if *value == 0 {
+        state.remove(atom);
+    } else {
+        state.insert(atom.clone(), *value);
+    }
+}
+
+/// What an action needs and does.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ActionSchema {
+    pub action: String,
+    /// Facts that must hold for the action to work, sorted.
+    pub preconditions: Vec<Fact>,
+    /// Facts that hold after it, sorted.
+    pub effects: Vec<Fact>,
+    /// Declared by the host, not learned: observations count its trials but do not revise it.
+    pub declared: bool,
+    /// Times it was taken with its preconditions holding.
+    pub trials: u32,
+    /// Of those, the times its effects followed.
+    pub successes: u32,
+}
+
+impl ActionSchema {
+    /// A declared schema.
+    pub fn new(action: &str, preconditions: &[(&str, usize)], effects: &[(&str, usize)]) -> Self {
+        let facts = |f: &[(&str, usize)]| {
+            let mut v: Vec<Fact> = f.iter().map(|(a, x)| (a.to_string(), *x)).collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+        Self {
+            action: action.into(),
+            preconditions: facts(preconditions),
+            effects: facts(effects),
+            declared: true,
+            trials: 0,
+            successes: 0,
+        }
+    }
+
+    /// Chance that the action does what it says when its preconditions hold (Laplace's rule;
+    /// a declared schema no one has seen fail is trusted).
+    pub fn reliability(&self) -> f32 {
+        if self.declared && self.trials == self.successes {
+            return 1.0;
+        }
+        (self.successes as f32 + 1.0) / (self.trials as f32 + 2.0)
+    }
+
+    /// Cost of a step: the expected number of tries.
+    fn cost(&self) -> f32 {
+        1.0 / self.reliability().max(0.05)
+    }
+
+    pub fn applicable(&self, state: &State) -> bool {
+        self.preconditions.iter().all(|f| holds(state, f))
+    }
+
+    fn apply(&self, state: &State) -> State {
+        let mut next = state.clone();
+        self.effects.iter().for_each(|f| set(&mut next, f));
+        next
+    }
+
+    fn validate(&self) -> Result<(), &'static str> {
+        let long = |s: &str| s.is_empty() || s.len() > MAX_NAME;
+        if long(&self.action) || self.effects.is_empty() {
+            return Err("a schema needs an action and an effect");
+        }
+        if self.preconditions.len() > MAX_FACTS || self.effects.len() > MAX_FACTS {
+            return Err("too many facts in a schema");
+        }
+        if self.preconditions.iter().chain(&self.effects).any(|(a, x)| long(a) || *x > u16::MAX as usize) {
+            return Err("malformed fact in a schema");
+        }
+        if self.successes > self.trials {
+            return Err("more successes than trials");
+        }
+        Ok(())
+    }
+}
+
+/// The action schemas a node knows, by action.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ActionSchemas {
+    schemas: BTreeMap<String, ActionSchema>,
+}
+
+impl ActionSchemas {
+    pub fn get(&self, action: &str) -> Option<&ActionSchema> {
+        self.schemas.get(action)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &ActionSchema> {
+        self.schemas.values()
+    }
+
+    pub fn len(&self) -> usize {
+        self.schemas.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.schemas.is_empty()
+    }
+
+    /// Adds or replaces a declared schema.
+    pub fn declare(&mut self, schema: ActionSchema) -> Result<(), &'static str> {
+        let schema = ActionSchema { declared: true, ..schema };
+        schema.validate()?;
+        if !self.schemas.contains_key(&schema.action) && self.schemas.len() >= MAX_SCHEMAS {
+            return Err("too many action schemas");
+        }
+        self.schemas.insert(schema.action.clone(), schema);
+        Ok(())
+    }
+
+    pub fn remove(&mut self, action: &str) -> Option<ActionSchema> {
+        self.schemas.remove(action)
+    }
+
+    /// Learns from `action` having been taken in `before`, leading to `after`.
+    pub fn observe(&mut self, action: &str, before: &State, after: &State) {
+        let mut changed: Vec<Fact> = after
+            .keys()
+            .chain(before.keys())
+            .filter(|a| before.get(*a) != after.get(*a))
+            .map(|a| (a.clone(), after.get(a).copied().unwrap_or(0)))
+            .collect();
+        changed.sort();
+        changed.dedup();
+        let Some(s) = self.schemas.get_mut(action) else {
+            if changed.is_empty() || action.len() > MAX_NAME || self.schemas.len() >= MAX_SCHEMAS {
+                return;
+            }
+            let mut preconditions: Vec<Fact> = before.iter().map(|(a, x)| (a.clone(), *x)).collect();
+            preconditions.truncate(MAX_FACTS);
+            changed.truncate(MAX_FACTS);
+            let schema = ActionSchema {
+                action: action.into(),
+                preconditions,
+                effects: changed,
+                declared: false,
+                trials: 1,
+                successes: 1,
+            };
+            if schema.validate().is_ok() {
+                self.schemas.insert(action.into(), schema);
+            }
+            return;
+        };
+        let worked = s.effects.iter().any(|f| changed.contains(f));
+        if s.declared {
+            if s.applicable(before) {
+                s.trials += 1;
+                s.successes += u32::from(s.effects.iter().all(|f| holds(after, f)));
+            }
+            return;
+        }
+        if worked {
+            // Only what held every time it worked is needed, and only what followed every
+            // time is its doing.
+            s.preconditions.retain(|f| holds(before, f));
+            s.effects.retain(|f| holds(after, f));
+            s.trials += 1;
+            s.successes += 1;
+            if s.effects.is_empty() {
+                self.schemas.remove(action);
+            }
+        } else if s.applicable(before) {
+            // Nothing it is known for happened, though everything it needs held.
+            s.trials += 1;
+        }
+    }
+
+    /// Bounded decoding of stored schemas; anything malformed is dropped.
+    pub fn decode(bytes: &[u8]) -> Self {
+        let mut s: Self = postcard::from_bytes(bytes).unwrap_or_default();
+        s.schemas.retain(|k, v| *k == v.action && v.validate().is_ok());
+        while s.schemas.len() > MAX_SCHEMAS {
+            s.schemas.pop_last();
+        }
+        s
+    }
+}
+
+/// One step of a plan.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlanStep {
+    pub action: String,
+    /// What it needs to hold when it is taken.
+    pub preconditions: Vec<Fact>,
+    /// What holds after it.
+    pub effects: Vec<Fact>,
+}
+
+/// A sequence of actions that reaches a goal from a state.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Plan {
+    pub goal: Vec<Fact>,
+    pub steps: Vec<PlanStep>,
+    /// Sum of the steps' costs (expected tries).
+    pub cost: f32,
+    /// States the search expanded.
+    pub expanded: usize,
+}
+
+impl Plan {
+    pub fn actions(&self) -> Vec<&str> {
+        self.steps.iter().map(|s| s.action.as_str()).collect()
+    }
+}
+
+/// Cheapest cost of each fact in the relaxed problem (deletes ignored), from `state`: the
+/// additive heuristic. Facts that hold already cost 0.
+fn relaxed_costs(schemas: &[&ActionSchema], state: &State) -> HashMap<Fact, f32> {
+    let mut cost: HashMap<Fact, f32> = state.iter().map(|(a, x)| ((a.clone(), *x), 0.0)).collect();
+    let of = |cost: &HashMap<Fact, f32>, f: &Fact| if holds(state, f) { Some(0.0) } else { cost.get(f).copied() };
+    loop {
+        let mut changed = false;
+        for s in schemas {
+            let Some(pre) = s.preconditions.iter().try_fold(0.0, |acc, f| of(&cost, f).map(|c| acc + c)) else {
+                continue;
+            };
+            let c = pre + s.cost();
+            for e in &s.effects {
+                if of(&cost, e).is_none_or(|old| c < old - 1e-6) {
+                    cost.insert(e.clone(), c);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return cost;
+        }
+    }
+}
+
+fn heuristic(schemas: &[&ActionSchema], state: &State, goal: &[Fact]) -> Option<f32> {
+    let unmet: Vec<&Fact> = goal.iter().filter(|f| !holds(state, f)).collect();
+    if unmet.is_empty() {
+        return Some(0.0);
+    }
+    let cost = relaxed_costs(schemas, state);
+    unmet.iter().try_fold(0.0, |acc, f| cost.get(*f).map(|c| acc + c))
+}
+
+#[derive(PartialEq)]
+struct Open {
+    f: f32,
+    g: f32,
+    node: usize,
+}
+
+impl Eq for Open {}
+
+impl Ord for Open {
+    // A min-heap on f, then deeper (larger g) first, then older nodes first.
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.f.total_cmp(&self.f).then(self.g.total_cmp(&other.g)).then(other.node.cmp(&self.node))
+    }
+}
+
+impl PartialOrd for Open {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// A* search for the cheapest plan from `start` to a state where every fact of `goal` holds.
+/// `None` when no plan of at most [`MAX_PLAN_LENGTH`] steps is found within
+/// [`MAX_EXPANSIONS`] states. A goal that already holds gives an empty plan.
+pub fn plan(schemas: &[&ActionSchema], start: &State, goal: &[Fact]) -> Option<Plan> {
+    let h0 = heuristic(schemas, start, goal)?;
+    // Nodes: state, parent, schema taken, cost so far, depth.
+    let mut nodes: Vec<(State, usize, usize, f32, usize)> = vec![(start.clone(), usize::MAX, usize::MAX, 0.0, 0)];
+    let mut best: HashMap<State, f32> = HashMap::from([(start.clone(), 0.0)]);
+    let mut open = BinaryHeap::from([Open { f: h0, g: 0.0, node: 0 }]);
+    let mut expanded = 0;
+    while let Some(Open { g, node, .. }) = open.pop() {
+        let (state, _, _, _, depth) = nodes[node].clone();
+        if best.get(&state).is_some_and(|&b| b < g - 1e-6) {
+            continue;
+        }
+        if goal.iter().all(|f| holds(&state, f)) {
+            let mut steps = Vec::new();
+            let mut at = node;
+            while nodes[at].1 != usize::MAX {
+                let s = schemas[nodes[at].2];
+                steps.push(PlanStep {
+                    action: s.action.clone(),
+                    preconditions: s.preconditions.clone(),
+                    effects: s.effects.clone(),
+                });
+                at = nodes[at].1;
+            }
+            steps.reverse();
+            return Some(Plan { goal: goal.to_vec(), steps, cost: g, expanded });
+        }
+        expanded += 1;
+        if expanded > MAX_EXPANSIONS {
+            return None;
+        }
+        if depth >= MAX_PLAN_LENGTH {
+            continue;
+        }
+        for (i, s) in schemas.iter().enumerate() {
+            if !s.applicable(&state) {
+                continue;
+            }
+            let next = s.apply(&state);
+            if next == state {
+                continue;
+            }
+            let g2 = g + s.cost();
+            if best.get(&next).is_some_and(|&b| b <= g2 + 1e-6) {
+                continue;
+            }
+            let Some(h) = heuristic(schemas, &next, goal) else { continue };
+            best.insert(next.clone(), g2);
+            nodes.push((next, node, i, g2, depth + 1));
+            open.push(Open { f: g2 + h, g: g2, node: nodes.len() - 1 });
+        }
+    }
+    None
+}
+
+/// Whether the engine plans on a none impasse.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Planning {
+    /// Plan when nothing known leads on (the default).
+    #[default]
+    On,
+    Off,
+}
+
+/// What planning did this cycle, for the host.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlanReport {
+    /// The (sub)goal planned for.
+    pub goal: String,
+    /// The plan's actions, in order.
+    pub steps: Vec<String>,
+    /// Index of the step taken this cycle.
+    pub step: usize,
+    /// True when the plan was made this cycle (first time, or replanning after a step's
+    /// preconditions failed to hold).
+    pub planned: bool,
+}
+
+/// A step that was taken, remembered for chunking: the goal and root goal it served, the
+/// facts it was taken in (by variable), and the action.
+#[derive(Clone, Debug)]
+pub(crate) struct Taken {
+    root: usize,
+    conditions: Vec<(usize, usize)>,
+    action: usize,
+}
+
+/// The plan being carried out.
+#[derive(Clone, Debug)]
+pub(crate) struct ActivePlan {
+    goal: usize,
+    plan: Plan,
+    next: usize,
+    taken: Vec<Taken>,
+}
+
+impl SigmaEngine {
+    /// Declares what an action needs and does, for planning. It replaces a learned schema for
+    /// the same action, and is not revised by experience.
+    pub fn declare_action_schema(&mut self, schema: ActionSchema) -> Result<(), &'static str> {
+        self.schemas.declare(schema)
+    }
+
+    /// The facts of working memory that planning reasons over: observed, discrete, not actions,
+    /// knowledge or internal predicates, with a value other than 0.
+    pub fn planning_state(&self) -> State {
+        let evidence: Vec<Option<usize>> = self.vars.iter().map(|n| n.evidence).collect();
+        self.state_of(&evidence)
+    }
+
+    pub(crate) fn state_of(&self, evidence: &[Option<usize>]) -> State {
+        self.vars
+            .iter()
+            .zip(evidence)
+            .filter(|(n, _)| self.plannable(&n.schema.name, n.schema.role) && n.range.is_none())
+            .filter_map(|(n, x)| x.filter(|&x| x != 0).map(|x| (n.schema.name.clone(), x)))
+            .collect()
+    }
+
+    fn plannable(&self, name: &str, role: PredicateRole) -> bool {
+        role != PredicateRole::Action && !graph_memory::internal(name) && !self.is_knowledge(name)
+    }
+
+    /// Learns `action`'s schema from what changed since `before` (evidence by variable).
+    pub(crate) fn learn_schema(&mut self, action: &str, before: &State) {
+        let after = self.planning_state();
+        self.schemas.observe(action, before, &after);
+    }
+
+    /// Remembers what held when the user's own request `action` was taken, to learn from it
+    /// at the start of the next cycle.
+    pub(crate) fn note_requested(&mut self, action: &str) {
+        let before = self.planning_state();
+        self.requested.push((action.to_string(), before));
+    }
+
+    /// Learns from the user's requested actions since the last cycle.
+    pub(crate) fn learn_requested(&mut self) {
+        for (action, before) in std::mem::take(&mut self.requested) {
+            self.learn_schema(&action, &before);
+        }
+    }
+
+    /// The schemas usable now: actions this node has, not ruled out by a preference or an
+    /// operator already being carried out, and decomposed operators as steps that achieve
+    /// their completion goal.
+    fn usable_schemas(&self) -> Vec<ActionSchema> {
+        let usable = |a: &str| {
+            self.index.get(a).is_some_and(|&v| {
+                self.vars[v].schema.role == PredicateRole::Action
+                    && !self.operator_blocked(a)
+                    && !self.apply_preferences(&[(v, 1.0)]).ranked.is_empty()
+            })
+        };
+        let mut out: Vec<ActionSchema> = self.schemas.iter().filter(|s| usable(&s.action)).cloned().collect();
+        for (op, goal) in &self.decompositions {
+            if usable(op) && !out.iter().any(|s| s.action == *op) {
+                out.push(ActionSchema::new(op, &[], &[(goal, 1)]));
+            }
+        }
+        out
+    }
+
+    /// Plans from the current working memory to a state where every fact of `goal` holds.
+    pub fn plan_for(&self, goal: &[(&str, usize)]) -> Option<Plan> {
+        let goal: Vec<Fact> = goal.iter().map(|(a, x)| (a.to_string(), *x)).collect();
+        let schemas = self.usable_schemas();
+        let refs: Vec<&ActionSchema> = schemas.iter().collect();
+        plan(&refs, &self.planning_state(), &goal)
+    }
+
+    /// The plan being carried out, if any.
+    pub fn active_plan(&self) -> Option<&Plan> {
+        self.plan.as_ref().map(|p| &p.plan)
+    }
+
+    /// On a none impasse for `top`: the next step of the plan for it, planning (again) when
+    /// there is none or its next step cannot be taken. `None` when no plan is found.
+    pub(crate) fn plan_step(&mut self, top: usize) -> Option<usize> {
+        if self.planning == Planning::Off {
+            return None;
+        }
+        let state = self.planning_state();
+        let reusable = self.plan.as_ref().is_some_and(|p| {
+            p.goal == top && p.plan.steps.get(p.next).is_some_and(|s| s.preconditions.iter().all(|f| holds(&state, f)))
+        });
+        let planned = !reusable;
+        if planned {
+            let name = self.vars[top].schema.name.clone();
+            let schemas = self.usable_schemas();
+            // The same search that failed last time would fail again.
+            let attempt = (top, state.clone(), schemas.clone());
+            if self.plan_failed.as_ref() == Some(&attempt) {
+                self.plan = None;
+                return None;
+            }
+            let refs: Vec<&ActionSchema> = schemas.iter().collect();
+            let found = plan(&refs, &state, &[(name, 1)]).filter(|p| !p.steps.is_empty());
+            self.plan_failed = if found.is_none() { Some(attempt) } else { None };
+            // A plan for the same goal that was cut short keeps the steps taken so far, which
+            // still count towards its chunks.
+            let taken = match self.plan.take() {
+                Some(p) if p.goal == top => p.taken,
+                _ => Vec::new(),
+            };
+            self.plan = Some(ActivePlan { goal: top, plan: found?, next: 0, taken });
+        }
+        let p = self.plan.as_ref().expect("a plan");
+        let step = p.plan.steps[p.next].clone();
+        let Some(&action) = self.index.get(&step.action) else {
+            self.plan = None;
+            return None;
+        };
+        // The facts the step is taken in: its preconditions and what its effects change, as
+        // they hold now (only observed ones; the goal is the chunk's own first condition).
+        let mut conditions: Vec<(usize, usize)> = Vec::new();
+        for (atom, _) in step.preconditions.iter().chain(&step.effects) {
+            if let Some(&v) = self.index.get(atom) {
+                if let Some(x) = self.vars[v].evidence {
+                    if v != top && !conditions.iter().any(|c| c.0 == v) {
+                        conditions.push((v, x));
+                    }
+                }
+            }
+        }
+        let root = self.goal_stack.first().and_then(|g| self.index.get(g)).copied().unwrap_or(top);
+        let p = self.plan.as_mut().expect("a plan");
+        p.taken.push(Taken { root, conditions, action });
+        p.next += 1;
+        self.plan_report = Some(PlanReport {
+            goal: self.vars[top].schema.name.clone(),
+            steps: p.plan.steps.iter().map(|s| s.action.clone()).collect(),
+            step: p.next - 1,
+            planned,
+        });
+        Some(action)
+    }
+
+    /// Ends the plan whose goal was achieved, compiling each step taken into a chunk, or drops
+    /// one whose goal left the stack unachieved. Returns the chunks (signed and queued for
+    /// compiling when `chunk_author` is set).
+    pub(crate) fn settle_plan(&mut self) -> Vec<Skill> {
+        let Some(p) = self.plan.as_ref() else { return Vec::new() };
+        if !self.satisfied(p.goal) {
+            if !self.goal_stack.contains(&self.vars[p.goal].schema.name) {
+                self.plan = None;
+            }
+            return Vec::new();
+        }
+        let p = self.plan.take().expect("a plan");
+        let mut chunks: Vec<Skill> = Vec::new();
+        for t in &p.taken {
+            if t.conditions.len() > crate::substate::MAX_TRACED_CONDITIONS {
+                continue;
+            }
+            let Some(mut c) = self.rule_chunk(p.goal, t.root, &t.conditions, t.action) else { continue };
+            if chunks.iter().any(|x| x.skill_name == c.skill_name) {
+                continue;
+            }
+            if let Some(author) = &self.chunk_author {
+                c.version = self.export_skill(&c.skill_name).map_or(1, |s| s.version + 1);
+                author.sign(&mut c);
+                self.pending_chunks.push(c.clone());
+            }
+            chunks.push(c);
+        }
+        chunks
+    }
+}
