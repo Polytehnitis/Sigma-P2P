@@ -18,6 +18,7 @@ pub mod desktop;
 mod exact;
 pub mod field;
 pub mod files;
+pub mod forgetting;
 pub mod generalize;
 #[cfg(feature = "gpu")]
 pub mod gpu;
@@ -308,6 +309,9 @@ pub struct CycleOutcome {
     /// Working memory that action patterns replaced at the end of the cycle (predicates with
     /// Sigma's `replace` option), as `(atom, value)`.
     pub replaced: Vec<(String, usize)>,
+    /// Working memory forgotten at the start of the cycle, its activation too low (see
+    /// [`forgetting`]).
+    pub forgotten: Vec<String>,
 }
 
 /// A particle message over a continuous predicate: weighted samples of its value.
@@ -444,6 +448,11 @@ pub struct SigmaEngine {
     /// Factors of installed knowledge that no stacked goal reaches, left out of message passing
     /// during a decision cycle (see [`SigmaEngine::idle_knowledge_mask`]).
     idle: Option<Vec<bool>>,
+    /// Forgetting of working memory by activation (see [`forgetting`]); off when `None`.
+    pub forgetting: Option<forgetting::Forgetting>,
+    /// Cycles counted for working-memory activation, and each element's recent uses.
+    wm_cycle: u64,
+    wm_uses: HashMap<usize, VecDeque<u64>>,
 }
 
 impl SigmaEngine {
@@ -590,6 +599,7 @@ impl SigmaEngine {
         self.vars[v].evidence = Some(value);
         self.exact.remove(&v);
         self.multi.remove(&v);
+        self.touch(v);
         Ok(())
     }
 
@@ -939,6 +949,7 @@ impl SigmaEngine {
         for chunk in std::mem::take(&mut self.pending_chunks) {
             let _ = self.compile_skill(chunk);
         }
+        let forgotten = self.forget_inactive();
         // The last action's utility is backed up from the reward since and the state it led to.
         if let Some((a, state, features)) =
             self.last.as_ref().and_then(|l| Some((l.action?, l.state.clone(), l.features.clone())))
@@ -975,7 +986,7 @@ impl SigmaEngine {
             self.idle = None;
             self.appraisal = self.appraise(appraisal, false);
             let replaced = self.replace_working_memory();
-            return CycleOutcome { appraisal: self.appraisal.clone(), replaced, ..CycleOutcome::default() };
+            return CycleOutcome { appraisal: self.appraisal.clone(), replaced, forgotten, ..CycleOutcome::default() };
         };
         // Appraisals of the situation enter the graph before elaboration, so skills can
         // condition on them this cycle (control and being stuck come from the last decision).
@@ -1077,8 +1088,10 @@ impl SigmaEngine {
             chunk,
             operators: operators.into_iter().map(|(v, p)| (self.vars[v].schema.name.clone(), p)).collect(),
             replaced: Vec::new(),
+            forgotten,
         };
         outcome.replaced = self.replace_working_memory();
+        self.touch_tested(&active);
         self.trace = Some(Trace { factors: active, marginals });
         self.prediction = p2;
         self.attended = None;
@@ -1815,6 +1828,8 @@ mod tests_desktop;
 mod tests_exact;
 #[cfg(test)]
 mod tests_files;
+#[cfg(test)]
+mod tests_forgetting;
 #[cfg(test)]
 mod tests_generalize;
 #[cfg(test)]
