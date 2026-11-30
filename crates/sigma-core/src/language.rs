@@ -177,9 +177,10 @@ const STOPWORDS: &[&str] = &[
 /// Words that make an utterance a request ("I want to back up").
 const GOAL_CUES: &[&str] =
     &["want", "need", "please", "let", "goal", "should", "could", "can", "would", "like", "make", "start", "try"];
-/// Words that make it a report ("the NAS is mounted").
+/// Words that make it a report ("the NAS is mounted"). Not "now": "back up my files now" is
+/// a request to do it now, not a report that it is done.
 const OBSERVATION_CUES: &[&str] =
-    &["is", "are", "was", "were", "has", "have", "been", "already", "now", "done", "ready", "finished", "got"];
+    &["is", "are", "was", "were", "has", "have", "been", "already", "done", "ready", "finished", "got"];
 
 /// Fixed command phrases, normalized.
 const COMMANDS: &[(&str, Cmd)] = &[

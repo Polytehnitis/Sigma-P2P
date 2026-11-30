@@ -274,3 +274,12 @@ fn a_missing_argument_asks_which() {
     assert!(offered.contains(&Intent::SetGoal("Backup(usb)".into())), "{offered:?}");
     assert!(offered.contains(&Intent::SetGoal("Backup(nas)".into())), "{offered:?}");
 }
+
+/// "Now" asks for it now; it does not report that it is done.
+#[test]
+fn now_is_a_request_not_a_report() {
+    for text in ["back up my files now", "do the backup now", "back up now please"] {
+        assert_eq!(intent(text), Some(Intent::SetGoal("GoalBackup".into())), "{text}");
+    }
+    assert_eq!(intent("the backup is done now"), observe("GoalBackup", 1));
+}

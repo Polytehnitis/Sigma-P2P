@@ -1025,6 +1025,24 @@ impl Env<'_> {
     }
 }
 
+/// Whether a sentence the parser read with a verb as its subject is really a command:
+/// "Turn off the lights" is not a fact about a "turn" that offs the lights, nor "Back up my
+/// files" one about a "back". The subject is then the first word alone, bare and singular,
+/// a verb in WordNet, and the word after it is not a verb agreeing with a singular subject
+/// ("Rain falls", "Water boiled" are facts; "off", "up" and base forms are not).
+fn imperative(t: &[Tok], s: &Sentence) -> bool {
+    let np = &s.subject;
+    let (Some(first), Some(second)) = (t.first(), t.get(1)) else { return false };
+    if np.kind != Kind::Bare || np.plural || !np.mods.is_empty() || np.of.is_some() || np.rel.is_some() {
+        return false;
+    }
+    if np.head != first.low || !matches!(s.vp.kind, VpKind::Verb { .. }) || !wordnet().has(&first.low, Pos::Verb) {
+        return false;
+    }
+    let inflected = wordnet().lemma(&second.low, Pos::Verb).is_some_and(|l| l != second.low);
+    !inflected
+}
+
 /// Whether a subject makes the sentence general: "missiles", "all dogs", "every American",
 /// "an American who sells weapons", "a dog is an animal".
 fn generic(s: &Sentence) -> bool {
@@ -1132,6 +1150,9 @@ impl ToldKb {
             }
         {
             return Err("That sounds like a request, not a fact.".into());
+        }
+        if imperative(&t, &s) {
+            return Err("That sounds like something to do, not a fact.".into());
         }
         if generic(&s) && !s.vp.neg {
             let mut body = Vec::new();

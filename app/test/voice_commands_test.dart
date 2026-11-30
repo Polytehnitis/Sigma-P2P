@@ -243,7 +243,22 @@ void main() {
         said: 'clean the desk',
       );
       expect(r.text, 'OK, I will tidy desk.');
-      expect(actions.calls, ['tell clean the desk', 'goal GoalTidyDesk']);
+      expect(actions.calls, ['goal GoalTidyDesk']);
+    });
+
+    test('a guessed goal is done, not remembered as a fact', () async {
+      // Telling would take the command for a fact, and nothing would run.
+      actions.told['Turn off the lights.'] = 'Got it: Turn off the lights.';
+      final r = await voice.handle(
+        heard(
+          intent(IntentKind.setGoal, predicate: 'GoalLightsOff', value: 1),
+          route: InterpretationRoute.inference,
+          text: 'turn off the lights',
+        ),
+        said: 'Turn off the lights.',
+      );
+      expect(r.text, 'OK, I will lights off.');
+      expect(actions.calls, ['goal GoalLightsOff']);
     });
 
     test('a statement is remembered, not guessed at', () async {
