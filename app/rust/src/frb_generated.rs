@@ -1706,12 +1706,18 @@ impl SseDecode for crate::api::agent::Interpretation {
         let mut var_confidence = <f32>::sse_decode(deserializer);
         let mut var_route = <crate::api::agent::InterpretationRoute>::sse_decode(deserializer);
         let mut var_alternatives = <Vec<crate::api::agent::ScoredIntent>>::sse_decode(deserializer);
+        let mut var_then = <Vec<crate::api::agent::SpokenIntent>>::sse_decode(deserializer);
+        let mut var_question = <Option<String>>::sse_decode(deserializer);
+        let mut var_followUp = <Option<String>>::sse_decode(deserializer);
         return crate::api::agent::Interpretation {
             normalized: var_normalized,
             intent: var_intent,
             confidence: var_confidence,
             route: var_route,
             alternatives: var_alternatives,
+            then: var_then,
+            question: var_question,
+            follow_up: var_followUp,
         };
     }
 }
@@ -1857,6 +1863,18 @@ impl SseDecode for Vec<crate::api::agent::SkillProvenance> {
         let mut ans_ = Vec::with_capacity(len_ as usize);
         for idx_ in 0..len_ {
             ans_.push(<crate::api::agent::SkillProvenance>::sse_decode(deserializer));
+        }
+        return ans_;
+    }
+}
+
+impl SseDecode for Vec<crate::api::agent::SpokenIntent> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut len_ = <i32>::sse_decode(deserializer);
+        let mut ans_ = Vec::with_capacity(len_ as usize);
+        for idx_ in 0..len_ {
+            ans_.push(<crate::api::agent::SpokenIntent>::sse_decode(deserializer));
         }
         return ans_;
     }
@@ -2456,6 +2474,9 @@ impl flutter_rust_bridge::IntoDart for crate::api::agent::Interpretation {
             self.confidence.into_into_dart().into_dart(),
             self.route.into_into_dart().into_dart(),
             self.alternatives.into_into_dart().into_dart(),
+            self.then.into_into_dart().into_dart(),
+            self.question.into_into_dart().into_dart(),
+            self.follow_up.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -2913,6 +2934,9 @@ impl SseEncode for crate::api::agent::Interpretation {
         <f32>::sse_encode(self.confidence, serializer);
         <crate::api::agent::InterpretationRoute>::sse_encode(self.route, serializer);
         <Vec<crate::api::agent::ScoredIntent>>::sse_encode(self.alternatives, serializer);
+        <Vec<crate::api::agent::SpokenIntent>>::sse_encode(self.then, serializer);
+        <Option<String>>::sse_encode(self.question, serializer);
+        <Option<String>>::sse_encode(self.follow_up, serializer);
     }
 }
 
@@ -3040,6 +3064,16 @@ impl SseEncode for Vec<crate::api::agent::SkillProvenance> {
         <i32>::sse_encode(self.len() as _, serializer);
         for item in self {
             <crate::api::agent::SkillProvenance>::sse_encode(item, serializer);
+        }
+    }
+}
+
+impl SseEncode for Vec<crate::api::agent::SpokenIntent> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(self.len() as _, serializer);
+        for item in self {
+            <crate::api::agent::SpokenIntent>::sse_encode(item, serializer);
         }
     }
 }

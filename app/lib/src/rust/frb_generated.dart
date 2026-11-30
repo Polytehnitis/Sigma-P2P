@@ -1914,14 +1914,17 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   Interpretation dco_decode_interpretation(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     final arr = raw as List<dynamic>;
-    if (arr.length != 5)
-      throw Exception('unexpected arr length: expect 5 but see ${arr.length}');
+    if (arr.length != 8)
+      throw Exception('unexpected arr length: expect 8 but see ${arr.length}');
     return Interpretation(
       normalized: dco_decode_String(arr[0]),
       intent: dco_decode_opt_box_autoadd_spoken_intent(arr[1]),
       confidence: dco_decode_f_32(arr[2]),
       route: dco_decode_interpretation_route(arr[3]),
       alternatives: dco_decode_list_scored_intent(arr[4]),
+      then: dco_decode_list_spoken_intent(arr[5]),
+      question: dco_decode_opt_String(arr[6]),
+      followUp: dco_decode_opt_String(arr[7]),
     );
   }
 
@@ -2007,6 +2010,12 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
   List<SkillProvenance> dco_decode_list_skill_provenance(dynamic raw) {
     // Codec=Dco (DartCObject based), see doc to use other codecs
     return (raw as List<dynamic>).map(dco_decode_skill_provenance).toList();
+  }
+
+  @protected
+  List<SpokenIntent> dco_decode_list_spoken_intent(dynamic raw) {
+    // Codec=Dco (DartCObject based), see doc to use other codecs
+    return (raw as List<dynamic>).map(dco_decode_spoken_intent).toList();
   }
 
   @protected
@@ -2488,12 +2497,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var var_confidence = sse_decode_f_32(deserializer);
     var var_route = sse_decode_interpretation_route(deserializer);
     var var_alternatives = sse_decode_list_scored_intent(deserializer);
+    var var_then = sse_decode_list_spoken_intent(deserializer);
+    var var_question = sse_decode_opt_String(deserializer);
+    var var_followUp = sse_decode_opt_String(deserializer);
     return Interpretation(
       normalized: var_normalized,
       intent: var_intent,
       confidence: var_confidence,
       route: var_route,
       alternatives: var_alternatives,
+      then: var_then,
+      question: var_question,
+      followUp: var_followUp,
     );
   }
 
@@ -2648,6 +2663,20 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     var ans_ = <SkillProvenance>[];
     for (var idx_ = 0; idx_ < len_; ++idx_) {
       ans_.add(sse_decode_skill_provenance(deserializer));
+    }
+    return ans_;
+  }
+
+  @protected
+  List<SpokenIntent> sse_decode_list_spoken_intent(
+    SseDeserializer deserializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+
+    var len_ = sse_decode_i_32(deserializer);
+    var ans_ = <SpokenIntent>[];
+    for (var idx_ = 0; idx_ < len_; ++idx_) {
+      ans_.add(sse_decode_spoken_intent(deserializer));
     }
     return ans_;
   }
@@ -3102,6 +3131,9 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_f_32(self.confidence, serializer);
     sse_encode_interpretation_route(self.route, serializer);
     sse_encode_list_scored_intent(self.alternatives, serializer);
+    sse_encode_list_spoken_intent(self.then, serializer);
+    sse_encode_opt_String(self.question, serializer);
+    sse_encode_opt_String(self.followUp, serializer);
   }
 
   @protected
@@ -3253,6 +3285,18 @@ class RustLibApiImpl extends RustLibApiImplPlatform implements RustLibApi {
     sse_encode_i_32(self.length, serializer);
     for (final item in self) {
       sse_encode_skill_provenance(item, serializer);
+    }
+  }
+
+  @protected
+  void sse_encode_list_spoken_intent(
+    List<SpokenIntent> self,
+    SseSerializer serializer,
+  ) {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    sse_encode_i_32(self.length, serializer);
+    for (final item in self) {
+      sse_encode_spoken_intent(item, serializer);
     }
   }
 

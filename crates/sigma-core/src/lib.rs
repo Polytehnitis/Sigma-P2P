@@ -55,6 +55,7 @@ pub mod parse;
 pub mod particles;
 pub mod plm;
 pub mod program;
+pub mod rephrase;
 pub mod rosie;
 pub mod routines;
 pub mod soar_rules;
@@ -1980,6 +1981,8 @@ mod tests_owl;
 mod tests_parse;
 #[cfg(test)]
 mod tests_particles;
+#[cfg(test)]
+mod tests_rephrase;
 #[cfg(test)]
 mod tests_rl;
 #[cfg(test)]

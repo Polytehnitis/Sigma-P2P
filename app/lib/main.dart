@@ -857,10 +857,19 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
   /// Typed or spoken: the language layer interprets it against Sigma's own predicates.
   Future<void> _understand(String text, double recognitionConfidence) =>
       _guard(() async {
-        final i = await interpretUtterance(
+        var i = await interpretUtterance(
           text: text,
           recognitionConfidence: recognitionConfidence,
         );
+        // The answer to "What should I open?": "Notepad" is "open Notepad".
+        final followUp = _voice.takeFollowUp();
+        if (followUp != null && i.intent == null && i.question == null) {
+          final answered = await interpretUtterance(
+            text: '$followUp $text',
+            recognitionConfidence: recognitionConfidence,
+          );
+          if (answered.intent != null) i = answered;
+        }
         final reply = await _voice.handle(i, said: text);
         setState(() {
           _lastUtterance = i.normalized;

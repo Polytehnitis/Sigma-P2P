@@ -91,6 +91,12 @@ pub struct Interpretation {
     pub route: Route,
     /// Other likely readings, best first (at most 3), for "did you mean…?".
     pub alternatives: Vec<(Intent, f32)>,
+    /// More commands said in the same breath ("open notepad and type hello"), to carry out
+    /// after `intent`, in order.
+    pub then: Vec<Intent>,
+    /// The command is clear but not what it is about ("open"): the question to ask, and the
+    /// words to put before the answer. `intent` is `None` then.
+    pub clarification: Option<crate::rephrase::Clarification>,
 }
 
 /// Phrases the user taught, normalized phrase -> intent. Persisted and synced between the
@@ -621,7 +627,34 @@ fn allowed(intent: &Intent, predicates: &[PredicateSchema]) -> bool {
 
 /// Interprets one utterance. `recognition_confidence` (in [0, 1]) is what the speech
 /// recognizer reported; pass 1 for typed text.
+///
+/// A request said around the command ("could you please go ahead and back up my files for
+/// me?") is read once more without it when the whole utterance was not understood (see
+/// [`crate::rephrase::strip_request`]).
 pub fn interpret(
+    text: &str,
+    recognition_confidence: f32,
+    predicates: &[PredicateSchema],
+    phrases: &PhraseBook,
+) -> Interpretation {
+    let first = interpret_once(text, recognition_confidence, predicates, phrases);
+    if first.intent.is_some() || first.clarification.is_some() {
+        return first;
+    }
+    match crate::rephrase::strip_request(text) {
+        Some(core) if normalize(&core) != first.normalized => {
+            let second = interpret_once(&core, recognition_confidence, predicates, phrases);
+            if second.intent.is_some() || second.clarification.is_some() {
+                // The phrase as said is what "did you mean" teaches.
+                return Interpretation { normalized: first.normalized, ..second };
+            }
+            first
+        }
+        _ => first,
+    }
+}
+
+fn interpret_once(
     text: &str,
     recognition_confidence: f32,
     predicates: &[PredicateSchema],
@@ -635,6 +668,8 @@ pub fn interpret(
         confidence: confidence * rc,
         route,
         alternatives,
+        then: vec![],
+        clarification: None,
     };
     if normalized.is_empty() {
         return Interpretation {
@@ -643,6 +678,8 @@ pub fn interpret(
             confidence: 0.0,
             route: Route::NoMatch,
             alternatives: vec![],
+            then: vec![],
+            clarification: None,
         };
     }
     if let Some(intent) = phrases.phrases.get(&normalized).filter(|i| allowed(i, predicates)) {
@@ -687,15 +724,38 @@ pub fn interpret(
     let mut ranked: Vec<(Intent, f32)> = scored.into_iter().collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     // A desktop command ("double click", "type yes") comes before the fixed command phrases,
-    // but a goal or report the user's own predicates name confidently comes first.
-    if let Some(action) = crate::desktop::from_words(text) {
-        let named = ranked
-            .iter()
-            .filter(|(i, _)| matches!(i, Intent::SetGoal(_) | Intent::Observe { .. }))
-            .map(|r| r.1)
-            .fold(0.0, f32::max);
-        if named < FAST_PATH_SCORE {
-            return done(Intent::SetGoal(action.to_string()), 1.0, Route::FastPath, vec![]);
+    // but a goal or report the user's own predicates name confidently comes first. It may be
+    // asked for in other words ("I'd like you to fire up Notepad"), or several at once
+    // ("open notepad and type hello"); see `crate::rephrase`.
+    let named = ranked
+        .iter()
+        .filter(|(i, _)| matches!(i, Intent::SetGoal(_) | Intent::Observe { .. }))
+        .map(|r| r.1)
+        .fold(0.0, f32::max);
+    if named < FAST_PATH_SCORE {
+        if let Some(clarification) = crate::rephrase::clarify(text) {
+            return Interpretation {
+                normalized: normalized.clone(),
+                intent: None,
+                confidence: 0.0,
+                route: Route::NoMatch,
+                alternatives: vec![],
+                then: vec![],
+                clarification: Some(clarification),
+            };
+        }
+        let said = crate::rephrase::commands(text);
+        let actions: Option<Vec<String>> =
+            said.iter().map(|c| crate::desktop::from_words(c).map(|a| a.to_string())).collect();
+        let actions = match actions {
+            Some(a) if a.len() >= 2 => Some(a),
+            _ => crate::desktop::from_words(text).map(|a| vec![a.to_string()]).or(actions),
+        };
+        if let Some(mut actions) = actions.filter(|a| !a.is_empty()) {
+            let first = actions.remove(0);
+            let mut i = done(Intent::SetGoal(first), 1.0, Route::FastPath, vec![]);
+            i.then = actions.into_iter().map(Intent::SetGoal).collect();
+            return i;
         }
     }
     if let Some((best, score)) = ranked.first().cloned() {
@@ -752,6 +812,8 @@ pub fn interpret(
             confidence: 0.0,
             route: Route::NoMatch,
             alternatives: which,
+            then: vec![],
+            clarification: None,
         };
     }
 
@@ -785,6 +847,8 @@ pub fn interpret(
             confidence: 0.0,
             route: Route::NoMatch,
             alternatives: blended.into_iter().filter(|a| a.1 > 0.05).take(3).collect(),
+            then: vec![],
+            clarification: None,
         },
     }
 }

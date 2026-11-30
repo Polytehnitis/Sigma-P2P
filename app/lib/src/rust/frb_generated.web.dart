@@ -151,6 +151,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   List<SkillProvenance> dco_decode_list_skill_provenance(dynamic raw);
 
   @protected
+  List<SpokenIntent> dco_decode_list_spoken_intent(dynamic raw);
+
+  @protected
   List<TaughtPhrase> dco_decode_list_taught_phrase(dynamic raw);
 
   @protected
@@ -353,6 +356,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   List<SkillProvenance> sse_decode_list_skill_provenance(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<SpokenIntent> sse_decode_list_spoken_intent(
     SseDeserializer deserializer,
   );
 
@@ -604,6 +612,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_list_skill_provenance(
     List<SkillProvenance> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_spoken_intent(
+    List<SpokenIntent> self,
     SseSerializer serializer,
   );
 
