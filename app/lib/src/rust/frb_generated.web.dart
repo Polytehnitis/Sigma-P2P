@@ -61,6 +61,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   CognitiveStep dco_decode_cognitive_step(dynamic raw);
 
   @protected
+  CommonSenseStatus dco_decode_common_sense_status(dynamic raw);
+
+  @protected
   ConfirmationRequest dco_decode_confirmation_request(dynamic raw);
 
   @protected
@@ -86,6 +89,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   double dco_decode_f_32(dynamic raw);
+
+  @protected
+  double dco_decode_f_64(dynamic raw);
 
   @protected
   FeedbackResult dco_decode_feedback_result(dynamic raw);
@@ -243,6 +249,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   CognitiveStep sse_decode_cognitive_step(SseDeserializer deserializer);
 
   @protected
+  CommonSenseStatus sse_decode_common_sense_status(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   ConfirmationRequest sse_decode_confirmation_request(
     SseDeserializer deserializer,
   );
@@ -272,6 +283,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   double sse_decode_f_32(SseDeserializer deserializer);
+
+  @protected
+  double sse_decode_f_64(SseDeserializer deserializer);
 
   @protected
   FeedbackResult sse_decode_feedback_result(SseDeserializer deserializer);
@@ -456,6 +470,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_cognitive_step(CognitiveStep self, SseSerializer serializer);
 
   @protected
+  void sse_encode_common_sense_status(
+    CommonSenseStatus self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_confirmation_request(
     ConfirmationRequest self,
     SseSerializer serializer,
@@ -493,6 +513,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_f_32(double self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_f_64(double self, SseSerializer serializer);
 
   @protected
   void sse_encode_feedback_result(

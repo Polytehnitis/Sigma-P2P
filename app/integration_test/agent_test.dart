@@ -202,6 +202,31 @@ void main() {
       isNot('The capital of France is Paris.'),
     );
 
+    // Common sense from a ConceptNet file (the download is the same importer), until it is
+    // forgotten.
+    expect((await commonsenseStatus()).installed, isFalse);
+    String edge(String rel, String a, String b) =>
+        '/a/x\t/r/$rel\t/c/en/$a\t/c/en/$b\t{"weight": 2.0}\n';
+    final dump = File('${Directory.systemTemp.path}/sigma-conceptnet-test.csv')
+      ..writeAsStringSync(
+        edge('IsA', 'poodle', 'dog') + edge('CapableOf', 'dog', 'bark'),
+      );
+    await importCommonsenseFile(path: dump.path);
+    var status = await commonsenseStatus();
+    while (status.busy) {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      status = await commonsenseStatus();
+    }
+    expect(status.error, isNull);
+    expect((status.installed, status.assertions), (true, 2));
+    expect(
+      await answerQuestion(text: 'Can a poodle bark?'),
+      'Yes. A poodle is a dog, and a dog can bark. (from ConceptNet)',
+    );
+    expect(await forgetCommonsense(), isTrue);
+    expect((await commonsenseStatus()).installed, isFalse);
+    dump.deleteSync();
+
     // Facts and rules told in plain English, reasoned over, kept, and forgotten. (A web
     // lookup above may have learned a fact already.)
     final toldBefore = (await toldSentences()).length;

@@ -7,10 +7,11 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `agent`, `err`, `info`, `load_plan`, `ontology_info`, `perform_actions`, `perform_file_action`, `perform_released`, `provenance`, `status`, `tell_one`, `with_desktop`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Agent`, `Told`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `eq`, `eq`, `fmt`, `fmt`, `from`, `from`, `from`, `try_from`
+// These functions are ignored because they are not marked as `pub`: `agent`, `err`, `info`, `install_commonsense`, `load_plan`, `log_web_error`, `look_up`, `ontology_info`, `open_in_browser`, `perform_actions`, `perform_file_action`, `perform_released`, `provenance`, `read_folder`, `screen_items`, `search_web`, `set_job`, `start_commonsense_job`, `status`, `tell_one`, `with_desktop`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Agent`, `ChannelReader`, `CommonSenseJob`, `Told`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `eq`, `eq`, `fmt`, `fmt`, `from`, `from`, `from`, `read`, `try_from`
 // These functions are ignored (category: IgnoreBecauseExplicitAttribute): `recognition_hint`
+// These functions are ignored (category: IgnoreBecauseOwnerTyShouldIgnore): `default`
 
 /// Opens `<storage_dir>/sigma_memory.redb`, restores skills and joins the swarm.
 Future<AgentInfo> initAgent({
@@ -236,6 +237,29 @@ Future<void> perceive({
   probability: probability,
 );
 
+/// How much common-sense knowledge this device has, and how a download is going.
+Future<CommonSenseStatus> commonsenseStatus() =>
+    RustLib.instance.api.crateApiAgentCommonsenseStatus();
+
+/// Downloads ConceptNet 5.7 (about 500 MB, once) and keeps its English common sense on this
+/// device (about 65 MB), in the background: `commonsense_status` reports progress. The
+/// download is checked against its pinned digest before it replaces what is installed.
+Future<void> downloadCommonsense() =>
+    RustLib.instance.api.crateApiAgentDownloadCommonsense();
+
+/// Imports common-sense knowledge from a ConceptNet assertions file already on this device
+/// (`conceptnet-assertions-5.7.0.csv.gz`, or the uncompressed `.csv`), in the background.
+Future<void> importCommonsenseFile({required String path}) =>
+    RustLib.instance.api.crateApiAgentImportCommonsenseFile(path: path);
+
+/// Stops a download or import; what was installed stays.
+Future<void> cancelCommonsense() =>
+    RustLib.instance.api.crateApiAgentCancelCommonsense();
+
+/// Removes the common-sense knowledge from this device. False if there was none.
+Future<bool> forgetCommonsense() =>
+    RustLib.instance.api.crateApiAgentForgetCommonsense();
+
 /// Safety rule for one action: what reverses it, or that it needs confirmation every time.
 class ActionRule {
   final String action;
@@ -450,6 +474,77 @@ class CognitiveStep {
           desktopEvents == other.desktopEvents &&
           desktop == other.desktop &&
           routinesFired == other.routinesFired;
+}
+
+/// The common-sense knowledge on this device, and any download or import under way.
+class CommonSenseStatus {
+  /// Whether a store is installed and answering.
+  final bool installed;
+  final int concepts;
+  final int assertions;
+
+  /// Size of the store on disk.
+  final int bytesOnDisk;
+
+  /// Size of the download, for the consent prompt.
+  final int downloadBytes;
+
+  /// A download or import is running.
+  final bool busy;
+
+  /// What it is doing ("Downloading", "Reading", "Writing"), empty when idle.
+  final String stage;
+
+  /// From 0 to 1.
+  final double progress;
+
+  /// Why the last download or import failed, if it did.
+  final String? error;
+
+  /// Where the knowledge comes from and its license, to show the user.
+  final String attribution;
+
+  const CommonSenseStatus({
+    required this.installed,
+    required this.concepts,
+    required this.assertions,
+    required this.bytesOnDisk,
+    required this.downloadBytes,
+    required this.busy,
+    required this.stage,
+    required this.progress,
+    this.error,
+    required this.attribution,
+  });
+
+  @override
+  int get hashCode =>
+      installed.hashCode ^
+      concepts.hashCode ^
+      assertions.hashCode ^
+      bytesOnDisk.hashCode ^
+      downloadBytes.hashCode ^
+      busy.hashCode ^
+      stage.hashCode ^
+      progress.hashCode ^
+      error.hashCode ^
+      attribution.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is CommonSenseStatus &&
+          runtimeType == other.runtimeType &&
+          installed == other.installed &&
+          concepts == other.concepts &&
+          assertions == other.assertions &&
+          bytesOnDisk == other.bytesOnDisk &&
+          downloadBytes == other.downloadBytes &&
+          busy == other.busy &&
+          stage == other.stage &&
+          progress == other.progress &&
+          error == other.error &&
+          attribution == other.attribution;
 }
 
 class ConfirmationRequest {

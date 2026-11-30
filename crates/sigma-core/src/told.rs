@@ -147,6 +147,9 @@ pub struct ToldKb {
     /// Unary predicates said as nouns (the rest are adjectives or verbs).
     nouns: BTreeSet<String>,
     closure: Closure,
+    /// Common-sense knowledge whose `IsA` links also let one told kind stand for another
+    /// (see [`crate::commonsense`]).
+    background: Option<std::sync::Arc<crate::commonsense::Store>>,
 }
 
 /// Facts: told and derived.
@@ -1091,6 +1094,36 @@ fn conjuncts(t: &[Tok], question: bool) -> Option<Vec<Sentence>> {
 }
 
 impl ToldKb {
+    /// Sets the common-sense knowledge told rules also match through, and derives again.
+    pub fn set_background(&mut self, store: Option<std::sync::Arc<crate::commonsense::Store>>) {
+        self.background = store;
+        self.rebuild_closure();
+    }
+
+    /// How a told thing is said ("rex" -> "Rex"), if something was told about it.
+    pub fn display_of(&self, name: &str) -> Option<String> {
+        let name = name.trim().to_lowercase();
+        self.display.iter().find(|(k, d)| **k == name || d.to_lowercase() == name).map(|(_, d)| d.clone())
+    }
+
+    /// The kinds a told thing is said to be, told or derived ("Rex is a dog." -> rex -> dog).
+    pub fn kinds_of(&self, name: &str) -> Vec<String> {
+        let name = name.trim().to_lowercase();
+        let mut out: Vec<String> = Vec::new();
+        for a in self.closure.facts.iter() {
+            if let [Term::Const(k)] = a.args.as_slice() {
+                let said = self.display.get(k).map(|d| d.to_lowercase());
+                if (*k == name || said.as_deref() == Some(name.as_str()))
+                    && self.nouns.contains(&a.pred)
+                    && !out.contains(&a.pred)
+                {
+                    out.push(a.pred.clone());
+                }
+            }
+        }
+        out
+    }
+
     /// The told sentences, oldest first.
     pub fn entries(&self) -> &[Entry] {
         &self.entries
@@ -1259,7 +1292,7 @@ impl ToldKb {
                 }
             }
         }
-        let lex = Lexicon::new(&self.entries);
+        let lex = Lexicon::new(&self.entries, self.background.as_deref());
         for _ in 0..MAX_ROUNDS {
             let mut new = Vec::new();
             for (k, e) in self.entries.iter().enumerate() {
@@ -1329,7 +1362,7 @@ impl ToldKb {
             return Some(r);
         }
         let q = self.shift(&t)?;
-        let lex = Lexicon::new(&self.entries);
+        let lex = Lexicon::new(&self.entries, self.background.as_deref());
         let reply = match &q {
             Shifted::Polar(atoms) => {
                 if let Some(s) = solve(atoms, &self.closure, &lex, false, 1).into_iter().next() {
@@ -1731,12 +1764,15 @@ fn substitute(a: &Atom, s: &BTreeMap<u32, Term>) -> Atom {
 
 /// Which told unary predicates can stand for another: the same word, a kind of it (WordNet
 /// hypernyms) or a word with a shared common sense.
-struct Lexicon {
+struct Lexicon<'a> {
     unary: BTreeSet<String>,
+    background: Option<&'a crate::commonsense::Store>,
+    /// Common-sense ancestors of each told kind, read once.
+    ancestors: std::cell::RefCell<HashMap<String, BTreeSet<String>>>,
 }
 
-impl Lexicon {
-    fn new(entries: &[Entry]) -> Self {
+impl<'a> Lexicon<'a> {
+    fn new(entries: &[Entry], background: Option<&'a crate::commonsense::Store>) -> Self {
         let mut unary = BTreeSet::new();
         for e in entries {
             let atoms: Vec<&Atom> = match &e.clause {
@@ -1745,7 +1781,19 @@ impl Lexicon {
             };
             unary.extend(atoms.into_iter().filter(|a| a.args.len() == 1).map(|a| a.pred.clone()));
         }
-        Self { unary }
+        Self { unary, background, ancestors: Default::default() }
+    }
+
+    /// Whether common sense says `q` is a kind of `pred`.
+    fn background_is_a(&self, q: &str, pred: &str) -> bool {
+        let Some(cs) = self.background else { return false };
+        let mut memo = self.ancestors.borrow_mut();
+        let found = memo.entry(q.to_string()).or_insert_with(|| {
+            let mut set: BTreeSet<String> = cs.ancestors(q).into_iter().map(|(a, _)| a).collect();
+            set.extend(cs.outgoing(q, crate::commonsense::Rel::IsA).into_iter().map(|(a, _)| a));
+            set
+        });
+        found.contains(pred)
     }
 
     /// Predicates whose facts also answer `pred` (it first).
@@ -1753,7 +1801,9 @@ impl Lexicon {
         let wn = wordnet();
         let mut out = vec![pred.to_string()];
         for q in &self.unary {
-            if q != pred && (wn.is_a(q, pred) || wn.same_meaning_any(q, pred) >= SAME_MEANING) {
+            if q != pred
+                && (wn.is_a(q, pred) || wn.same_meaning_any(q, pred) >= SAME_MEANING || self.background_is_a(q, pred))
+            {
                 out.push(q.clone());
             }
         }
