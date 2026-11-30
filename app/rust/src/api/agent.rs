@@ -2,14 +2,17 @@
 //! from Rust's side and run on flutter_rust_bridge worker threads.
 
 use anyhow::{anyhow, Context, Result};
+use sigma_backup::BackupPlan;
 use sigma_core::substate::offered_to_peers;
 use sigma_core::{
-    crypto, desktop, language, ActionManifest, ActionSpec, ConfirmationGate, DesktopAction, Emotion as CoreEmotion,
-    FactorStore, ImpasseKind, NodeIdentity, PredicateRole, PredicateSchema, SigmaEngine, SkillPackage, QUARANTINE,
+    crypto, desktop, files, language, ActionManifest, ActionSpec, ConfirmationGate, DesktopAction,
+    Emotion as CoreEmotion, FactorStore, ImpasseKind, NodeIdentity, PredicateRole, PredicateSchema, SigmaEngine,
+    SkillPackage, QUARANTINE,
 };
 use sigma_desktop::{DesktopControl, StopSwitch};
 use sigma_net::{EndpointId, SkillMeshNode};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::runtime::Runtime;
 
@@ -27,6 +30,13 @@ struct Agent {
     desktop: Mutex<Option<DesktopControl>>,
     /// Stops desktop control without waiting for `desktop` (which an action may hold).
     desktop_stop: Mutex<Option<StopSwitch>>,
+    /// Where the user's backup plan is kept: on this device only, never synced.
+    backup_plan_path: PathBuf,
+    /// Destinations of the backups taken since start, newest last, for `files.undo_backup`.
+    backups: Mutex<Vec<PathBuf>>,
+    /// Goals Sigma marked achieved by its own action (a finished backup). Asking for one
+    /// again opens it again.
+    achieved: Mutex<HashSet<String>>,
 }
 
 static AGENT: OnceLock<Agent> = OnceLock::new();
@@ -149,13 +159,14 @@ pub struct CognitiveStep {
     pub motor_commands: Vec<String>,
     /// Actions `undo_last_action` can reverse, oldest first.
     pub undo_stack: Vec<String>,
-    /// What the keyboard and mouse did this step (desktop actions among `motor_commands`).
+    /// What the keyboard, mouse and backups did this step (desktop and file actions among
+    /// `motor_commands`).
     pub desktop_events: Vec<DesktopEvent>,
     /// Desktop control after this step (the failsafe may have stopped it).
     pub desktop: DesktopStatus,
 }
 
-/// One desktop action the actuator performed or refused.
+/// One desktop or file action the actuator performed or refused.
 pub struct DesktopEvent {
     pub action: String,
     /// Plain words: what was done, or why not.
@@ -190,6 +201,8 @@ pub struct UndoResult {
     pub action: String,
     /// The reverse action sent to the actuator, or `None` if the action had not been taken yet.
     pub reverse_action: Option<String>,
+    /// What the reverse action did, in words (desktop and file actions).
+    pub message: Option<String>,
 }
 
 pub struct FeedbackResult {
@@ -224,6 +237,16 @@ pub fn init_agent(storage_dir: String, swarm_passphrase: String, bootstrap_peers
     // Built-in knowledge (facts of Soar agents, see sigma_core::knowledge), signed by this node
     // at every start: never stored, synced or offered to peers.
     engine.install_starting_knowledge(&identity).map_err(err)?;
+    // Sigma's first skill: back up the user's files to reach GoalBackup (see sigma_core::files).
+    // Saved like a taught skill, so what it learns persists and follows the user's devices.
+    if engine.export_skill(files::BACKUP_SKILL).is_none() {
+        let skill = files::backup_skill(&identity);
+        engine.compile_skill(skill.clone()).map_err(err)?;
+        for p in &skill.predicates {
+            store.save_predicate(p).map_err(err)?;
+        }
+        store.save_skill(&skill).map_err(err)?;
+    }
     engine.goal_stack = store.load_goal_stack().map_err(err)?;
     engine.preferences = store.load_preferences().map_err(err)?;
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
@@ -261,7 +284,22 @@ pub fn init_agent(storage_dir: String, swarm_passphrase: String, bootstrap_peers
     let gate = Mutex::new(ConfirmationGate::new());
     // Desktop control and screen perception are off at every start, whatever they were before.
     let (desktop, desktop_stop) = (Mutex::new(None), Mutex::new(None));
-    let agent = AGENT.get_or_init(|| Agent { rt, store, identity, engine, node, gate, phrases, desktop, desktop_stop });
+    let backup_plan_path = std::path::Path::new(&storage_dir).join("backup_plan.txt");
+    let (backups, achieved) = (Mutex::new(Vec::new()), Mutex::new(HashSet::new()));
+    let agent = AGENT.get_or_init(|| Agent {
+        rt,
+        store,
+        identity,
+        engine,
+        node,
+        gate,
+        phrases,
+        desktop,
+        desktop_stop,
+        backup_plan_path,
+        backups,
+        achieved,
+    });
     Ok(info(agent, restored.len() as u32))
 }
 
@@ -304,6 +342,10 @@ pub fn run_cognitive_step(evidence: Vec<Evidence>, active_goals: Vec<String>) ->
             engine.set_evidence(&ev.predicate, ev.value as usize).map_err(err)?;
         }
         for goal in active_goals.iter().filter(|g| !g.trim().is_empty()) {
+            // Asked again for a goal Sigma achieved itself (another backup): it is open again.
+            if a.achieved.lock().unwrap().remove(goal.trim()) {
+                engine.clear_evidence(goal.trim());
+            }
             engine.push_goal(goal.trim());
         }
         let out = engine.cognitive_cycle();
@@ -327,7 +369,7 @@ pub fn run_cognitive_step(evidence: Vec<Evidence>, active_goals: Vec<String>) ->
     };
     let (out, awaiting_confirmation, motor_commands, undo_stack) = out;
     // Engine lock released: Stop and other calls stay responsive while the actions run.
-    desktop_events.extend(perform_desktop_actions(a, &motor_commands));
+    desktop_events.extend(perform_actions(a, &motor_commands));
     if let Some(impasse) = out.impasse.clone() {
         let node = a.node.clone();
         a.rt.spawn(async move { node.broadcast_impasse(impasse).await });
@@ -366,16 +408,21 @@ pub fn run_cognitive_step(evidence: Vec<Evidence>, active_goals: Vec<String>) ->
     })
 }
 
-/// Hands the desktop actions among `commands` to the keyboard and mouse, in order. Once one
-/// fails, the rest are not attempted: they were chosen assuming the earlier ones happened.
-fn perform_desktop_actions(a: &Agent, commands: &[String]) -> Vec<DesktopEvent> {
+/// Hands the desktop and file actions among `commands` to the keyboard and mouse or the
+/// backup, in order. Once one fails, the rest are not attempted: they were chosen assuming the
+/// earlier ones happened.
+fn perform_actions(a: &Agent, commands: &[String]) -> Vec<DesktopEvent> {
     let mut events = Vec::new();
-    let mut desktop = a.desktop.lock().unwrap();
-    for action in commands.iter().filter(|c| desktop::is_desktop_action(c)) {
-        let result = match desktop.as_mut() {
-            _ if events.iter().any(|e: &DesktopEvent| !e.ok) => Err("skipped after an earlier failure".to_string()),
-            Some(d) => d.execute(action).expect("a desktop action"),
-            None => Err("desktop control is off".into()),
+    for action in commands.iter().filter(|c| desktop::is_desktop_action(c) || files::is_file_action(c)) {
+        let result = if events.iter().any(|e: &DesktopEvent| !e.ok) {
+            Err("skipped after an earlier failure".to_string())
+        } else if files::is_file_action(action) {
+            perform_file_action(a, action)
+        } else {
+            match a.desktop.lock().unwrap().as_mut() {
+                Some(d) => d.execute(action).expect("a desktop action"),
+                None => Err("desktop control is off".into()),
+            }
         };
         let (message, ok) = match result {
             Ok(m) => (m, true),
@@ -386,12 +433,43 @@ fn perform_desktop_actions(a: &Agent, commands: &[String]) -> Vec<DesktopEvent> 
     events
 }
 
-/// Performs one desktop action released outside a step (confirmed or undone).
-fn perform_released(a: &Agent, action: &str) -> Result<()> {
-    match perform_desktop_actions(a, &[action.to_string()]).pop() {
+/// Performs one action released outside a step (confirmed or undone). Returns what was done,
+/// in words, for a desktop or file action.
+fn perform_released(a: &Agent, action: &str) -> Result<Option<String>> {
+    match perform_actions(a, &[action.to_string()]).pop() {
         Some(e) if !e.ok => Err(anyhow!("{}: {}", describe_action(e.action), e.message)),
-        _ => Ok(()),
+        e => Ok(e.map(|e| e.message)),
     }
+}
+
+/// Runs a backup, or undoes the newest one. Sigma's backups only ever read the folders they
+/// back up; see `sigma_backup`.
+fn perform_file_action(a: &Agent, action: &str) -> Result<String, String> {
+    match action {
+        files::BACKUP => {
+            let plan = load_plan(a)?
+                .ok_or("choose the folders to back up and where to, in the Backup section, then ask again")?;
+            let summary = sigma_backup::back_up(&plan)?;
+            a.backups.lock().unwrap().push(plan.destination.clone());
+            // The goal is reached: it leaves the goal stack in the next cycle.
+            if a.engine.lock().unwrap().set_evidence(files::BACKUP_GOAL, 1).is_ok() {
+                a.achieved.lock().unwrap().insert(files::BACKUP_GOAL.into());
+            }
+            Ok(summary.message())
+        }
+        files::UNDO_BACKUP => {
+            let destination = match a.backups.lock().unwrap().pop() {
+                Some(d) => d,
+                None => load_plan(a)?.ok_or("there is no backup to undo")?.destination,
+            };
+            Ok(sigma_backup::undo_last_backup(&destination)?.message())
+        }
+        _ => Err("Sigma does not know this file action".into()),
+    }
+}
+
+fn load_plan(a: &Agent) -> Result<Option<BackupPlan>, String> {
+    BackupPlan::load(&a.backup_plan_path)
 }
 
 fn status(a: &Agent) -> DesktopStatus {
@@ -410,12 +488,19 @@ pub fn desktop_control_supported() -> bool {
     DesktopControl::supported()
 }
 
-/// The action in plain words (desktop actions; anything else comes back as it is).
+/// The action in plain words (desktop and file actions; anything else comes back as it is).
 #[flutter_rust_bridge::frb(sync)]
 pub fn describe_action(action: String) -> String {
-    match DesktopAction::parse(&action) {
-        Some(Ok(d)) => d.describe(),
-        _ => action,
+    match action.as_str() {
+        files::BACKUP => match AGENT.get().map(load_plan) {
+            Some(Ok(Some(plan))) => plan.describe(),
+            _ => "back up your files (choose which folders in the Backup section first)".into(),
+        },
+        files::UNDO_BACKUP => "undo the last backup".into(),
+        _ => match DesktopAction::parse(&action) {
+            Some(Ok(d)) => d.describe(),
+            _ => action,
+        },
     }
 }
 
@@ -477,16 +562,37 @@ pub fn desktop_status() -> Result<DesktopStatus> {
     Ok(status(agent()?))
 }
 
+/// What a confirmed action did.
+pub struct ConfirmedAction {
+    pub action: String,
+    /// What was done, in words (desktop and file actions).
+    pub message: Option<String>,
+    /// Actions `undo_last_action` can reverse now, oldest first.
+    pub undo_stack: Vec<String>,
+}
+
 /// Releases the action awaiting confirmation. `token` must be the one the last step showed
 /// the user; a token works once. Returns the action now sent to the actuator.
-pub fn confirm_action(token: String) -> Result<String> {
+pub fn confirm_action(token: String) -> Result<ConfirmedAction> {
     let a = agent()?;
     let mut engine = a.engine.lock().unwrap();
     let action = a.gate.lock().unwrap().confirm(&mut engine, &token).map_err(err)?;
     engine.take_motor_commands();
     drop(engine);
-    perform_released(a, &action).map_err(|e| anyhow!("confirmed, but could not {e}"))?;
-    Ok(action)
+    let done = perform_released(a, &action);
+    let mut engine = a.engine.lock().unwrap();
+    let message = match done {
+        Ok(m) => m,
+        Err(e) => {
+            // Nothing happened, so there is nothing to undo.
+            if engine.undo_stack().last() == Some(&action) {
+                let _ = engine.undo();
+                engine.take_motor_commands();
+            }
+            return Err(anyhow!("confirmed, but could not {e}"));
+        }
+    };
+    Ok(ConfirmedAction { action, message, undo_stack: engine.undo_stack() })
 }
 
 /// Drops the action awaiting confirmation; it is never taken.
@@ -503,12 +609,46 @@ pub fn undo_last_action() -> Result<UndoResult> {
     let mut engine = a.engine.lock().unwrap();
     let undone = engine.undo().map_err(err)?;
     engine.take_motor_commands();
+    // An undone backup means "not now": Sigma does not ask to back up again straight away.
+    if undone.action == files::BACKUP {
+        engine.goal_stack.retain(|g| g != files::BACKUP_GOAL);
+    }
     a.store.save_goal_stack(&engine.goal_stack).map_err(err)?;
     drop(engine);
-    if let Some(reverse) = &undone.reverse_action {
-        perform_released(a, reverse).map_err(|e| anyhow!("undone, but could not {e}"))?;
-    }
-    Ok(UndoResult { action: undone.action, reverse_action: undone.reverse_action })
+    let message = match &undone.reverse_action {
+        Some(reverse) => perform_released(a, reverse).map_err(|e| anyhow!("undone, but could not {e}"))?,
+        None => None,
+    };
+    Ok(UndoResult { action: undone.action, reverse_action: undone.reverse_action, message })
+}
+
+/// The user's backup plan on this device: the folders to back up and where to.
+pub struct BackupPlanInfo {
+    pub sources: Vec<String>,
+    /// Empty until the user chooses one.
+    pub destination: String,
+}
+
+/// This device's backup plan (empty if the user has not made one).
+pub fn backup_plan() -> Result<BackupPlanInfo> {
+    let plan = load_plan(agent()?).map_err(err)?.unwrap_or_default();
+    Ok(BackupPlanInfo {
+        sources: plan.sources.iter().map(|s| s.display().to_string()).collect(),
+        destination: plan.destination.display().to_string(),
+    })
+}
+
+/// Saves the folders `files.backup` copies and the folder it copies them to. Stays on this
+/// device. Nothing is copied until Sigma chooses to back up and the user taps Confirm.
+pub fn set_backup_plan(sources: Vec<String>, destination: String) -> Result<String> {
+    let a = agent()?;
+    let plan = BackupPlan {
+        sources: sources.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).map(PathBuf::from).collect(),
+        destination: PathBuf::from(destination.trim()),
+    };
+    plan.validate().map_err(err)?;
+    plan.save(&a.backup_plan_path).map_err(err)?;
+    Ok(plan.describe())
 }
 
 /// This node's action safety rules.

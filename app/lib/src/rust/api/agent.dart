@@ -7,7 +7,7 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `agent`, `err`, `info`, `perform_desktop_actions`, `perform_released`, `provenance`, `status`, `with_desktop`
+// These functions are ignored because they are not marked as `pub`: `agent`, `err`, `info`, `load_plan`, `perform_actions`, `perform_file_action`, `perform_released`, `provenance`, `status`, `with_desktop`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `Agent`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `eq`, `eq`, `fmt`, `fmt`, `from`, `from`, `from`, `try_from`
 // These functions are ignored (category: IgnoreBecauseExplicitAttribute): `recognition_hint`
@@ -37,7 +37,7 @@ Future<CognitiveStep> runCognitiveStep({
 bool desktopControlSupported() =>
     RustLib.instance.api.crateApiAgentDesktopControlSupported();
 
-/// The action in plain words (desktop actions; anything else comes back as it is).
+/// The action in plain words (desktop and file actions; anything else comes back as it is).
 String describeAction({required String action}) =>
     RustLib.instance.api.crateApiAgentDescribeAction(action: action);
 
@@ -62,7 +62,7 @@ Future<DesktopStatus> desktopStatus() =>
 
 /// Releases the action awaiting confirmation. `token` must be the one the last step showed
 /// the user; a token works once. Returns the action now sent to the actuator.
-Future<String> confirmAction({required String token}) =>
+Future<ConfirmedAction> confirmAction({required String token}) =>
     RustLib.instance.api.crateApiAgentConfirmAction(token: token);
 
 /// Drops the action awaiting confirmation; it is never taken.
@@ -73,6 +73,20 @@ Future<String?> cancelPendingAction() =>
 /// was chosen, and its reverse action is sent to the actuator.
 Future<UndoResult> undoLastAction() =>
     RustLib.instance.api.crateApiAgentUndoLastAction();
+
+/// This device's backup plan (empty if the user has not made one).
+Future<BackupPlanInfo> backupPlan() =>
+    RustLib.instance.api.crateApiAgentBackupPlan();
+
+/// Saves the folders `files.backup` copies and the folder it copies them to. Stays on this
+/// device. Nothing is copied until Sigma chooses to back up and the user taps Confirm.
+Future<String> setBackupPlan({
+  required List<String> sources,
+  required String destination,
+}) => RustLib.instance.api.crateApiAgentSetBackupPlan(
+  sources: sources,
+  destination: destination,
+);
 
 /// This node's action safety rules.
 Future<List<ActionRule>> actionRules() =>
@@ -254,6 +268,27 @@ class Appraisal {
           emotion == other.emotion;
 }
 
+/// The user's backup plan on this device: the folders to back up and where to.
+class BackupPlanInfo {
+  final List<String> sources;
+
+  /// Empty until the user chooses one.
+  final String destination;
+
+  const BackupPlanInfo({required this.sources, required this.destination});
+
+  @override
+  int get hashCode => sources.hashCode ^ destination.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is BackupPlanInfo &&
+          runtimeType == other.runtimeType &&
+          sources == other.sources &&
+          destination == other.destination;
+}
+
 class Belief {
   final String predicate;
   final Float32List distribution;
@@ -296,7 +331,8 @@ class CognitiveStep {
   /// Actions `undo_last_action` can reverse, oldest first.
   final List<String> undoStack;
 
-  /// What the keyboard and mouse did this step (desktop actions among `motor_commands`).
+  /// What the keyboard, mouse and backups did this step (desktop and file actions among
+  /// `motor_commands`).
   final List<DesktopEvent> desktopEvents;
 
   /// Desktop control after this step (the failsafe may have stopped it).
@@ -372,6 +408,35 @@ class ConfirmationRequest {
           token == other.token;
 }
 
+/// What a confirmed action did.
+class ConfirmedAction {
+  final String action;
+
+  /// What was done, in words (desktop and file actions).
+  final String? message;
+
+  /// Actions `undo_last_action` can reverse now, oldest first.
+  final List<String> undoStack;
+
+  const ConfirmedAction({
+    required this.action,
+    this.message,
+    required this.undoStack,
+  });
+
+  @override
+  int get hashCode => action.hashCode ^ message.hashCode ^ undoStack.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ConfirmedAction &&
+          runtimeType == other.runtimeType &&
+          action == other.action &&
+          message == other.message &&
+          undoStack == other.undoStack;
+}
+
 class DecisionImpasse {
   final DecisionImpasseKind kind;
   final String goal;
@@ -423,7 +488,7 @@ enum DecisionImpasseKind {
   conflict,
 }
 
-/// One desktop action the actuator performed or refused.
+/// One desktop or file action the actuator performed or refused.
 class DesktopEvent {
   final String action;
 
@@ -713,10 +778,14 @@ class UndoResult {
   /// The reverse action sent to the actuator, or `None` if the action had not been taken yet.
   final String? reverseAction;
 
-  const UndoResult({required this.action, this.reverseAction});
+  /// What the reverse action did, in words (desktop and file actions).
+  final String? message;
+
+  const UndoResult({required this.action, this.reverseAction, this.message});
 
   @override
-  int get hashCode => action.hashCode ^ reverseAction.hashCode;
+  int get hashCode =>
+      action.hashCode ^ reverseAction.hashCode ^ message.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -724,5 +793,6 @@ class UndoResult {
       other is UndoResult &&
           runtimeType == other.runtimeType &&
           action == other.action &&
-          reverseAction == other.reverseAction;
+          reverseAction == other.reverseAction &&
+          message == other.message;
 }

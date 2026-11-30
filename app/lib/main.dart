@@ -50,6 +50,10 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
   final _goal = TextEditingController(text: 'GoalBackup');
   final _evidence = TextEditingController();
   final _pairCode = TextEditingController();
+
+  /// The backup plan: folders to back up (one per line) and where to. On this device only.
+  final _backupSources = TextEditingController();
+  final _backupDestination = TextEditingController();
   AgentInfo? _info;
   List<String> _devices = const [];
   CognitiveStep? _step;
@@ -178,6 +182,9 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
       bootstrapPeers: [_peer.text],
     );
     final devices = await pairedDevices();
+    final plan = await backupPlan();
+    _backupSources.text = plan.sources.join('\n');
+    _backupDestination.text = plan.destination;
     setState(() {
       _info = info;
       _devices = devices;
@@ -289,7 +296,12 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
       }
     });
     final failed = step.desktopEvents.where((e) => !e.ok).firstOrNull;
-    if (failed != null) {
+    final backedUp = step.desktopEvents
+        .where((e) => e.ok && e.action.startsWith('files.'))
+        .lastOrNull;
+    if (backedUp != null && failed == null) {
+      _toast(backedUp.message);
+    } else if (failed != null) {
       _toast('Could not ${_actionWords(failed.action)}: ${failed.message}');
     } else if (wasOn && !step.desktop.control) {
       _toast('Stopped using your mouse and keyboard');
@@ -298,10 +310,69 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
 
   // ---- Desktop control -----------------------------------------------------
 
-  /// Plain words for an action: desktop actions are described, others humanized.
-  String _actionWords(String action) => action.startsWith('desktop.')
+  /// Plain words for an action: desktop and file actions are described, others humanized.
+  String _actionWords(String action) =>
+      action.startsWith('desktop.') || action.startsWith('files.')
       ? describeAction(action: action)
       : humanize(action);
+
+  // ---- Backup --------------------------------------------------------------
+
+  Future<void> _saveBackupPlan() => _guard(() async {
+    final plan = await setBackupPlan(
+      sources: _backupSources.text.split('\n'),
+      destination: _backupDestination.text,
+    );
+    _toast('Saved. When Sigma backs up, it will $plan');
+  });
+
+  /// Asks for a backup now: pushes the backup goal, and Sigma proposes the backup.
+  Future<void> _backUpNow() => _guard(() => _cycle(const [], ['GoalBackup']));
+
+  Widget _backupSection() => _section('Backup', [
+    TextField(
+      key: const Key('backup-sources'),
+      controller: _backupSources,
+      minLines: 2,
+      maxLines: 6,
+      decoration: const InputDecoration(
+        labelText: 'Folders to back up, one per line',
+        hintText: 'C:\\Users\\me\\Documents\nC:\\Users\\me\\Pictures',
+        border: OutlineInputBorder(),
+      ),
+    ),
+    TextField(
+      key: const Key('backup-destination'),
+      controller: _backupDestination,
+      decoration: const InputDecoration(
+        labelText: 'Back up to (a drive or folder)',
+        hintText: 'E:\\',
+        border: OutlineInputBorder(),
+      ),
+    ),
+    Wrap(
+      spacing: 8,
+      children: [
+        OutlinedButton.icon(
+          onPressed: _busy ? null : _saveBackupPlan,
+          icon: const Icon(Icons.save),
+          label: const Text('Save'),
+        ),
+        FilledButton.icon(
+          onPressed: _busy ? null : _backUpNow,
+          icon: const Icon(Icons.backup),
+          label: const Text('Back up now'),
+        ),
+      ],
+    ),
+    const Text(
+      'Sigma copies only new and changed files into a "Sigma Backup" folder '
+      'there. Your folders are only read, older copies are kept, and nothing '
+      'is copied until you tap Confirm. Undo takes the last backup back. Or '
+      'just say "back up my files".',
+      style: TextStyle(fontSize: 12),
+    ),
+  ]);
 
   Future<void> _setDesktopControl(bool on) async {
     if (on && !await _askDesktopControl()) return;
@@ -601,8 +672,9 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
 
   @override
   Future<void> undo() async {
-    await undoLastAction();
+    final r = await undoLastAction();
     setState(() => _undoStack = _undoStack.sublist(0, _undoStack.length - 1));
+    if (r.message case final m?) _toast(m);
   }
 
   /// "Stop" or "cancel": drops the waiting action, and takes back the mouse and keyboard.
@@ -634,7 +706,9 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
   // The token comes only from this button: engine and skill data never carry it.
   Future<void> _confirm(ConfirmationRequest req) => _guard(() async {
     setState(() => _pending = null);
-    _toast('Done: ${_actionWords(await confirmAction(token: req.token))}');
+    final done = await confirmAction(token: req.token);
+    setState(() => _undoStack = done.undoStack);
+    _toast(done.message ?? 'Done: ${_actionWords(done.action)}');
   });
 
   Future<void> _cancelPending() => _guard(() async {
@@ -647,9 +721,10 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
     final r = await undoLastAction();
     setState(() => _undoStack = _undoStack.sublist(0, _undoStack.length - 1));
     _toast(
-      r.reverseAction == null
-          ? 'Withdrew ${r.action}'
-          : 'Undid ${r.action} with ${r.reverseAction}',
+      r.message ??
+          (r.reverseAction == null
+              ? 'Withdrew ${r.action}'
+              : 'Undid ${r.action} with ${r.reverseAction}'),
     );
   });
 
@@ -984,6 +1059,7 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
                 ),
             ]),
           if (_info != null && _desktopSupported) _desktopSection(),
+          if (_info != null) _backupSection(),
           if (_info != null)
             _section('Goal', [
               _field(_goal, 'Top-level goal'),
@@ -1042,12 +1118,7 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
                   child: ListTile(
                     leading: const Icon(Icons.warning_amber),
                     title: Text('Confirm: ${_actionWords(req.action)}?'),
-                    subtitle: Text(
-                      req.action.startsWith('desktop.')
-                          ? 'Sigma will use your mouse or keyboard. '
-                                'This cannot be undone.'
-                          : 'This action cannot be undone.',
-                    ),
+                    subtitle: Text(confirmationNote(req.action)),
                     trailing: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
@@ -1069,7 +1140,7 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
                   child: OutlinedButton.icon(
                     onPressed: _busy ? null : _undo,
                     icon: const Icon(Icons.undo),
-                    label: Text('Undo ${_undoStack.last}'),
+                    label: Text('Undo: ${_actionWords(_undoStack.last)}'),
                   ),
                 ),
               if (step.impasse != null)
@@ -1277,6 +1348,18 @@ class _TeachDialogState extends State<TeachDialog> {
       ),
     ],
   );
+}
+
+/// What the Confirm card says about an action before the user approves it.
+String confirmationNote(String action) {
+  if (action == 'files.backup') {
+    return 'Sigma will copy new and changed files. Your folders are only '
+        'read, and you can undo the backup afterwards.';
+  }
+  if (action.startsWith('desktop.')) {
+    return 'Sigma will use your mouse or keyboard. This cannot be undone.';
+  }
+  return 'This action cannot be undone.';
 }
 
 /// Parses one rule per line: `Action > Reverse` (undoable) or `!Action` (irreversible).
