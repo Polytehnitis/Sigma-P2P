@@ -553,6 +553,7 @@ impl SigmaEngine {
         if self.planning == Planning::Off {
             return None;
         }
+        self.switch_plans(top);
         let state = self.planning_state();
         let reusable = self.plan.as_ref().is_some_and(|p| {
             p.goal == top
@@ -563,7 +564,9 @@ impl SigmaEngine {
         let planned = !reusable;
         if planned {
             let name = self.vars[top].schema.name.clone();
-            let schemas = self.usable_schemas();
+            let mut schemas = self.usable_schemas();
+            // A goal's own learned skill is no way to reach it.
+            schemas.retain(|s| self.decompositions.get(&s.action) != Some(&name));
             // The same search that failed last time would fail again.
             let attempt = (top, state.clone(), schemas.clone(), self.failures.contexts().to_vec());
             if self.plan_failed.as_ref() == Some(&attempt) {
@@ -613,18 +616,43 @@ impl SigmaEngine {
         Some(action)
     }
 
-    /// Ends the plan whose goal was achieved, compiling each step taken into a chunk, or drops
-    /// one whose goal left the stack unachieved. Returns the chunks (signed and queued for
-    /// compiling when `chunk_author` is set).
-    pub(crate) fn settle_plan(&mut self) -> Vec<Skill> {
-        let Some(p) = self.plan.as_ref() else { return Vec::new() };
+    /// Planning for `top`: sets the plan of another goal aside while that goal is still
+    /// stacked (a step's own goal is being worked on), and takes up `top`'s plan if it was set
+    /// aside.
+    fn switch_plans(&mut self, top: usize) {
+        if self.plan.as_ref().is_some_and(|p| p.goal == top) {
+            return;
+        }
+        let resumed = self.suspended_plans.iter().position(|p| p.goal == top).map(|i| self.suspended_plans.remove(i));
+        if let Some(current) = self.plan.take() {
+            if self.goal_stack.contains(&self.vars[current.goal].schema.name) {
+                if self.suspended_plans.len() >= crate::operators::MAX_OPERATOR_DEPTH {
+                    self.suspended_plans.remove(0);
+                }
+                self.suspended_plans.push(current);
+            }
+        }
+        self.plan = resumed;
+    }
+
+    /// Ends the plan whose goal was achieved, compiling each step taken into a chunk and
+    /// learning a skill from the steps (see [`crate::hierarchy`]), or drops one whose goal left
+    /// the stack unachieved. Returns the chunks (signed and queued for compiling when
+    /// `chunk_author` is set) and the skills learned.
+    pub(crate) fn settle_plan(&mut self) -> (Vec<Skill>, Vec<String>) {
+        let stacked = |e: &Self, g: usize| e.goal_stack.contains(&e.vars[g].schema.name);
+        let suspended = std::mem::take(&mut self.suspended_plans);
+        self.suspended_plans = suspended.into_iter().filter(|p| stacked(self, p.goal)).collect();
+        let Some(p) = self.plan.as_ref() else { return (Vec::new(), Vec::new()) };
         if !self.satisfied(p.goal) {
-            if !self.goal_stack.contains(&self.vars[p.goal].schema.name) {
+            if !stacked(self, p.goal) {
                 self.plan = None;
             }
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let p = self.plan.take().expect("a plan");
+        let actions: Vec<String> = p.taken.iter().map(|t| self.vars[t.action].schema.name.clone()).collect();
+        let learned: Vec<String> = self.learn_skill_from_plan(p.goal, &actions).into_iter().collect();
         let mut chunks: Vec<Skill> = Vec::new();
         for t in &p.taken {
             if t.conditions.len() > crate::substate::MAX_TRACED_CONDITIONS {
@@ -641,6 +669,6 @@ impl SigmaEngine {
             }
             chunks.push(c);
         }
-        chunks
+        (chunks, learned)
     }
 }
