@@ -122,14 +122,24 @@ impl SigmaEngine {
             .collect()
     }
 
-    /// Applies the preferences that hold to ranked candidates.
+    /// Applies the preferences that hold to ranked candidates, and leaves out actions that
+    /// failed for a stacked goal in this situation (see [`crate::failures`]).
     pub(crate) fn apply_preferences(&self, ranked: &[(usize, f32)]) -> Preferred {
+        self.preferences_over(ranked, true)
+    }
+
+    /// Applies the preferences that hold to ranked candidates; with `failures`, also leaves out
+    /// the actions a failure context rules out now.
+    pub(crate) fn preferences_over(&self, ranked: &[(usize, f32)], failures: bool) -> Preferred {
         let prefs = self.active_preferences();
         let name = |v: usize| self.vars[v].schema.name.as_str();
         let has =
             |v: usize, f: &dyn Fn(&PreferenceKind) -> bool| prefs.iter().any(|p| p.operator == name(v) && f(&p.kind));
+        let state = (failures && !self.failures.is_empty()).then(|| self.planning_state());
+        let failed =
+            |v: usize| state.as_ref().is_some_and(|s| self.failures.ruling_out(&self.goal_stack, name(v), s).is_some());
         let mut left: Vec<(usize, f32)> =
-            ranked.iter().copied().filter(|&(v, _)| !has(v, &|k| *k == PreferenceKind::Reject)).collect();
+            ranked.iter().copied().filter(|&(v, _)| !has(v, &|k| *k == PreferenceKind::Reject) && !failed(v)).collect();
         // Better(a, b): b goes while a is a candidate.
         let names: Vec<&str> = left.iter().map(|&(v, _)| name(v)).collect();
         let dominated: Vec<&str> = prefs

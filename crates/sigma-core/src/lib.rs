@@ -20,6 +20,7 @@ pub mod demos;
 pub mod desktop;
 mod exact;
 pub mod explain;
+pub mod failures;
 pub mod field;
 pub mod files;
 pub mod folders;
@@ -343,6 +344,9 @@ pub struct CycleOutcome {
     /// Chunks compiled from a plan whose goal was achieved this cycle, one per step taken
     /// (signed and compiled at the start of the next cycle when `chunk_author` is set).
     pub plan_chunks: Vec<Skill>,
+    /// Actions that failed often enough for a goal this cycle that they are no longer tried
+    /// for it in such a situation (see [`failures`]).
+    pub ruled_out: Vec<failures::FailureContext>,
 }
 
 /// A particle message over a continuous predicate: weighted samples of its value.
@@ -376,6 +380,8 @@ struct LastDecision {
     /// The state the action was chosen in, and its features, for backing up its utility.
     state: String,
     features: Vec<String>,
+    /// The (sub)goal the decision was for.
+    goal: Option<usize>,
 }
 
 #[derive(Debug, Default)]
@@ -524,7 +530,11 @@ pub struct SigmaEngine {
     /// Actions the user asked for since the last cycle, with what held when they were taken.
     requested: Vec<(String, planner::State)>,
     /// The last search that found no plan: goal, state and schemas.
-    plan_failed: Option<(usize, planner::State, Vec<planner::ActionSchema>)>,
+    plan_failed: Option<(usize, planner::State, Vec<planner::ActionSchema>, Vec<failures::FailureContext>)>,
+    /// Actions that failed for the goals being worked on (see [`failures`]).
+    pub failures: failures::FailureMemory,
+    /// Failure contexts that ruled an action out this cycle.
+    ruled_out: Vec<failures::FailureContext>,
 }
 
 impl SigmaEngine {
@@ -1022,6 +1032,7 @@ impl SigmaEngine {
             let _ = self.compile_skill(chunk);
         }
         self.plan_report = None;
+        self.ruled_out.clear();
         let forgotten = self.forget_inactive();
         // The last action's utility is backed up from the reward since and the state it led to.
         if let Some((a, state, features)) =
@@ -1036,13 +1047,16 @@ impl SigmaEngine {
         // Memories and models join the graph; the last action's models learn what followed it.
         self.rebuild_memory_factors();
         self.idle = self.idle_knowledge_mask();
-        if let Some((a, before)) = self.last.as_ref().and_then(|l| Some((l.action?, l.wm.clone()))) {
+        if let Some((a, before, goal)) = self.last.as_ref().and_then(|l| Some((l.action?, l.wm.clone(), l.goal))) {
             self.learn_action_models(a, &before);
             self.record_experience(a, &before);
             // An action still awaiting confirmation was not taken: nothing to learn from yet.
             let name = self.vars[a].schema.name.clone();
             if self.pending_action().is_none_or(|p| p.action != name) && !self.decompositions.contains_key(&name) {
                 let before = self.state_of(&before);
+                if let Some(goal) = goal {
+                    self.note_failure(goal, &name, &before);
+                }
                 self.learn_schema(&name, &before);
             }
         }
@@ -1054,6 +1068,7 @@ impl SigmaEngine {
         // Appraise what changed since the last cycle, before elaborating on it.
         let open = self.goal_stack.len();
         let progress = self.pop_satisfied_goals().len() as f32 / open.max(1) as f32;
+        self.failures.forget_goals(&self.goal_stack);
         let plan_chunks = self.settle_plan();
         let completed_operators = self.settle_operators();
         let surprise = self.surprise();
@@ -1079,6 +1094,7 @@ impl SigmaEngine {
                 completed_operators,
                 forgotten,
                 plan_chunks,
+                ruled_out: std::mem::take(&mut self.ruled_out),
                 ..CycleOutcome::default()
             };
         };
@@ -1127,6 +1143,7 @@ impl SigmaEngine {
             impasse: decision_impasse.as_ref().map(|d| (d.kind, d.cycles)),
             state: self.state_key(),
             features: self.q_features(),
+            goal: Some(top),
         });
 
         let mut active = self.reachable(root).0;
@@ -1187,6 +1204,7 @@ impl SigmaEngine {
             completed_operators,
             plan: self.plan_report.take(),
             plan_chunks,
+            ruled_out: std::mem::take(&mut self.ruled_out),
         };
         outcome.replaced = self.replace_working_memory();
         self.touch_tested(&active);
@@ -1974,6 +1992,8 @@ mod tests_decision;
 mod tests_desktop;
 #[cfg(test)]
 mod tests_exact;
+#[cfg(test)]
+mod tests_failures;
 #[cfg(test)]
 mod tests_files;
 #[cfg(test)]
