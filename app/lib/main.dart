@@ -16,6 +16,7 @@ import 'voice/speech_input.dart';
 import 'voice/speech_model.dart';
 import 'voice/speech_output.dart';
 import 'voice/voice_commands.dart';
+import 'voice/wake_word.dart';
 
 Future<void> main() async {
   await RustLib.init();
@@ -88,6 +89,14 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
   late final _voice = VoiceCommands(this);
   SpeechModelStore? _speechModel;
   SpeechInput? _speech;
+
+  /// Hands-free: listening all the time on this device, acting on what starts with "Sigma".
+  /// Off at every start.
+  bool _handsFree = false;
+
+  /// The wake word was said alone: the next utterance is for Sigma without it.
+  bool _awake = false;
+  static const _wake = WakeWord();
   bool _listening = false;
   String _heard = '';
 
@@ -119,6 +128,7 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
   void dispose() {
     _heartbeat?.cancel();
     _noteTimer?.cancel();
+    _handsFree = false;
     _speech?.dispose();
     _replyVoice.dispose();
     super.dispose();
@@ -593,6 +603,70 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
           _listening = false;
           _recognizing = false;
         });
+      }
+    }
+  }
+
+  /// Turns hands-free listening on or off.
+  Future<void> _toggleHandsFree() async {
+    if (_handsFree) {
+      setState(() => _handsFree = false);
+      await _speech?.stop();
+      return;
+    }
+    final model = _speechModel;
+    if (model == null) return;
+    if (!model.installed && !await _installSpeechModel(model)) return;
+    setState(() {
+      _handsFree = true;
+      _awake = false;
+    });
+    _toast('Listening for "Sigma, …"');
+    unawaited(_handsFreeLoop(model));
+  }
+
+  /// Hears one utterance after another while hands-free is on, and acts on those that start
+  /// with the wake word (or follow it said alone). Nothing else is acted on or kept.
+  Future<void> _handsFreeLoop(SpeechModelStore model) async {
+    final speech = _speech ??= OnDeviceSpeechInput(model);
+    while (mounted && _handsFree) {
+      // Not while Sigma is talking: the microphone would hear it.
+      while (mounted && _replyVoice.speaking.value) {
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+      }
+      if (_listening) {
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        continue;
+      }
+      try {
+        String heard = '';
+        double confidence = 0;
+        await for (final h in speech.listen()) {
+          if (h.isFinal) {
+            heard = h.text;
+            confidence = h.confidence;
+          }
+        }
+        if (!mounted || !_handsFree || heard.isEmpty) continue;
+        final command = _awake ? heard : _wake.command(heard);
+        if (command == null) continue;
+        if (command.isEmpty) {
+          setState(() => _awake = true);
+          _answer('Yes?');
+          continue;
+        }
+        setState(() {
+          _awake = false;
+          _transcript = command;
+          _transcriptStatus = 'Heard';
+        });
+        await _understand(command, confidence.clamp(0, 0.95).toDouble());
+      } catch (e) {
+        if (mounted) {
+          setState(() => _handsFree = false);
+          _toast('Hands-free stopped: $e');
+        }
+        return;
       }
     }
   }
@@ -1218,10 +1292,30 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
                   ),
                   IconButton.filled(
                     tooltip: _listening ? 'Stop listening' : 'Speak',
-                    onPressed: _modelProgress != null ? null : _listen,
+                    onPressed: _modelProgress != null || _handsFree
+                        ? null
+                        : _listen,
                     icon: Icon(_listening ? Icons.stop : Icons.mic),
                   ),
                 ],
+              ),
+              SwitchListTile(
+                key: const Key('hands-free'),
+                contentPadding: EdgeInsets.zero,
+                secondary: const Icon(Icons.record_voice_over),
+                title: const Text('Hands-free: say "Sigma, …"'),
+                subtitle: Text(
+                  _handsFree
+                      ? (_awake
+                            ? 'Listening for what you want…'
+                            : 'Listening on this device for "Sigma". '
+                                  'Nothing else is acted on or kept.')
+                      : 'Off. The microphone is used only when you tap it.',
+                ),
+                value: _handsFree,
+                onChanged: _modelProgress != null
+                    ? null
+                    : (_) => _toggleHandsFree(),
               ),
               if (_modelProgress case final p?)
                 Column(
