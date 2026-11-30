@@ -266,3 +266,11 @@ fn things_on_screen_are_found_and_clicked_by_name() {
     c.execute("desktop.open(Notepad)").unwrap().unwrap();
     assert_eq!(events(&f), ["move 40,40", "Left Click", "Left Click"]);
 }
+
+#[test]
+fn quick_access_names_are_cleaned() {
+    assert_eq!(clean_name("Start of Quick Access - Desktop (pinned)"), "Desktop");
+    assert_eq!(clean_name("End of Quick Access - 5. 3D Model File"), "3D Model File");
+    assert_eq!(clean_name("Downloads (pinned)"), "Downloads");
+    assert_eq!(clean_name("Projects"), "Projects");
+}

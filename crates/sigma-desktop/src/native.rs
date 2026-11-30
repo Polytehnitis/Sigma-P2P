@@ -198,12 +198,13 @@ mod uia {
                 if e.is_offscreen().unwrap_or(true) {
                     continue;
                 }
-                let name = e.get_name().unwrap_or_default().trim().to_string();
+                let name = crate::clean_name(&e.get_name().unwrap_or_default());
                 if name.is_empty() {
                     continue;
                 }
                 let Ok(r) = e.get_bounding_rectangle() else { continue };
-                if r.get_width() <= 0 || r.get_height() <= 0 {
+                // No real place on screen (a box at the very corner): it cannot be clicked.
+                if r.get_width() <= 0 || r.get_height() <= 0 || (r.get_left() <= 0 && r.get_top() <= 0) {
                     continue;
                 }
                 let center = (r.get_left() + r.get_width() / 2, r.get_top() + r.get_height() / 2);

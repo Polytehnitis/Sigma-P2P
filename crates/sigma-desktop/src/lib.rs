@@ -95,7 +95,8 @@ pub struct Frame {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScreenItem {
     pub name: String,
-    /// What it is, in plain words: "folder or file", "button", "menu item", "tab", "link".
+    /// What it is, in plain words: "item" (a folder, file or desktop icon, or a list entry),
+    /// "button", "menu item", "tab", "link", "check box", "option".
     pub kind: String,
     /// Where to click it.
     pub center: (i32, i32),
@@ -113,6 +114,24 @@ pub trait Screen: Send {
     fn items(&mut self) -> Result<Vec<ScreenItem>, String> {
         Err("I can only read what is on the screen on Windows for now".into())
     }
+}
+
+/// A name as people say it: Explorer's Quick Access wrappers ("Start of Quick Access -
+/// Desktop (pinned)") and markers dropped.
+pub fn clean_name(name: &str) -> String {
+    let mut n = name.trim();
+    for prefix in ["Start of Quick Access - ", "End of Quick Access - "] {
+        if let Some(rest) = n.strip_prefix(prefix) {
+            n = rest.trim();
+        }
+    }
+    // "5. 3D Model File": a numbered entry.
+    if let Some((num, rest)) = n.split_once(". ") {
+        if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+            n = rest.trim();
+        }
+    }
+    n.strip_suffix("(pinned)").map_or(n, str::trim).to_string()
 }
 
 /// The item called `name` among `items`: the same name (case and a trailing " folder"
