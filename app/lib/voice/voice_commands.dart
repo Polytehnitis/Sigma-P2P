@@ -26,6 +26,11 @@ abstract class VoiceActions {
   /// 38?", "what is a fork?"), or null when it has none.
   Future<String?> answer(String question);
 
+  /// Remembers a statement the user made ("Cuba is a hostile nation.", "When an American
+  /// sells weapons to a hostile nation, that American is a criminal.") or forgets one
+  /// ("forget that …"), and returns Sigma's reply. Null when it is not a statement.
+  Future<String?> tell(String sentence);
+
   /// The action waiting for the user's confirmation, if any.
   String? get pendingAction;
 
@@ -73,7 +78,8 @@ class VoiceCommands {
   /// Commands and taught phrases come first, so "what next?" still thinks. A question is then
   /// asked of Sigma's knowledge, and only then read as a guessed goal or observation. Only
   /// questions are asked: the knowledge also describes bare things, and "clean the desk"
-  /// should be a goal, not "A desk is a kind of furniture".
+  /// should be a goal, not "A desk is a kind of furniture". A statement that is not a
+  /// command ("Cuba is a hostile nation.") is remembered.
   Future<VoiceReply> handle(Interpretation i, {String? said}) async {
     final intent = i.intent;
     final direct =
@@ -82,9 +88,19 @@ class VoiceCommands {
             i.route == InterpretationRoute.fastPath);
     if (!direct) {
       final question = (said ?? i.normalized).trim();
+      // "When the NAS is mounted, back up." or "Obama became president in 2009." is a
+      // statement to remember, even though it starts like (or has a number like) a question.
+      final statement = looksLikeStatement(question);
+      if (statement) {
+        final told = await actions.tell(question);
+        if (told != null && told.isNotEmpty) return VoiceReply(told);
+      }
       if (looksLikeQuestion(question)) {
         final answer = await actions.answer(question);
         if (answer != null && answer.isNotEmpty) return VoiceReply(answer);
+      } else if (!statement && question.isNotEmpty) {
+        final told = await actions.tell(question);
+        if (told != null && told.isNotEmpty) return VoiceReply(told);
       }
       if (intent == null) {
         if (smallTalk(i.normalized) case final reply?) return VoiceReply(reply);
@@ -205,6 +221,15 @@ const _questionWords = {
 /// Whether `text` asks something (rather than tells Sigma to do something or that something
 /// is so): it ends with a question mark, starts with a question word, or has a number in it
 /// ("47 plus 38").
+/// Whether an utterance reads as a statement to remember first: it ends with a full stop or
+/// an exclamation mark, or it is a conditional ("when …, …", "if …, …").
+bool looksLikeStatement(String text) {
+  final t = text.trim().toLowerCase();
+  if (t.isEmpty || t.endsWith('?')) return false;
+  if (t.endsWith('.') || t.endsWith('!')) return true;
+  return RegExp(r'^(when|whenever|if|once)\b').hasMatch(t) && t.contains(',');
+}
+
 bool looksLikeQuestion(String text) {
   final t = text.trim().toLowerCase();
   if (t.isEmpty) return false;

@@ -711,16 +711,24 @@ impl SigmaEngine {
         let post = &beliefs[retrieved];
         let mut ranked: Vec<(usize, f32)> = post.iter().copied().enumerate().collect();
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        let &(best, confidence) = ranked.first()?;
+        let &(top, top_p) = ranked.first()?;
         let full = |n: usize| {
             cue.iter().all(|(a, v)| if a == "@node" { kb.nodes[n] == *v } else { kb.holds(&kb.nodes[n], a, v) })
         };
-        if !full(best) {
+        if !full(top) {
             return None;
         }
-        let matches =
-            ranked.iter().filter(|&&(n, p)| p >= confidence * 0.5 && full(n)).map(|&(n, p)| (kb.nodes[n].clone(), p));
-        let matches = matches.collect();
+        // Among the identifiers the cue matches, the most active is retrieved (see
+        // [`crate::activation`]): activation is a prior over them, so their order is the
+        // posterior weighted by `exp(activation)`.
+        let mut matches: Vec<(usize, f32, f32)> = ranked
+            .iter()
+            .filter(|&&(n, p)| p >= top_p * 0.5 && full(n))
+            .map(|&(n, p)| (n, p, p * self.activation.of(kb, &kb.nodes[n]).clamp(-30.0, 30.0).exp()))
+            .collect();
+        matches.sort_by(|a, b| b.2.total_cmp(&a.2).then(b.1.total_cmp(&a.1)).then(a.0.cmp(&b.0)));
+        let (best, confidence) = (matches[0].0, matches[0].1);
+        let matches = matches.iter().map(|&(n, p, _)| (kb.nodes[n].clone(), p)).collect();
         // The retrieved identifier's attributes, as the graph predicts them.
         let given = self.infer(|v| (v == retrieved).then_some(best));
         let mut attributes = Vec::new();
@@ -836,10 +844,21 @@ impl SigmaEngine {
         Some((d1.parse().ok()?, carry))
     }
 
-    /// Answers an English question from the first installed knowledge base that understands
-    /// it, as a sentence. Sums and differences ("what is 47 plus 38?") are worked out with the
+    /// Answers an English question from what the user told (see [`crate::told`]), or else from
+    /// the first installed knowledge base that understands it, as a sentence. Sums and differences ("what is 47 plus 38?") are worked out with the
     /// arithmetic facts.
     pub fn answer_text(&self, text: &str) -> Option<String> {
+        // What the user told comes first; when it has no answer, the built-in knowledge is
+        // asked, and only then is the closest told sentence offered (see [`crate::told`]).
+        let told = self.told.answer(text);
+        if let Some(crate::told::Reply::Answer(a)) = &told {
+            return Some(a.clone());
+        }
+        self.answer_builtin(text).or_else(|| told.map(|r| r.text()))
+    }
+
+    /// [`answer_text`](Self::answer_text) from the built-in and imported knowledge only.
+    fn answer_builtin(&self, text: &str) -> Option<String> {
         if let Some((a, op, b)) = parse_arithmetic(text) {
             let (word, result) = match op {
                 '+' => ("plus", self.add_numbers(a, b)),

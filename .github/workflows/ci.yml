@@ -37,6 +37,29 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 
+  python:
+    name: Python bindings
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bindings/python
+      - working-directory: bindings/python
+        run: |
+          cargo fmt --check
+          cargo clippy --release -- -D warnings
+          pip install maturin pytest
+          maturin build --release -o dist
+          pip install dist/*.whl
+          python -m pytest tests
+
   gpu:
     name: GPU backend (${{ matrix.os }})
     strategy:

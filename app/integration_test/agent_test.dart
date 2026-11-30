@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:app/src/rust/api/agent.dart';
@@ -189,5 +190,78 @@ void main() {
       await answerQuestion(text: 'What is the capital of France?'),
       isNull,
     );
+
+    // Facts and rules told in plain English, reasoned over, kept, and forgotten.
+    for (final s in [
+      'Colonel West is American.',
+      'Cuba is a hostile nation.',
+      'Missiles are weapons.',
+      'Colonel West sells missiles to Cuba.',
+      'When an American sells weapons to a hostile nation, '
+          'that American is a criminal.',
+    ]) {
+      expect(await tellSigma(text: s), startsWith('Got it'), reason: s);
+    }
+    expect(await tellSigma(text: 'back up my files'), isNull);
+    expect(await toldSentences(), hasLength(5));
+    expect(
+      await answerQuestion(text: 'Is Colonel West a criminal?'),
+      startsWith('Yes'),
+    );
+    expect(await answerQuestion(text: 'Who is a criminal?'), 'Colonel West.');
+    expect(
+      await tellSigma(text: 'forget that Colonel West sells missiles to Cuba'),
+      'OK, I forgot that.',
+    );
+    expect(await forgetTold(sentence: 'Missiles are weapons.'), isTrue);
+    expect(await toldSentences(), hasLength(3));
+    expect(
+      await answerQuestion(text: 'Who is a criminal?'),
+      startsWith("I don't know"),
+    );
+
+    // A routine pushes its goal when its condition becomes true, once.
+    await runCognitiveStep(
+      evidence: [Evidence(predicate: 'DoorOpen', value: 0)],
+      activeGoals: const [],
+    );
+    expect(
+      await tellSigma(text: 'When the door is open, tidy the desk.'),
+      startsWith('OK. When the door is open'),
+    );
+    expect(await routineSentences(), ['When the door is open, tidy the desk']);
+    final fired = await runCognitiveStep(
+      evidence: [Evidence(predicate: 'DoorOpen', value: 1)],
+      activeGoals: const [],
+    );
+    expect(fired.routinesFired, ['When the door is open, tidy the desk']);
+    final again = await runCognitiveStep(
+      evidence: [Evidence(predicate: 'DoorOpen', value: 1)],
+      activeGoals: const [],
+    );
+    expect(again.routinesFired, isEmpty);
+    expect(
+      await tellSigma(text: 'When the moon is full, tidy the desk.'),
+      contains('the moon is full'),
+    );
+    expect(
+      await forgetRoutine(sentence: 'When the door is open, tidy the desk'),
+      isTrue,
+    );
+    expect(await routineSentences(), isEmpty);
+
+    // A text file of sentences (as AD-CASPAR's feed()), and a spreadsheet back.
+    final report = await tellFile(
+      contents: utf8.encode(
+        '# west25\nColonel West sells missiles to Cuba. Missiles are weapons.\n'
+        'When the door is open, tidy the desk.\nzzz qqq\n',
+      ),
+    );
+    expect(report.told, 2);
+    expect(report.routines, 1);
+    expect(report.failed, ['zzz qqq']);
+    final csv = await exportTold();
+    expect(csv, contains('kind,sentence,logic'));
+    expect(csv, contains('fact,Colonel West sells missiles to Cuba'));
   });
 }

@@ -36,6 +36,23 @@ const SIMULATION_BUDGET: usize = 256;
 const CONFLICT_SURE: f32 = 0.8;
 /// Most context conditions a chunk tests.
 pub const MAX_CHUNK_CONDITIONS: usize = 6;
+/// Most conditions a traced chunk may need (beyond, the substate's result is not chunked: a
+/// rule cut short of what it depends on would be overgeneral).
+pub const MAX_TRACED_CONDITIONS: usize = 12;
+/// Most observed facts the trace weighs (beyond, chunking falls back to the situation).
+const MAX_TRACED_CANDIDATES: usize = 16;
+
+/// How a chunk's conditions are chosen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Chunking {
+    /// From the substate's reasoning, as Soar's explanation-based chunking: the observed facts
+    /// its result depends on, a minimal set that still yields the same result (the default).
+    #[default]
+    Traced,
+    /// The observed situation: context linked to the goal, the root goal or the action, at most
+    /// [`MAX_CHUNK_CONDITIONS`], by name.
+    Situation,
+}
 /// Weight a chunk gives its action in the situation it was learned in (as a demonstration).
 pub const CHUNK_WEIGHT: f32 = 10.0;
 /// Skill names of chunks start with this.
@@ -79,6 +96,10 @@ pub struct Substate {
     pub result: Option<String>,
     /// Consecutive cycles it has been open.
     pub cycles: u32,
+    /// The observed facts its result depends on (with [`Chunking::Traced`]), `atom=value`:
+    /// what the chunk tests.
+    #[serde(default)]
+    pub dependencies: Vec<String>,
 }
 
 /// What elaboration found for the decision phase.
@@ -147,7 +168,13 @@ impl SigmaEngine {
             observed_false.iter().for_each(|&v| needs.vars[v].evidence = None);
             needs.infer(goals)
         };
-        let (_, chain) = self.reachable(root);
+        // Subgoals of the root goal, and of the goals of operators carried out in substates.
+        let mut chain = self.reachable(root).1;
+        for f in &self.operator_stack {
+            if let Some(&g) = self.index.get(&f.goal) {
+                chain.extend(self.reachable(g).1);
+            }
+        }
         for v in chain {
             let s = &self.vars[v].schema;
             if s.role == PredicateRole::Subgoal
@@ -171,6 +198,7 @@ impl SigmaEngine {
         let mut ranked: Vec<(usize, f32)> = candidates
             .into_iter()
             .filter(|&v| self.vars[v].schema.role == PredicateRole::Action)
+            .filter(|&v| !self.operator_blocked(&self.vars[v].schema.name))
             .filter_map(|v| p2[v].get(1).map(|&p| (v, p)))
             .filter(|&(_, p)| p > 0.5)
             .collect();
@@ -301,11 +329,99 @@ impl SigmaEngine {
             deepest: search.deepest,
             result: resolved.then(|| selected.map(|a| self.vars[a].schema.name.clone())).flatten(),
             cycles,
+            dependencies: Vec::new(),
         };
+        let mut substate = substate;
+        self.chunk_trace = None;
+        if let (true, Some(a), Chunking::Traced) = (resolved, selected, self.chunking) {
+            let trace = self.trace_dependencies(kind, e.top, root, candidates, horizon, a, stuck);
+            if let Some(deps) = &trace {
+                substate.dependencies = deps
+                    .iter()
+                    .map(|&v| format!("{}={}", self.vars[v].schema.name, self.vars[v].evidence.unwrap_or(0)))
+                    .collect();
+            }
+            self.chunk_trace = Some((e.top, a, trace));
+        }
         if !resolved {
             self.substates.push(substate.clone());
         }
         (selected, resolved, substate)
+    }
+
+    /// The observed context a chunk may test: linked to the goal, the root goal or the action.
+    fn chunk_candidates(&self, top: usize, root: usize, action: usize) -> Vec<usize> {
+        let mut conditions: Vec<usize> = Vec::new();
+        for start in [top, root, action] {
+            for v in self.reachable(start).1 {
+                let n = &self.vars[v];
+                if n.schema.role == PredicateRole::Context
+                    && n.evidence.is_some()
+                    && n.range.is_none()
+                    && !crate::graph_memory::internal(&n.schema.name)
+                    && !conditions.contains(&v)
+                {
+                    conditions.push(v);
+                }
+            }
+        }
+        conditions.sort_by(|&a, &b| self.vars[a].schema.name.cmp(&self.vars[b].schema.name));
+        conditions
+    }
+
+    /// Explanation-based chunking: which observed facts the substate's result depends on. The
+    /// substate's valuation is replayed with facts withheld (unobserved): starting from every
+    /// candidate fact, each is dropped in turn when the substate still settles on `action`
+    /// without it. What is left is a minimal set of facts that suffices for the result, so the
+    /// chunk tests exactly that. `None` when more than [`MAX_TRACED_CONDITIONS`] are needed.
+    #[allow(clippy::too_many_arguments)]
+    fn trace_dependencies(
+        &self,
+        kind: ImpasseKind,
+        top: usize,
+        root: usize,
+        candidates: &[usize],
+        horizon: usize,
+        action: usize,
+        stuck: Option<usize>,
+    ) -> Option<Vec<usize>> {
+        let all = self.chunk_candidates(top, root, action);
+        if all.len() > MAX_TRACED_CANDIDATES {
+            return Some(all.into_iter().take(MAX_CHUNK_CONDITIONS).collect());
+        }
+        let settles = |kept: &[usize]| {
+            let mut h = self.hypothetical();
+            for &v in all.iter().filter(|v| !kept.contains(v)) {
+                h.vars[v].evidence = None;
+                h.exact.remove(&v);
+                h.multi.remove(&v);
+                h.percepts.remove(&v);
+            }
+            let mut search = Search { budget: SIMULATION_BUDGET, deepest: 1 };
+            let mut values: Vec<(usize, f32)> = candidates
+                .iter()
+                .map(|&a| {
+                    let v = if Some(a) == stuck {
+                        0.0
+                    } else {
+                        h.imagine(a, root, candidates, horizon, 1, &[], &mut search)
+                    };
+                    (a, (v + REWARD_WEIGHT * self.reward_advantage(a) + Q_WEIGHT * self.utility(a)).max(0.0))
+                })
+                .collect();
+            values.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let idle = (kind != ImpasseKind::Tie).then(|| h.idle_value(root, candidates));
+            let runner_up = values.get(1).map(|c| c.1).into_iter().chain(idle).fold(0.0, f32::max);
+            values.first().is_some_and(|&(a, v)| a == action && v > 0.0 && v - runner_up >= TIE_MARGIN)
+        };
+        let mut kept = all.clone();
+        for &v in &all {
+            let without: Vec<usize> = kept.iter().copied().filter(|&u| u != v).collect();
+            if settles(&without) {
+                kept = without;
+            }
+        }
+        (kept.len() <= MAX_TRACED_CONDITIONS).then_some(kept)
     }
 
     /// A copy of this state's knowledge, working memory and goals to reason in (no memories,
@@ -488,22 +604,15 @@ impl SigmaEngine {
     /// argument at all is a v1 table over the ground atoms, as before.
     pub fn chunk(&self, top: usize, action: usize) -> Option<Skill> {
         let root = self.index.get(self.goal_stack.first()?).copied()?;
-        let mut conditions: Vec<usize> = Vec::new();
-        for start in [top, root, action] {
-            for v in self.reachable(start).1 {
-                let n = &self.vars[v];
-                if n.schema.role == PredicateRole::Context
-                    && n.evidence.is_some()
-                    && n.range.is_none()
-                    && !crate::graph_memory::internal(&n.schema.name)
-                    && !conditions.contains(&v)
-                {
-                    conditions.push(v);
-                }
+        let conditions: Vec<usize> = match (&self.chunk_trace, self.chunking) {
+            // The facts the substate's result was traced to depend on.
+            (Some((t, a, trace)), Chunking::Traced) if *t == top && *a == action => trace.clone()?,
+            _ => {
+                let mut c = self.chunk_candidates(top, root, action);
+                c.truncate(MAX_CHUNK_CONDITIONS);
+                c
             }
-        }
-        conditions.sort_by(|&a, &b| self.vars[a].schema.name.cmp(&self.vars[b].schema.name));
-        conditions.truncate(MAX_CHUNK_CONDITIONS);
+        };
         let slots: Vec<usize> = [top].into_iter().chain(conditions.iter().copied()).chain([action]).collect();
         // A goal is decided on as desired, an open subgoal as not yet holding.
         let goal_value = usize::from(self.vars[top].schema.role == PredicateRole::Goal);
