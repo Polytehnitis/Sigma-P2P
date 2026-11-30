@@ -689,12 +689,26 @@ class Interpretation {
   /// Other likely readings, best first, for "did you mean…?".
   final List<ScoredIntent> alternatives;
 
+  /// More commands said in the same breath ("open Notepad and type hello"), to carry out
+  /// after `intent`, in order.
+  final List<SpokenIntent> then;
+
+  /// The command is clear but not what it is about ("open"): the question to ask the user.
+  final String? question;
+
+  /// With `question`: the words to put before the user's answer ("open"), so that the reply
+  /// "Notepad" is read as "open Notepad".
+  final String? followUp;
+
   const Interpretation({
     required this.normalized,
     this.intent,
     required this.confidence,
     required this.route,
     required this.alternatives,
+    required this.then,
+    this.question,
+    this.followUp,
   });
 
   @override
@@ -703,7 +717,10 @@ class Interpretation {
       intent.hashCode ^
       confidence.hashCode ^
       route.hashCode ^
-      alternatives.hashCode;
+      alternatives.hashCode ^
+      then.hashCode ^
+      question.hashCode ^
+      followUp.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -714,7 +731,10 @@ class Interpretation {
           intent == other.intent &&
           confidence == other.confidence &&
           route == other.route &&
-          alternatives == other.alternatives;
+          alternatives == other.alternatives &&
+          then == other.then &&
+          question == other.question &&
+          followUp == other.followUp;
 }
 
 enum InterpretationRoute {

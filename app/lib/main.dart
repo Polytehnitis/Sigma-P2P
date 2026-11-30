@@ -766,10 +766,19 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
           setState(() => _suggestions = const []);
           return _applySkill(learned);
         }
-        final i = await interpretUtterance(
+        var i = await interpretUtterance(
           text: text,
           recognitionConfidence: recognitionConfidence,
         );
+        // The answer to "What should I open?": "Notepad" is "open Notepad".
+        final followUp = _voice.takeFollowUp();
+        if (followUp != null && i.intent == null && i.question == null) {
+          final answered = await interpretUtterance(
+            text: '$followUp $text',
+            recognitionConfidence: recognitionConfidence,
+          );
+          if (answered.intent != null) i = answered;
+        }
         final reply = await _voice.handle(i, said: text);
         setState(() {
           _lastUtterance = i.normalized;
