@@ -237,6 +237,9 @@ pub fn init_agent(storage_dir: String, swarm_passphrase: String, bootstrap_peers
     // Built-in knowledge (facts of Soar agents, see sigma_core::knowledge), signed by this node
     // at every start: never stored, synced or offered to peers.
     engine.install_starting_knowledge(&identity).map_err(err)?;
+    // OWL ontologies the user imported here or on a paired device; one that no longer
+    // installs is skipped rather than stopping the agent.
+    let _ = store.install_ontologies(&mut engine).map_err(err)?;
     // Sigma's first skill: back up the user's files to reach GoalBackup (see sigma_core::files).
     // Saved like a taught skill, so what it learns persists and follows the user's devices.
     if engine.export_skill(files::BACKUP_SKILL).is_none() {
@@ -905,12 +908,68 @@ pub fn interpret_utterance(text: String, recognition_confidence: f32) -> Result<
 
 /// Answers a general question from Sigma's built-in knowledge, on this device: sums and
 /// differences ("what is 47 plus 38?"), everyday things ("what is a fork?", "can I fill a
-/// mug?"), animals and other concepts ("what is a dog?") and the faculty directory ("where
-/// is Brenna Argall's office?"). None when the knowledge has no answer.
+/// mug?"), animals and other concepts ("what is a dog?"), the faculty directory ("where
+/// is Brenna Argall's office?") and imported OWL ontologies. None when the knowledge has no answer.
 pub fn answer_question(text: String) -> Result<Option<String>> {
     let a = agent()?;
     let answer = a.engine.lock().unwrap().answer_text(&text);
     Ok(answer)
+}
+
+/// An imported OWL ontology.
+pub struct OntologyInfo {
+    pub name: String,
+    pub iri: Option<String>,
+    pub classes: u32,
+    pub individuals: u32,
+    pub facts: u32,
+    /// The serialization it was read from, when it was just imported ("RDF/XML", "Turtle", …).
+    pub format: Option<String>,
+}
+
+fn ontology_info(o: &sigma_core::owl::Ontology, format: Option<sigma_core::owl::Format>) -> OntologyInfo {
+    let s = o.summary();
+    OntologyInfo {
+        name: s.name,
+        iri: s.iri,
+        classes: s.classes as u32,
+        individuals: s.individuals as u32,
+        facts: s.facts as u32,
+        format: format.map(|f| f.name().to_string()),
+    }
+}
+
+/// Imports an OWL 2 ontology (RDF/XML, Turtle, N-Triples, OWL/XML or functional syntax) to
+/// expand Sigma's knowledge: its classes and their superclasses, its individuals and their
+/// classes, property assertions, labels and comments. `answer_question` then answers about
+/// them ("what is a margherita?", "what is the capital of France?"). It is kept, and reaches the
+/// user's paired devices; one of the same name is replaced.
+pub fn import_ontology(file_name: String, contents: Vec<u8>) -> Result<OntologyInfo> {
+    let a = agent()?;
+    let source = String::from_utf8_lossy(&contents);
+    let (ontology, format) = sigma_core::owl::parse_ontology(&source, &file_name).map_err(err)?;
+    a.engine.lock().unwrap().install_ontology(ontology.clone(), &a.identity).map_err(err)?;
+    if let Err(e) = a.store.save_ontology(&ontology) {
+        a.engine.lock().unwrap().remove_ontology(&ontology.name);
+        return Err(err(e));
+    }
+    Ok(ontology_info(&ontology, Some(format)))
+}
+
+/// The imported ontologies, this device's and those synced from paired devices.
+pub fn imported_ontologies() -> Result<Vec<OntologyInfo>> {
+    let a = agent()?;
+    let engine = a.engine.lock().unwrap();
+    Ok(engine.ontologies().into_iter().map(|o| ontology_info(&o.ontology, None)).collect())
+}
+
+/// Forgets an imported ontology, on all of the user's paired devices. False if there was none
+/// of that name.
+pub fn forget_ontology(name: String) -> Result<bool> {
+    let a = agent()?;
+    let stored = a.store.delete_ontology(&name).map_err(err)?;
+    let installed = a.engine.lock().unwrap().remove_ontology(&name);
+    Ok(stored || installed)
 }
 
 /// What the speech recognizer should lean towards (see `language::recognition_hint`). Works

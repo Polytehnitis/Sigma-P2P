@@ -11,6 +11,8 @@ redb = "2.4"
 postcard.workspace = true
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 blake3.workspace = true
+# OWL ontologies in RDF/XML and OWL/XML (see `owl`).
+roxmltree = "0.21"
 rand = "0.8"
 # Optional GPU backend for grid message passing (`--features gpu`); off by default.
 wgpu = { version = "30", optional = true }
