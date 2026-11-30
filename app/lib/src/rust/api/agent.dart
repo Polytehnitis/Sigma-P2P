@@ -154,6 +154,22 @@ Future<Interpretation> interpretUtterance({
 Future<String?> answerQuestion({required String text}) =>
     RustLib.instance.api.crateApiAgentAnswerQuestion(text: text);
 
+/// Reads what the user said as a fact or a rule to remember ("Cuba is a hostile nation.",
+/// "When an American sells weapons to a hostile nation, that American is a criminal."), or
+/// as a request to forget one ("forget that Cuba is a hostile nation"). Returns Sigma's reply,
+/// or None when it is not a statement (a command or a request is left to the caller). What
+/// is remembered is kept, and reaches the user's paired devices.
+Future<String?> tellSigma({required String text}) =>
+    RustLib.instance.api.crateApiAgentTellSigma(text: text);
+
+/// Everything the user told Sigma, oldest first.
+Future<List<String>> toldSentences() =>
+    RustLib.instance.api.crateApiAgentToldSentences();
+
+/// Forgets a told sentence, on all of the user's paired devices. False if it was not told.
+Future<bool> forgetTold({required String sentence}) =>
+    RustLib.instance.api.crateApiAgentForgetTold(sentence: sentence);
+
 /// Imports an OWL 2 ontology (RDF/XML, Turtle, N-Triples, OWL/XML or functional syntax) to
 /// expand Sigma's knowledge: its classes and their superclasses, its individuals and their
 /// classes, property assertions, labels and comments. `answer_question` then answers about

@@ -10,6 +10,7 @@
 //! (closed world) when choosing an action.
 
 pub mod actions;
+pub mod activation;
 pub mod appraisal;
 pub mod crypto;
 pub mod decision;
@@ -50,9 +51,12 @@ pub mod particles;
 pub mod plm;
 pub mod program;
 pub mod rosie;
+pub mod soar_rules;
 pub mod storage;
 pub mod substate;
 pub mod sync;
+pub mod told;
+pub mod wordnet;
 
 use ndarray::{ArrayD, Dimension, IxDyn};
 use serde::{Deserialize, Serialize};
@@ -66,7 +70,7 @@ pub use desktop::DesktopAction;
 pub use graph_memory::{ActionModel, LearnedModels};
 pub use language::{Intent, Interpretation, PhraseBook, Route};
 pub use map::MapEstimate;
-pub use memory::{Episode, EpisodicMemory, SemanticMemory, SemanticRecall};
+pub use memory::{Episode, EpisodeQuery, EpisodeRecall, EpisodicMemory, SemanticMemory, SemanticRecall};
 pub use mind::{Appraisal, Emotion, MindModel, OtherAgent};
 pub use plm::Plm;
 pub use program::{
@@ -452,6 +456,10 @@ pub struct SigmaEngine {
     /// Factors of installed knowledge that no stacked goal reaches, left out of message passing
     /// during a decision cycle (see [`SigmaEngine::idle_knowledge_mask`]).
     idle: Option<Vec<bool>>,
+    /// How chunks choose their conditions (see [`substate::Chunking`]).
+    pub chunking: substate::Chunking,
+    /// The last settled substate's trace: (goal, action, the facts its result depends on).
+    chunk_trace: Option<(usize, usize, Option<Vec<usize>>)>,
     /// Actions carried out by substates: action -> completion goal (see [`operators`]).
     decompositions: HashMap<String, String>,
     /// Decomposed operators being carried out, outermost first.
@@ -462,8 +470,12 @@ pub struct SigmaEngine {
     pub td_lambda: f32,
     /// Decisions still eligible for credit (see [`generalize::Eligibility`]).
     eligibility: Vec<generalize::Eligibility>,
+    /// Activation of knowledge identifiers, which orders retrievals (see [`activation`]).
+    pub activation: activation::Activation,
     /// Imported OWL ontologies (see [`owl`]), whose knowledge bases are in `knowledge`.
     ontologies: Vec<Arc<owl::InstalledOntology>>,
+    /// What the user told Sigma in plain English, and what follows from it (see [`told`]).
+    told: told::ToldKb,
     /// While a retrieval runs, the factors connected to its knowledge base: the others cannot
     /// change its result, so they sit out message passing (see [`SigmaEngine::ask`]).
     scope: std::sync::RwLock<Option<Vec<bool>>>,
@@ -1882,6 +1894,8 @@ mod tests;
 #[cfg(test)]
 mod tests_actions;
 #[cfg(test)]
+mod tests_activation;
+#[cfg(test)]
 mod tests_affine;
 #[cfg(test)]
 mod tests_continuous;
@@ -1938,10 +1952,16 @@ mod tests_rosie;
 #[cfg(test)]
 mod tests_smaller;
 #[cfg(test)]
+mod tests_soar_rules;
+#[cfg(test)]
 mod tests_substates;
 #[cfg(test)]
 mod tests_sync;
 #[cfg(test)]
+mod tests_told;
+#[cfg(test)]
 mod tests_tooling;
 #[cfg(test)]
 mod tests_v2;
+#[cfg(test)]
+mod tests_wordnet;
