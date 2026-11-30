@@ -50,6 +50,7 @@ pub mod program;
 pub mod rosie;
 pub mod storage;
 pub mod substate;
+pub mod svs;
 pub mod sync;
 
 use ndarray::{ArrayD, Dimension, IxDyn};
@@ -1853,6 +1854,8 @@ mod tests_rosie;
 mod tests_smaller;
 #[cfg(test)]
 mod tests_substates;
+#[cfg(test)]
+mod tests_svs;
 #[cfg(test)]
 mod tests_sync;
 #[cfg(test)]
