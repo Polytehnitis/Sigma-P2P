@@ -12,6 +12,7 @@
 pub mod actions;
 pub mod activation;
 pub mod appraisal;
+pub mod commonsense;
 pub mod console;
 pub mod crypto;
 pub mod decision;
@@ -505,6 +506,8 @@ pub struct SigmaEngine {
     told: told::ToldKb,
     /// Answers Sigma looked up on the web, by question (see [`web`]).
     learned: web::Learned,
+    /// Common-sense knowledge on disk, when the user downloaded it (see [`commonsense`]).
+    commonsense: Option<Arc<commonsense::Store>>,
     /// "When X, do Y" routines (see [`routines`]).
     routines: routines::Routines,
     /// While a retrieval runs, the factors connected to its knowledge base: the others cannot
@@ -1957,6 +1960,8 @@ mod tests_actions;
 mod tests_activation;
 #[cfg(test)]
 mod tests_affine;
+#[cfg(test)]
+mod tests_commonsense;
 #[cfg(test)]
 mod tests_console;
 #[cfg(test)]

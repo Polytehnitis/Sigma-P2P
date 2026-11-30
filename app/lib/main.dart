@@ -62,6 +62,10 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
   List<String> _devices = const [];
   List<OntologyInfo> _ontologies = const [];
 
+  /// Common-sense knowledge (ConceptNet) on this device, and any download under way.
+  CommonSenseStatus? _commonSense;
+  Timer? _commonSensePoll;
+
   /// What the user told Sigma in plain English, oldest first.
   List<String> _told = const [];
 
@@ -141,6 +145,7 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
   @override
   void dispose() {
     _heartbeat?.cancel();
+    _commonSensePoll?.cancel();
     _noteTimer?.cancel();
     _handsFree = false;
     _speech?.dispose();
@@ -220,6 +225,7 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
     final routines = await routineSentences();
     final skills = await learnedSkills();
     final plan = await backupPlan();
+    _commonSense = await commonsenseStatus();
     _backupSources.text = plan.sources.join('\n');
     _backupDestination.text = plan.destination;
     setState(() {
@@ -308,6 +314,138 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
     setState(() => _ontologies = ontologies);
     _toast('Forgot "${o.name}"');
   });
+
+  /// Asks before downloading ConceptNet (about 500 MB, once), then installs it in the
+  /// background.
+  Future<void> _downloadCommonSense() => _guard(() async {
+    final status = await commonsenseStatus();
+    if (!mounted) return;
+    final mb = (status.downloadBytes / 1e6).round();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Download common-sense knowledge?'),
+        content: Text(
+          'Sigma will download ConceptNet 5.7 ($mb MB, once) and keep its '
+          'English common sense on this device (about 65 MB). It then '
+          'answers everyday questions such as "what is a knife used for?" '
+          'or "can a poodle bark?" without the internet.\n\n'
+          '${status.attribution}',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Not now'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Download'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    await downloadCommonsense();
+    _watchCommonSense();
+  });
+
+  /// Installs common sense from a ConceptNet assertions file already on this device.
+  Future<void> _importCommonSense() => _guard(() async {
+    final file = await FilePicker.pickFile(
+      dialogTitle: 'ConceptNet assertions (.csv.gz)',
+    );
+    final path = file?.path;
+    if (path == null) return;
+    await importCommonsenseFile(path: path);
+    _watchCommonSense();
+  });
+
+  Future<void> _forgetCommonSense() => _guard(() async {
+    await forgetCommonsense();
+    final status = await commonsenseStatus();
+    setState(() => _commonSense = status);
+    _toast('Forgot the common-sense knowledge');
+  });
+
+  /// Polls the download or import until it ends.
+  void _watchCommonSense() {
+    _commonSensePoll?.cancel();
+    _commonSensePoll = Timer.periodic(const Duration(seconds: 1), (t) async {
+      final status = await commonsenseStatus();
+      if (!mounted) return t.cancel();
+      setState(() => _commonSense = status);
+      if (!status.busy) {
+        t.cancel();
+        _toast(
+          status.error != null
+              ? 'Common sense not installed: ${status.error}'
+              : 'Common sense installed: ${_commonSenseSummary(status)}',
+        );
+      }
+    });
+  }
+
+  String _commonSenseSummary(CommonSenseStatus s) =>
+      '${s.concepts} concepts, ${s.assertions} assertions, '
+      '${(s.bytesOnDisk / 1e6).round()} MB';
+
+  List<Widget> _commonSenseTiles() {
+    final cs = _commonSense;
+    if (cs == null) return const [];
+    return [
+      ListTile(
+        dense: true,
+        contentPadding: EdgeInsets.zero,
+        leading: const Icon(Icons.lightbulb_outline),
+        title: const Text('Common sense (ConceptNet)'),
+        subtitle: Text(
+          cs.busy
+              ? '${cs.stage}… ${(cs.progress * 100).round()}%'
+              : cs.installed
+              ? _commonSenseSummary(cs)
+              : 'Not installed. Everyday knowledge: what things are for, '
+                    'where they are, what they can do, causes and effects.',
+        ),
+        trailing: cs.busy
+            ? TextButton(
+                onPressed: () => cancelCommonsense(),
+                child: const Text('Cancel'),
+              )
+            : cs.installed
+            ? IconButton(
+                tooltip: 'Forget',
+                onPressed: _busy ? null : _forgetCommonSense,
+                icon: const Icon(Icons.delete_outline),
+              )
+            : null,
+      ),
+      if (cs.busy) LinearProgressIndicator(value: cs.progress),
+      if (!cs.busy)
+        Wrap(
+          spacing: 8,
+          children: [
+            OutlinedButton.icon(
+              key: const Key('download-commonsense'),
+              onPressed: _busy ? null : _downloadCommonSense,
+              icon: const Icon(Icons.download),
+              label: Text(
+                cs.installed
+                    ? 'Download again'
+                    : 'Download (${(cs.downloadBytes / 1e6).round()} MB)',
+              ),
+            ),
+            OutlinedButton.icon(
+              key: const Key('import-commonsense'),
+              onPressed: _busy ? null : _importCommonSense,
+              icon: const Icon(Icons.folder_open),
+              label: const Text('From a ConceptNet file'),
+            ),
+          ],
+        ),
+      if (cs.installed)
+        Text(cs.attribution, style: Theme.of(context).textTheme.bodySmall),
+    ];
+  }
 
   String _ontologySummary(OntologyInfo o) =>
       '${o.classes} classes, ${o.individuals} individuals, ${o.facts} facts';
@@ -1298,6 +1436,7 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
                     icon: const Icon(Icons.delete_outline),
                   ),
                 ),
+              ..._commonSenseTiles(),
               const Text(
                 'You can also tell Sigma facts and rules in plain English, '
                 'typed or spoken: "Cuba is a hostile nation.", "When an '

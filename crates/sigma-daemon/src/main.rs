@@ -4,7 +4,7 @@
 
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
-use sigma_core::{crypto, ActionManifest, ActionSpec, FactorStore, SigmaEngine};
+use sigma_core::{commonsense, crypto, ActionManifest, ActionSpec, FactorStore, SigmaEngine};
 use sigma_net::{EndpointId, SkillMeshNode};
 use std::{path::PathBuf, sync::Arc};
 
@@ -97,10 +97,78 @@ struct Args {
     /// A Telegram chat id the bot answers (repeatable). Other chats are told their id.
     #[arg(long = "telegram-chat", value_name = "ID", allow_negative_numbers = true)]
     telegram_chats: Vec<i64>,
+    /// Download ConceptNet 5.7's common-sense knowledge (about 500 MB, once; CC BY-SA 4.0) and
+    /// keep its English part in DATA_DIR/commonsense.redb (about 65 MB). `--ask` then answers
+    /// everyday questions ("what is a knife used for?", "can a poodle bark?").
+    #[arg(long)]
+    download_commonsense: bool,
+    /// Like --download-commonsense, from a ConceptNet assertions file already on this device
+    /// (conceptnet-assertions-5.7.0.csv.gz or the uncompressed .csv).
+    #[arg(long, value_name = "FILE")]
+    import_commonsense: Option<PathBuf>,
+    /// Remove the common-sense knowledge from this device.
+    #[arg(long)]
+    forget_commonsense: bool,
     /// Episodes this device keeps (default 1024). An always-on NAS can keep the whole history
     /// (up to 1048576) while phones keep the newest; the setting is saved with the memories.
     #[arg(long, value_name = "N")]
     episodic_capacity: Option<usize>,
+}
+
+/// Downloads ConceptNet's dump to DATA_DIR (or reads `file`), checks it, and writes the
+/// common-sense store there (see `sigma_core::commonsense`).
+async fn install_commonsense(dir: &std::path::Path, file: Option<&std::path::Path>) -> Result<()> {
+    use std::io::Write;
+    let downloaded = dir.join("conceptnet-assertions-5.7.0.csv.gz");
+    let source = match file {
+        Some(f) => f.to_path_buf(),
+        None => {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let client = reqwest::Client::builder().user_agent(sigma_core::web::USER_AGENT).build()?;
+            let mut response = client.get(commonsense::CONCEPTNET_URL).send().await?.error_for_status()?;
+            let part = dir.join("conceptnet-assertions-5.7.0.csv.gz.part");
+            let mut out = std::io::BufWriter::new(std::fs::File::create(&part)?);
+            let (mut got, mut shown) = (0u64, 0u64);
+            while let Some(chunk) = response.chunk().await? {
+                out.write_all(&chunk)?;
+                got += chunk.len() as u64;
+                if got - shown >= 50 << 20 {
+                    shown = got;
+                    println!("Downloading ConceptNet: {} of {} MB", got >> 20, commonsense::CONCEPTNET_BYTES >> 20);
+                }
+            }
+            out.flush()?;
+            drop(out);
+            std::fs::rename(&part, &downloaded)?;
+            downloaded.clone()
+        }
+    };
+    let total = std::fs::metadata(&source).with_context(|| format!("reading {}", source.display()))?.len();
+    let official = total == commonsense::CONCEPTNET_BYTES;
+    let expect = official.then_some((commonsense::CONCEPTNET_BYTES, commonsense::CONCEPTNET_BLAKE3));
+    let gz = source.extension().is_some_and(|e| e.eq_ignore_ascii_case("gz"));
+    let reader = std::fs::File::open(&source)?;
+    println!("Reading {} …", source.display());
+    let report = commonsense::import_conceptnet(
+        reader,
+        gz,
+        &dir.join(commonsense::FILE_NAME),
+        &commonsense::Limits::default(),
+        expect,
+        &mut |p| {
+            if p.lines % 5_000_000 == 0 {
+                println!("  {} of {} MB read, {} assertions kept", p.bytes >> 20, total >> 20, p.kept);
+            }
+            true
+        },
+    )
+    .map_err(|e| anyhow!("common sense: {e}"))?;
+    if file.is_none() {
+        let _ = std::fs::remove_file(&downloaded);
+    }
+    println!("Installed common sense: {} concepts, {} assertions", report.concepts, report.edges);
+    println!("{}", commonsense::ATTRIBUTION);
+    Ok(())
 }
 
 /// The latest graph snapshot, as JSON, shared with the viewer's server thread.
@@ -240,8 +308,23 @@ async fn main() -> Result<()> {
         println!("Forgot \"{name}\"");
     }
 
+    let commonsense_path = args.data_dir.join(commonsense::FILE_NAME);
+    if args.forget_commonsense && commonsense_path.exists() {
+        std::fs::remove_file(&commonsense_path)?;
+        println!("Forgot the common-sense knowledge");
+    }
+    if args.download_commonsense || args.import_commonsense.is_some() {
+        install_commonsense(&args.data_dir, args.import_commonsense.as_deref()).await?;
+    }
+
     let mut engine = SigmaEngine::new();
     let restored = store.restore_engine(&mut engine).map_err(|e| anyhow!(e))?;
+    if commonsense_path.exists() {
+        let cs = commonsense::Store::open(&commonsense_path, commonsense::Limits::default().cache_bytes)
+            .map_err(|e| anyhow!(e))?;
+        println!("Common sense:        {} concepts, {} assertions ({})", cs.concepts(), cs.edges(), cs.source());
+        engine.set_commonsense(Some(Arc::new(cs)));
+    }
     if let Some(n) = args.episodic_capacity {
         engine.episodic.set_capacity(n);
         store.save_memories(&engine).map_err(|e| anyhow!(e))?;

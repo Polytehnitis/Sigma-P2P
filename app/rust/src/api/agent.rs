@@ -5,9 +5,9 @@ use anyhow::{anyhow, Context, Result};
 use sigma_backup::BackupPlan;
 use sigma_core::substate::offered_to_peers;
 use sigma_core::{
-    crypto, desktop, files, folders, language, routines, web, ActionManifest, ActionSpec, ConfirmationGate,
-    DesktopAction, Emotion as CoreEmotion, FactorStore, ImpasseKind, NodeIdentity, PredicateRole, PredicateSchema,
-    SigmaEngine, SkillPackage, QUARANTINE,
+    commonsense, crypto, desktop, files, folders, language, routines, web, ActionManifest, ActionSpec,
+    ConfirmationGate, DesktopAction, Emotion as CoreEmotion, FactorStore, ImpasseKind, NodeIdentity, PredicateRole,
+    PredicateSchema, SigmaEngine, SkillPackage, QUARANTINE,
 };
 use sigma_desktop::{ActionReport, DesktopControl, OpenMethod, Outcome, StopSwitch};
 use sigma_net::{EndpointId, SkillMeshNode};
@@ -39,6 +39,8 @@ pub(crate) struct Agent {
     /// Goals Sigma marked achieved by its own action (a finished backup). Asking for one
     /// again opens it again.
     achieved: Mutex<HashSet<String>>,
+    /// Where this device keeps its files (`sigma_memory.redb`, `commonsense.redb`).
+    storage_dir: PathBuf,
 }
 
 static AGENT: OnceLock<Agent> = OnceLock::new();
@@ -260,6 +262,15 @@ pub fn init_agent(storage_dir: String, swarm_passphrase: String, bootstrap_peers
         }
         store.save_skill(&skill).map_err(err)?;
     }
+    // Common-sense knowledge (ConceptNet), when the user downloaded it on this device. A store
+    // that no longer opens is left alone; downloading again replaces it.
+    let commonsense_path = std::path::Path::new(&storage_dir).join(commonsense::FILE_NAME);
+    if commonsense_path.exists() {
+        match commonsense::Store::open(&commonsense_path, commonsense::Limits::default().cache_bytes) {
+            Ok(cs) => engine.set_commonsense(Some(Arc::new(cs))),
+            Err(e) => eprintln!("sigma: common-sense knowledge not loaded: {e}"),
+        }
+    }
     engine.goal_stack = store.load_goal_stack().map_err(err)?;
     engine.preferences = store.load_preferences().map_err(err)?;
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
@@ -316,6 +327,7 @@ pub fn init_agent(storage_dir: String, swarm_passphrase: String, bootstrap_peers
         open_methods_path,
         backups,
         achieved,
+        storage_dir: PathBuf::from(&storage_dir),
     });
     Ok(info(agent, restored.len() as u32))
 }
@@ -1488,4 +1500,232 @@ pub fn init_app() {
         std::env::set_var("RUST_LIB_BACKTRACE", "0");
     }
     flutter_rust_bridge::setup_default_user_utils();
+}
+
+// ---------------------------------------------------------------------------------------
+// Common-sense knowledge (sigma_core::commonsense)
+
+/// The common-sense knowledge on this device, and any download or import under way.
+pub struct CommonSenseStatus {
+    /// Whether a store is installed and answering.
+    pub installed: bool,
+    pub concepts: u32,
+    pub assertions: u32,
+    /// Size of the store on disk.
+    pub bytes_on_disk: u32,
+    /// Size of the download, for the consent prompt.
+    pub download_bytes: u32,
+    /// A download or import is running.
+    pub busy: bool,
+    /// What it is doing ("Downloading", "Reading", "Writing"), empty when idle.
+    pub stage: String,
+    /// From 0 to 1.
+    pub progress: f64,
+    /// Why the last download or import failed, if it did.
+    pub error: Option<String>,
+    /// Where the knowledge comes from and its license, to show the user.
+    pub attribution: String,
+}
+
+#[flutter_rust_bridge::frb(ignore)]
+#[derive(Default)]
+struct CommonSenseJob {
+    busy: bool,
+    stage: String,
+    progress: f64,
+    error: Option<String>,
+}
+
+static COMMONSENSE_JOB: Mutex<CommonSenseJob> =
+    Mutex::new(CommonSenseJob { busy: false, stage: String::new(), progress: 0.0, error: None });
+static COMMONSENSE_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How much common-sense knowledge this device has, and how a download is going.
+pub fn commonsense_status() -> Result<CommonSenseStatus> {
+    let a = agent()?;
+    let engine = a.engine.lock().unwrap();
+    let cs = engine.commonsense();
+    let job = COMMONSENSE_JOB.lock().unwrap();
+    Ok(CommonSenseStatus {
+        installed: cs.is_some(),
+        concepts: cs.map_or(0, |s| s.concepts()) as u32,
+        assertions: cs.map_or(0, |s| s.edges()) as u32,
+        bytes_on_disk: cs.and_then(|s| std::fs::metadata(s.path()).ok()).map_or(0, |m| m.len()) as u32,
+        download_bytes: commonsense::CONCEPTNET_BYTES as u32,
+        busy: job.busy,
+        stage: job.stage.clone(),
+        progress: job.progress,
+        error: job.error.clone(),
+        attribution: commonsense::ATTRIBUTION.to_string(),
+    })
+}
+
+/// Downloads ConceptNet 5.7 (about 500 MB, once) and keeps its English common sense on this
+/// device (about 65 MB), in the background: `commonsense_status` reports progress. The
+/// download is checked against its pinned digest before it replaces what is installed.
+pub fn download_commonsense() -> Result<()> {
+    start_commonsense_job(None)
+}
+
+/// Imports common-sense knowledge from a ConceptNet assertions file already on this device
+/// (`conceptnet-assertions-5.7.0.csv.gz`, or the uncompressed `.csv`), in the background.
+pub fn import_commonsense_file(path: String) -> Result<()> {
+    start_commonsense_job(Some(PathBuf::from(path)))
+}
+
+/// Stops a download or import; what was installed stays.
+pub fn cancel_commonsense() {
+    COMMONSENSE_CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Removes the common-sense knowledge from this device. False if there was none.
+pub fn forget_commonsense() -> Result<bool> {
+    let a = agent()?;
+    let had = a.engine.lock().unwrap().commonsense().is_some();
+    a.engine.lock().unwrap().set_commonsense(None);
+    let path = a.storage_dir.join(commonsense::FILE_NAME);
+    let existed = path.exists();
+    if existed {
+        std::fs::remove_file(&path)?;
+    }
+    Ok(had || existed)
+}
+
+fn set_job(f: impl FnOnce(&mut CommonSenseJob)) {
+    f(&mut COMMONSENSE_JOB.lock().unwrap());
+}
+
+fn start_commonsense_job(file: Option<PathBuf>) -> Result<()> {
+    let a = agent()?;
+    {
+        let mut job = COMMONSENSE_JOB.lock().unwrap();
+        if job.busy {
+            return Err(anyhow!("common-sense knowledge is already being installed"));
+        }
+        *job = CommonSenseJob { busy: true, stage: "Starting".into(), ..Default::default() };
+    }
+    COMMONSENSE_CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
+    let (dir, engine) = (a.storage_dir.clone(), a.engine.clone());
+    let handle = a.rt.handle().clone();
+    std::thread::spawn(move || {
+        let result = install_commonsense(&dir, &engine, file, &handle);
+        set_job(|j| {
+            j.busy = false;
+            j.stage.clear();
+            j.error = result.err();
+            if j.error.is_none() {
+                j.progress = 1.0;
+            }
+        });
+    });
+    Ok(())
+}
+
+/// Bytes from the network, as a `Read` for the importer (which runs on this thread).
+#[flutter_rust_bridge::frb(ignore)]
+struct ChannelReader {
+    rx: tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
+    buf: Vec<u8>,
+    at: usize,
+}
+
+impl std::io::Read for ChannelReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while self.at >= self.buf.len() {
+            match self.rx.blocking_recv() {
+                Some(Ok(chunk)) => (self.buf, self.at) = (chunk, 0),
+                Some(Err(e)) => return Err(std::io::Error::other(e)),
+                // The sender finished: the end of the download.
+                None => return Ok(0),
+            }
+        }
+        let n = out.len().min(self.buf.len() - self.at);
+        out[..n].copy_from_slice(&self.buf[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+fn install_commonsense(
+    dir: &std::path::Path,
+    engine: &Arc<Mutex<SigmaEngine>>,
+    file: Option<PathBuf>,
+    rt: &tokio::runtime::Handle,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    // Written beside the installed store, which stays in use until the new one is complete.
+    let staged = dir.join(format!("{}.new", commonsense::FILE_NAME));
+    let limits = commonsense::Limits::default();
+    let (total, downloading) = match &file {
+        Some(p) => (std::fs::metadata(p).map_err(|e| format!("{}: {e}", p.display()))?.len(), false),
+        None => (commonsense::CONCEPTNET_BYTES, true),
+    };
+    let mut progress = |p: &commonsense::Progress| {
+        set_job(|j| {
+            if p.writing {
+                j.stage = "Writing".into();
+                j.progress = 0.97;
+            } else {
+                j.stage = if downloading { "Downloading".into() } else { "Reading".into() };
+                j.progress = (p.bytes as f64 / total.max(1) as f64).min(1.0) * 0.95;
+            }
+        });
+        !COMMONSENSE_CANCEL.load(Ordering::SeqCst)
+    };
+    let report = match file {
+        Some(path) => {
+            let f = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let gz = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gz"));
+            // The official file is checked; another ConceptNet export is taken as it is.
+            let official = total == commonsense::CONCEPTNET_BYTES;
+            let expect = official.then_some((commonsense::CONCEPTNET_BYTES, commonsense::CONCEPTNET_BLAKE3));
+            commonsense::import_conceptnet(f, gz, &staged, &limits, expect, &mut progress)?
+        }
+        None => {
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, String>>(64);
+            rt.spawn(async move {
+                let _ = rustls::crypto::ring::default_provider().install_default();
+                let client = match reqwest::Client::builder()
+                    .user_agent(web::USER_AGENT)
+                    .connect_timeout(std::time::Duration::from_secs(20))
+                    .build()
+                {
+                    Ok(c) => c,
+                    Err(e) => return drop(tx.send(Err(e.to_string())).await),
+                };
+                let mut response =
+                    match client.get(commonsense::CONCEPTNET_URL).send().await.and_then(|r| r.error_for_status()) {
+                        Ok(r) => r,
+                        Err(e) => return drop(tx.send(Err(format!("couldn't download ConceptNet: {e}"))).await),
+                    };
+                loop {
+                    match response.chunk().await {
+                        Ok(Some(bytes)) => {
+                            // The importer stopped (cancelled or failed): stop downloading.
+                            if tx.send(Ok(bytes.to_vec())).await.is_err() {
+                                return;
+                            }
+                        }
+                        Ok(None) => return,
+                        Err(e) => return drop(tx.send(Err(format!("the download broke off: {e}"))).await),
+                    }
+                }
+            });
+            let reader = ChannelReader { rx, buf: Vec::new(), at: 0 };
+            let expect = Some((commonsense::CONCEPTNET_BYTES, commonsense::CONCEPTNET_BLAKE3));
+            commonsense::import_conceptnet(reader, true, &staged, &limits, expect, &mut progress)?
+        }
+    };
+    eprintln!("sigma: common sense installed: {} concepts, {} assertions", report.concepts, report.edges);
+    // Swap: close the old store, put the new one in its place, open it.
+    let path = dir.join(commonsense::FILE_NAME);
+    let mut e = engine.lock().unwrap();
+    e.set_commonsense(None);
+    if path.exists() {
+        std::fs::remove_file(&path).map_err(|x| format!("replacing {}: {x}", path.display()))?;
+    }
+    std::fs::rename(&staged, &path).map_err(|x| format!("installing {}: {x}", path.display()))?;
+    let store = commonsense::Store::open(&path, limits.cache_bytes)?;
+    e.set_commonsense(Some(Arc::new(store)));
+    Ok(())
 }
