@@ -3913,6 +3913,8 @@ dependencies = [
  "anyhow",
  "dirs",
  "flutter_rust_bridge",
+ "reqwest",
+ "rustls",
  "sigma-backup",
  "sigma-core",
  "sigma-desktop",
@@ -4281,6 +4283,7 @@ dependencies = [
  "redb",
  "roxmltree",
  "serde",
+ "serde_json",
  "wgpu",
 ]
 

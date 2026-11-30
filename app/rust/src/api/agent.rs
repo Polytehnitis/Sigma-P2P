@@ -5,9 +5,9 @@ use anyhow::{anyhow, Context, Result};
 use sigma_backup::BackupPlan;
 use sigma_core::substate::offered_to_peers;
 use sigma_core::{
-    crypto, desktop, files, folders, language, routines, ActionManifest, ActionSpec, ConfirmationGate, DesktopAction,
-    Emotion as CoreEmotion, FactorStore, ImpasseKind, NodeIdentity, PredicateRole, PredicateSchema, SigmaEngine,
-    SkillPackage, QUARANTINE,
+    crypto, desktop, files, folders, language, routines, web, ActionManifest, ActionSpec, ConfirmationGate,
+    DesktopAction, Emotion as CoreEmotion, FactorStore, ImpasseKind, NodeIdentity, PredicateRole, PredicateSchema,
+    SigmaEngine, SkillPackage, QUARANTINE,
 };
 use sigma_desktop::{DesktopControl, StopSwitch};
 use sigma_net::{EndpointId, SkillMeshNode};
@@ -972,8 +972,116 @@ pub fn answer_question(text: String) -> Result<Option<String>> {
         return Ok(Some(read_folder(&req)));
     }
     let a = agent()?;
+    // "Google the speed of light", "look up Ada Lovelace": straight to the web.
+    if let Some(query) = web::lookup_request(&text) {
+        return Ok(Some(look_up(a, &text, &query)));
+    }
     let answer = a.engine.lock().unwrap().answer_text(&text);
+    // Sigma's own knowledge first; a factual question it cannot answer is looked up on the
+    // web (no language model, no key), and what is found is learned.
+    if web::is_unknown(answer.as_deref()) && web::worth_searching(&text) {
+        return Ok(Some(look_up(a, &text, &text)));
+    }
     Ok(answer)
+}
+
+/// Looks `query` up on the web (DuckDuckGo's instant answers, then Wikipedia; see
+/// `sigma_core::web`) and learns what is found: the answer is kept for `question`, on all of
+/// the user's paired devices, and its first sentence is told to Sigma as a fact when the
+/// English reader takes it. When nothing is found, a Google search for it opens in the
+/// browser. Runs at once: looking something up changes nothing, so it needs no Confirm.
+fn look_up(a: &Agent, question: &str, query: &str) -> String {
+    let terms = web::search_terms(query);
+    match a.rt.block_on(search_web(&terms, question)) {
+        Ok(Some(found)) => {
+            let reply = found.say();
+            if a.engine.lock().unwrap().learn_answer(question, &reply) {
+                let _ = a.store.save_learned(question, &reply);
+            }
+            for sentence in web::sentences_to_learn(&found) {
+                let _ = tell_one(a, &sentence);
+            }
+            reply
+        }
+        Ok(None) => match open_in_browser(&web::google_url(&terms)) {
+            Ok(()) => format!("I couldn't find a short answer to that, so I opened a Google search for \"{terms}\"."),
+            Err(_) => format!("I couldn't find a short answer to that. Try {}", web::google_url(&terms)),
+        },
+        // Offline: what was learned before still answers.
+        Err(why) => match a.engine.lock().unwrap().learned().answer(question) {
+            Some(known) => known.to_string(),
+            None => format!("I don't know, and I couldn't reach the web to look it up ({why})."),
+        },
+    }
+}
+
+/// Asks the search services in turn. `Err` when none could be reached.
+async fn search_web(terms: &str, question: &str) -> Result<Option<web::Found>, String> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = reqwest::Client::builder()
+        .user_agent(web::USER_AGENT)
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let get = |url: String| {
+        let client = client.clone();
+        async move {
+            let response =
+                client.get(url).send().await.and_then(|r| r.error_for_status()).map_err(|e| e.to_string())?;
+            response.text().await.map_err(|e| e.to_string())
+        }
+    };
+    let mut reached = None;
+    match get(web::duckduckgo_url(terms)).await {
+        Ok(body) => {
+            if let Some(found) = web::read_duckduckgo(&body, question) {
+                return Ok(Some(found));
+            }
+            reached = Some(());
+        }
+        Err(e) => log_web_error("DuckDuckGo", &e),
+    }
+    match get(web::wikipedia_url(terms)).await {
+        Ok(body) => Ok(web::read_wikipedia(&body, question)),
+        Err(e) if reached.is_some() => {
+            log_web_error("Wikipedia", &e);
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn log_web_error(service: &str, why: &str) {
+    eprintln!("sigma: web lookup on {service} failed: {why}");
+}
+
+/// Opens a web page in the user's default browser (desktop systems).
+fn open_in_browser(url: &str) -> std::io::Result<()> {
+    use std::process::Command;
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        use std::os::windows::process::CommandExt;
+        let mut c = Command::new("rundll32");
+        // CREATE_NO_WINDOW: no console flashes up.
+        c.arg("url.dll,FileProtocolHandler").arg(url).creation_flags(0x0800_0000);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut c = Command::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android"), not(target_os = "ios")))]
+    let mut command = {
+        let mut c = Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    return Err(std::io::Error::other(format!("no browser to open {url}")));
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    command.spawn().map(|_| ())
 }
 
 /// The named things on screen, `(name, kind)`. Reading changes nothing, so it does not need

@@ -166,6 +166,13 @@ pub mod keys {
         format!("{TOLD}{}", crate::language::normalize(sentence))
     }
 
+    /// An answer Sigma looked up on the web (see [`crate::web`]), by its question's key.
+    pub const LEARNED: &str = "learned/";
+
+    pub fn learned(question: &str) -> String {
+        format!("{LEARNED}{}", crate::web::key(question))
+    }
+
     /// A "when X, do Y" routine (see [`crate::routines`]), by its normalized sentence.
     pub const ROUTINE: &str = "routine/";
 
