@@ -54,6 +54,7 @@ pub mod parse;
 pub mod particles;
 pub mod planner;
 pub mod plm;
+pub mod procedures;
 pub mod program;
 pub mod rephrase;
 pub mod rosie;
@@ -2012,6 +2013,8 @@ mod tests_parse;
 mod tests_particles;
 #[cfg(test)]
 mod tests_planner;
+#[cfg(test)]
+mod tests_procedures;
 #[cfg(test)]
 mod tests_rephrase;
 #[cfg(test)]

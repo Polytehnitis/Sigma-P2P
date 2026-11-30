@@ -26,6 +26,9 @@ use std::time::{Duration, Instant};
 pub mod check;
 #[cfg(all(feature = "native", any(windows, target_os = "macos", target_os = "linux")))]
 mod native;
+pub mod recorder;
+
+pub use recorder::Recorder;
 
 pub use check::{ActionReport, CheckTiming, OpenMethod, Outcome};
 
@@ -474,6 +477,17 @@ impl DesktopControl {
                 Ok(())
             }
             DesktopAction::Close(name) => self.screen.close_window(name.as_deref()).map(|_| ()),
+            DesktopAction::Wait(ms) => {
+                // In slices, so Stop still works while Sigma waits.
+                let until = Instant::now() + Duration::from_millis(u64::from(*ms));
+                while Instant::now() < until {
+                    if !self.control.is_on() {
+                        return Err("stopped while waiting".into());
+                    }
+                    std::thread::sleep(until.saturating_duration_since(Instant::now()).min(Duration::from_millis(50)));
+                }
+                Ok(())
+            }
             DesktopAction::Open(name) => match self.item_on_screen(name, bounds) {
                 // Something on screen by that name (a desktop icon, a folder in Explorer)
                 // is double-clicked; otherwise the system's search finds it.
