@@ -862,6 +862,14 @@ pub struct Interpretation {
     pub route: InterpretationRoute,
     /// Other likely readings, best first, for "did you mean…?".
     pub alternatives: Vec<ScoredIntent>,
+    /// More commands said in the same breath ("open Notepad and type hello"), to carry out
+    /// after `intent`, in order.
+    pub then: Vec<SpokenIntent>,
+    /// The command is clear but not what it is about ("open"): the question to ask the user.
+    pub question: Option<String>,
+    /// With `question`: the words to put before the user's answer ("open"), so that the reply
+    /// "Notepad" is read as "open Notepad".
+    pub follow_up: Option<String>,
 }
 
 pub struct ScoredIntent {
@@ -944,6 +952,9 @@ pub fn interpret_utterance(text: String, recognition_confidence: f32) -> Result<
             .into_iter()
             .map(|(intent, score)| ScoredIntent { intent: intent.into(), score })
             .collect(),
+        then: i.then.into_iter().map(Into::into).collect(),
+        question: i.clarification.as_ref().map(|c| c.question.clone()),
+        follow_up: i.clarification.map(|c| c.prefix),
     })
 }
 
