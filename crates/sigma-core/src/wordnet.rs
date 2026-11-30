@@ -76,6 +76,8 @@ pub struct WordNet {
     index: HashMap<(Pos, String), Vec<usize>>,
     /// (part of speech, inflected form) -> base forms.
     exceptions: HashMap<(Pos, String), Vec<String>>,
+    /// Lowercased lemmas that WordNet only spells with a capital: names ("cuba").
+    names: std::collections::HashSet<String>,
 }
 
 /// The shipped WordNet, read the first time it is asked for.
@@ -110,6 +112,7 @@ impl WordNet {
         let mut ids: HashMap<&str, usize> = HashMap::new();
         let mut pending: Vec<Vec<&str>> = Vec::new();
         let mut senses: HashMap<(Pos, String), Vec<(u32, usize)>> = HashMap::new();
+        let (mut capitalized, mut lowercase) = (BTreeSet::new(), BTreeSet::new());
         for line in source.lines() {
             let mut parts = line.split(' ');
             match parts.next() {
@@ -123,6 +126,12 @@ impl WordNet {
                     for l in lemmas.split(',') {
                         let (word, rank) = l.rsplit_once(':').unwrap_or((l, "99"));
                         let word = word.replace('_', " ");
+                        if word.chars().next().is_some_and(char::is_uppercase) {
+                            capitalized.insert(word.to_lowercase());
+                        } else {
+                            lowercase.insert(word.clone());
+                        }
+                        let word = word.to_lowercase();
                         senses.entry((pos, word.clone())).or_default().push((rank.parse().unwrap_or(99), i));
                         words.push(word);
                     }
@@ -149,6 +158,7 @@ impl WordNet {
         for (s, hs) in wn.synsets.iter_mut().zip(pending) {
             s.hypernyms = hs.iter().filter_map(|h| ids.get(h).copied()).collect();
         }
+        wn.names = capitalized.difference(&lowercase).cloned().collect();
         for (key, mut list) in senses {
             list.sort();
             wn.index.insert(key, list.into_iter().map(|(_, i)| i).collect());
@@ -159,6 +169,11 @@ impl WordNet {
     /// Whether `lemma` (exactly, spaces between words) is a WordNet word of `pos`.
     pub fn has(&self, lemma: &str, pos: Pos) -> bool {
         self.index.contains_key(&(pos, lemma.to_string()))
+    }
+
+    /// Whether WordNet only knows `word` as a name, always capitalized ("Cuba", "Barack Obama").
+    pub fn is_name(&self, word: &str) -> bool {
+        self.names.contains(&word.trim().to_lowercase())
     }
 
     /// WordNet's morphy: the base forms of `word` as `pos` that WordNet knows, the word itself

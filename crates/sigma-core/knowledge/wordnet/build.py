@@ -11,7 +11,7 @@ Output lines:
     s <pos><offset> <count> <lemma>:<sense>,... <hypernym>,...
     x <pos> <inflected form> <base form>      (morphological exceptions, *.exc)
 pos is n, v, a or r (adjective satellites are folded into a). Lemmas keep WordNet's
-underscores for spaces ("turn_on").
+underscores for spaces ("turn_on") and its capitals for names ("Cuba").
 """
 import collections
 import os
@@ -30,7 +30,8 @@ for p, f in POS.items():
         off, ss = parts[0], parts[2]
         ss = 'a' if ss == 's' else ss
         w = int(parts[3], 16)
-        lemmas = [parts[4 + 2 * i].lower() for i in range(w)]
+        # Case is kept: "Cuba" and "American" are names.
+        lemmas = [parts[4 + 2 * i] for i in range(w)]
         # Adjective markers such as "(a)" or "(p)".
         lemmas = [l.split('(')[0] for l in lemmas]
         i = 4 + 2 * w
@@ -67,8 +68,8 @@ for s in sorted(keep):
     for l in lemmas:
         if l not in seen:
             seen.append(l)
-    words.update(seen)
-    ls = ','.join(f'{l}:{sense.get((s, l), 99)}' for l in seen)
+    words.update(l.lower() for l in seen)
+    ls = ','.join(f'{l}:{sense.get((s, l.lower()), 99)}' for l in seen)
     hs = ','.join(h for h in hypernyms if h in keep)
     out.write(f's {s} {count[s]} {ls} {hs}\n')
 for p, f in POS.items():

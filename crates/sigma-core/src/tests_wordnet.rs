@@ -30,6 +30,8 @@ fn morphy_finds_base_forms() {
     assert_eq!(wn.lemma("turned on", Pos::Verb).as_deref(), Some("turn on"));
     assert_eq!(wn.lemma("xqzzy", Pos::Noun), None);
     assert!(wn.parts_of_speech("walk").contains(&Pos::Verb));
+    assert!(wn.is_name("Cuba"));
+    assert!(!wn.is_name("dog"));
     assert!(wn.parts_of_speech("walk").contains(&Pos::Noun));
 }
 
