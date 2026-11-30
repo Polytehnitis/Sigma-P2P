@@ -181,3 +181,22 @@ fn a_requested_goal_releases_its_action() {
     assert_eq!(engine.take_motor_commands(), vec!["desktop.click(5,5)".to_string()]);
     assert_eq!(engine.release_for_request(), None);
 }
+
+#[test]
+fn close_commands_read_into_actions() {
+    use crate::desktop::from_words;
+    let close = |n: Option<&str>| Some(D::Close(n.map(String::from)));
+    assert_eq!(from_words("close Notepad"), close(Some("Notepad")));
+    assert_eq!(from_words("Quit Google Chrome"), close(Some("Google Chrome")));
+    assert_eq!(from_words("close the Notepad window"), close(Some("Notepad")));
+    assert_eq!(from_words("exit the app"), close(None));
+    assert_eq!(from_words("close this window"), close(None));
+    assert_eq!(from_words("close it"), close(None));
+    assert_eq!(from_words("close"), close(None));
+    let named = D::Close(Some("Notepad".into()));
+    assert_eq!(named.to_string(), "desktop.close(Notepad)");
+    assert_eq!(D::parse("desktop.close(Notepad)"), Some(Ok(named)));
+    assert_eq!(D::parse("desktop.close"), Some(Ok(D::Close(None))));
+    assert_eq!(D::Close(None).describe(), "close the front window");
+    assert!(D::Close(None).needs_confirmation());
+}

@@ -138,6 +138,11 @@ mod xcap_screen {
         fn items(&mut self) -> Result<Vec<crate::ScreenItem>, String> {
             super::uia::items()
         }
+
+        #[cfg(windows)]
+        fn close_window(&mut self, name: Option<&str>) -> Result<String, String> {
+            super::uia::close_window(name)
+        }
     }
 }
 
@@ -173,6 +178,44 @@ mod uia {
             ControlType::RadioButton => "option",
             _ => return None,
         })
+    }
+
+    /// Closes a top-level window the way its close button does (UI Automation's
+    /// WindowPattern): the one whose title says `name` ("Untitled - Notepad" for "notepad";
+    /// "explorer" also means any File Explorer window), or with no name the front one.
+    /// Sigma's own window, the desktop and the taskbar are never closed.
+    pub(super) fn close_window(name: Option<&str>) -> Result<String, String> {
+        use uiautomation::patterns::UIWindowPattern;
+        let ua = UIAutomation::new().or_else(|_| UIAutomation::new_direct()).map_err(err)?;
+        let root = ua.get_root_element().map_err(err)?;
+        let all = ua.create_true_condition().map_err(err)?;
+        let windows = root.find_all(TreeScope::Children, &all).map_err(err)?;
+        let me = std::process::id();
+        let closable = |w: &&UIElement| {
+            w.get_process_id().ok() != Some(me)
+                && !is_desktop(w)
+                && w.get_classname().map_or(true, |c| c != "Shell_TrayWnd" && c != "Shell_SecondaryTrayWnd")
+        };
+        let window = match name {
+            None => windows.iter().filter(closable).find(|w| !w.is_offscreen().unwrap_or(true)),
+            Some(name) => {
+                let want = name.trim().to_lowercase();
+                let explorer = want.contains("explorer");
+                windows.iter().filter(closable).find(|w| {
+                    let title = w.get_name().unwrap_or_default().to_lowercase();
+                    title.contains(&want) || (explorer && w.get_classname().is_ok_and(|c| c == "CabinetWClass"))
+                })
+            }
+        };
+        let window = window.ok_or_else(|| match name {
+            Some(n) => format!("I can't find a window called \"{n}\""),
+            None => "there is no window to close".to_string(),
+        })?;
+        let title = window.get_name().unwrap_or_default();
+        let pattern =
+            window.get_pattern::<UIWindowPattern>().map_err(|_| format!("\"{title}\" can't be closed this way"))?;
+        pattern.close().map_err(err)?;
+        Ok(title)
     }
 
     pub(super) fn items() -> Result<Vec<ScreenItem>, String> {
