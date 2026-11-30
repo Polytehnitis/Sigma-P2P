@@ -836,10 +836,21 @@ impl SigmaEngine {
         Some((d1.parse().ok()?, carry))
     }
 
-    /// Answers an English question from the first installed knowledge base that understands
-    /// it, as a sentence. Sums and differences ("what is 47 plus 38?") are worked out with the
+    /// Answers an English question from what the user told (see [`crate::told`]), or else from
+    /// the first installed knowledge base that understands it, as a sentence. Sums and differences ("what is 47 plus 38?") are worked out with the
     /// arithmetic facts.
     pub fn answer_text(&self, text: &str) -> Option<String> {
+        // What the user told comes first; when it has no answer, the built-in knowledge is
+        // asked, and only then is the closest told sentence offered (see [`crate::told`]).
+        let told = self.told.answer(text);
+        if let Some(crate::told::Reply::Answer(a)) = &told {
+            return Some(a.clone());
+        }
+        self.answer_builtin(text).or_else(|| told.map(|r| r.text()))
+    }
+
+    /// [`answer_text`](Self::answer_text) from the built-in and imported knowledge only.
+    fn answer_builtin(&self, text: &str) -> Option<String> {
         if let Some((a, op, b)) = parse_arithmetic(text) {
             let (word, result) = match op {
                 '+' => ("plus", self.add_numbers(a, b)),

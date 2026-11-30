@@ -223,6 +223,11 @@ async fn main() -> Result<()> {
     for (name, e) in store.install_ontologies(&mut engine).map_err(|e| anyhow!(e))? {
         eprintln!("skipping ontology {name}: {e}");
     }
+    // Told in plain English (here or on a paired device; see sigma_core::told).
+    for (sentence, e) in engine.load_told(&store.load_told().map_err(|e| anyhow!(e))?) {
+        eprintln!("skipping told sentence \"{sentence}\": {e}");
+    }
+    println!("Told sentences:      {}", engine.told().entries().len());
     let ontologies = engine.ontologies();
     println!("Ontologies:          {}", ontologies.len());
     for o in ontologies {
