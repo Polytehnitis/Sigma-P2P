@@ -225,6 +225,17 @@ impl SigmaEngine {
                     operators: vec![(a, 1.0)],
                 };
             }
+            // Otherwise plan: a sequence of actions whose known preconditions and effects lead
+            // to the goal, combined in a way no skill describes (see [`crate::planner`]).
+            if let Some(a) = self.plan_step(e.top) {
+                self.substates.clear();
+                return Decision {
+                    selected: Some(a),
+                    impasse: Some((ImpasseKind::None, vec![a], true)),
+                    substate: None,
+                    operators: vec![(a, 1.0)],
+                };
+            }
             // Otherwise reason about every action connected to the goal, by a skill or by a
             // learned action model that predicts an effect on an open (sub)goal (and that no
             // preference rules out).
@@ -613,14 +624,24 @@ impl SigmaEngine {
                 c
             }
         };
-        let slots: Vec<usize> = [top].into_iter().chain(conditions.iter().copied()).chain([action]).collect();
+        let conditions: Vec<(usize, usize)> =
+            conditions.iter().map(|&v| (v, self.vars[v].evidence.expect("observed"))).collect();
+        self.rule_chunk(top, root, &conditions, action)
+    }
+
+    /// The chunk that takes `action` for (sub)goal `top`, serving `root`, when each condition
+    /// variable holds its value: variablized when its atoms carry arguments, else a v1 table.
+    pub(crate) fn rule_chunk(
+        &self,
+        top: usize,
+        root: usize,
+        conditions: &[(usize, usize)],
+        action: usize,
+    ) -> Option<Skill> {
+        let slots: Vec<usize> = [top].into_iter().chain(conditions.iter().map(|c| c.0)).chain([action]).collect();
         // A goal is decided on as desired, an open subgoal as not yet holding.
         let goal_value = usize::from(self.vars[top].schema.role == PredicateRole::Goal);
-        let values: Vec<usize> = [goal_value]
-            .into_iter()
-            .chain(conditions.iter().map(|&v| self.vars[v].evidence.expect("observed")))
-            .chain([1])
-            .collect();
+        let values: Vec<usize> = [goal_value].into_iter().chain(conditions.iter().map(|c| c.1)).chain([1]).collect();
         // A variablized rule also tests the root goal it served, desired: grounded over every
         // constant, it must fire only for the instance whose goal is on the stack.
         let (general_slots, general_values) = if root == top {
