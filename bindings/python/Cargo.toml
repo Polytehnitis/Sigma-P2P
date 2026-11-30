@@ -1,0 +1,18 @@
+[package]
+name = "sigma-python"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Python bindings for the Sigma engine (sigma-core)"
+publish = false
+
+[lib]
+name = "sigma"
+crate-type = ["cdylib"]
+
+[dependencies]
+sigma-core = { path = "../../crates/sigma-core" }
+pyo3 = { version = "0.25", features = ["extension-module", "abi3-py39"] }
+
+# Built on its own (with maturin), not as part of the main workspace.
+[workspace]

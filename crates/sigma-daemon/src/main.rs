@@ -85,6 +85,11 @@ struct Args {
     /// Soar-Lean-Agents and Rosie Soar agents).
     #[arg(long)]
     no_starting_knowledge: bool,
+    /// Open an interactive console on the restored engine (run cycles, watch, inspect working
+    /// memory, goals and candidates, explain choices; `help` lists the commands). Memories are
+    /// saved on `quit`. The node does not join the swarm while the console is open.
+    #[arg(long)]
+    console: bool,
     /// Run a Telegram bot to tell Sigma facts and ask it questions from a chat, as AD-CASPAR's.
     /// FILE holds the bot token from @BotFather (or set SIGMA_TELEGRAM_TOKEN instead).
     #[arg(long, value_name = "FILE")]
@@ -305,6 +310,24 @@ async fn main() -> Result<()> {
         if args.trace_messages {
             print_trace(&engine.trace_messages());
         }
+        return Ok(());
+    }
+    if args.console {
+        use std::io::{BufRead, Write};
+        let mut console = sigma_core::console::Console::new();
+        println!("Sigma console. Type `help` for commands, `quit` to save and leave.");
+        let stdin = std::io::stdin();
+        loop {
+            print!("sigma> ");
+            std::io::stdout().flush()?;
+            let mut line = String::new();
+            if stdin.lock().read_line(&mut line)? == 0 || matches!(line.trim(), "quit" | "exit" | "q") {
+                break;
+            }
+            print!("{}", console.execute(&mut engine, &line));
+        }
+        store.save_memories(&engine).map_err(|e| anyhow!(e))?;
+        store.save_goal_stack(&engine.goal_stack).map_err(|e| anyhow!(e))?;
         return Ok(());
     }
     let graph: SharedGraph = Arc::new(std::sync::Mutex::new(snapshot_json(&engine, args.show_internal)));
