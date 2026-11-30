@@ -176,10 +176,15 @@ impl FactorStore {
         let models = postcard::to_allocvec(&engine.models)?;
         self.write(|tx| {
             let (mut episodic, mut semantic) = read_memories(tx)?;
+            // The engine's capacity is this device's setting; it is stored with the memories,
+            // so syncs that merge into them keep it.
+            episodic.set_capacity(engine.episodic.capacity());
             episodic.merge(&engine.episodic);
             semantic.merge(&engine.semantic);
             write_memories(tx, &episodic, &semantic)?;
             tx.open_table(MEMORIES)?.insert("models", models.as_slice())?;
+            // Activation of knowledge identifiers stays on this device.
+            tx.open_table(MEMORIES)?.insert("activation", postcard::to_allocvec(&engine.activation)?.as_slice())?;
             for action in engine.models.actions() {
                 let bytes = postcard::to_allocvec(&engine.models.action_model(&action))?;
                 stamp(tx, &keys::model(&action), Some(bytes))?;
@@ -232,6 +237,41 @@ impl FactorStore {
         Ok(key)
     }
 
+    /// Keeps a fact stored in (`present`) or removed from knowledge base `kb` with
+    /// [`SigmaEngine::store_fact`] / [`SigmaEngine::remove_fact`]. Facts are registers, so they
+    /// reach the user's paired devices and no one else.
+    pub fn save_fact(&self, kb: &str, node: &str, attribute: &str, value: &str, present: bool) -> StoreResult<()> {
+        let bytes = postcard::to_allocvec(&(kb, node, attribute, value))?;
+        self.write(|tx| stamp(tx, &keys::fact(kb, node, attribute, value), present.then_some(bytes)))
+    }
+
+    /// Every stored fact (this device's and those synced from paired devices), as
+    /// `(kb, node, attribute, value)`. Malformed entries are skipped.
+    pub fn load_facts(&self) -> StoreResult<Vec<(String, String, String, String)>> {
+        let state = self.export_sync_state()?;
+        let mut out = Vec::new();
+        for (key, register) in state.registers.range(keys::FACT.to_string()..) {
+            if !key.starts_with(keys::FACT) {
+                break;
+            }
+            let Some(fact) = register.value.as_deref().and_then(|v| postcard::from_bytes(v).ok()) else { continue };
+            out.push(fact);
+        }
+        Ok(out)
+    }
+
+    /// Adds every stored fact to its installed knowledge base (signed by `author`). Facts for a
+    /// knowledge base that is not installed are kept for later. Returns how many were added.
+    pub fn restore_facts(&self, engine: &mut SigmaEngine, author: &crate::NodeIdentity) -> StoreResult<usize> {
+        let mut added = 0;
+        for (kb, node, attribute, value) in self.load_facts()? {
+            if engine.store_fact(&kb, &node, &attribute, &value, author).unwrap_or(false) {
+                added += 1;
+            }
+        }
+        Ok(added)
+    }
+
     /// Every taught phrase, this device's and those synced from paired devices. Malformed or
     /// oversized entries are skipped.
     pub fn load_phrases(&self) -> StoreResult<language::PhraseBook> {
@@ -247,6 +287,77 @@ impl FactorStore {
             }
         }
         Ok(book)
+    }
+
+    /// Keeps a sentence the user told Sigma (see [`crate::told`]). It is a register, so it
+    /// reaches the user's paired devices and nowhere else.
+    pub fn save_told(&self, sentence: &str) -> StoreResult<()> {
+        self.save_sentence(&keys::told(sentence), sentence, crate::told::MAX_SENTENCE)
+    }
+
+    /// Forgets a told sentence, on all of the user's paired devices. Returns whether it was
+    /// kept.
+    pub fn delete_told(&self, sentence: &str) -> StoreResult<bool> {
+        self.delete_sentence(&keys::told(sentence))
+    }
+
+    /// Every told sentence, this device's and those synced from paired devices, in the order
+    /// they were told. Malformed or oversized ones are skipped.
+    pub fn load_told(&self) -> StoreResult<Vec<String>> {
+        self.load_sentences(keys::TOLD, crate::told::MAX_SENTENCE, crate::told::MAX_TOLD)
+    }
+
+    /// Keeps a "when X, do Y" routine (see [`crate::routines`]), as its sentence. It is a
+    /// register, so it reaches the user's paired devices and nowhere else.
+    pub fn save_routine(&self, sentence: &str) -> StoreResult<()> {
+        self.save_sentence(&keys::routine(sentence), sentence, crate::routines::MAX_ROUTINE)
+    }
+
+    /// Forgets a routine, on all of the user's paired devices. Returns whether it was kept.
+    pub fn delete_routine(&self, sentence: &str) -> StoreResult<bool> {
+        self.delete_sentence(&keys::routine(sentence))
+    }
+
+    /// Every routine sentence, this device's and those synced from paired devices, oldest
+    /// first.
+    pub fn load_routines(&self) -> StoreResult<Vec<String>> {
+        self.load_sentences(keys::ROUTINE, crate::routines::MAX_ROUTINE, crate::routines::MAX_ROUTINES)
+    }
+
+    fn save_sentence(&self, key: &str, sentence: &str, max: usize) -> StoreResult<()> {
+        let sentence = sentence.trim();
+        if sentence.is_empty() || sentence.chars().count() > max {
+            return Err("sentence is empty or too long".into());
+        }
+        let value = postcard::to_allocvec(&sentence.to_string())?;
+        self.write(|tx| stamp(tx, key, Some(value)))
+    }
+
+    fn delete_sentence(&self, key: &str) -> StoreResult<bool> {
+        let state = self.export_sync_state()?;
+        if state.registers.get(key).is_none_or(|r| r.value.is_none()) {
+            return Ok(false);
+        }
+        self.write(|tx| stamp(tx, key, None))?;
+        Ok(true)
+    }
+
+    /// Sentences kept under `prefix` (keyed by their normalized text), oldest first.
+    fn load_sentences(&self, prefix: &str, max_len: usize, max: usize) -> StoreResult<Vec<String>> {
+        let state = self.export_sync_state()?;
+        let mut out: Vec<(u64, String)> = Vec::new();
+        for (key, register) in state.registers.range(prefix.to_string()..) {
+            let Some(normalized) = key.strip_prefix(prefix) else { break };
+            let sentence = register.value.as_deref().and_then(|v| postcard::from_bytes::<String>(v).ok());
+            if let Some(s) = sentence {
+                if s.chars().count() <= max_len && crate::language::normalize(&s) == normalized {
+                    out.push((register.stamp.clock, s));
+                }
+            }
+        }
+        out.sort();
+        out.truncate(max);
+        Ok(out.into_iter().map(|(_, s)| s).collect())
     }
 
     /// Keeps an imported ontology (see [`crate::owl`]), replacing one of the same name. It is a
@@ -361,6 +472,9 @@ impl FactorStore {
     /// (re)compiled, e.g. to offer them to the swarm.
     pub fn refresh_engine(&self, engine: &mut SigmaEngine, report: &SyncReport) -> StoreResult<Vec<Skill>> {
         let mut compiled = Vec::new();
+        // A paired device told (or forgot) something: everything told is read again, in order.
+        let mut told = false;
+        let mut routines = false;
         for key in &report.changed {
             if let Some(name) = key.strip_prefix(keys::SKILL) {
                 match self.load_skill(name)? {
@@ -391,6 +505,10 @@ impl FactorStore {
                     }
                     None => _ = engine.remove_ontology(name),
                 }
+            } else if key.starts_with(keys::TOLD) {
+                told = true;
+            } else if key.starts_with(keys::ROUTINE) {
+                routines = true;
             } else if key == keys::GOALS {
                 engine.goal_stack = self.load_goal_stack()?;
             } else if key == keys::PREFERENCES {
@@ -427,6 +545,12 @@ impl FactorStore {
             engine.episodic.merge(&episodic);
             engine.semantic.merge(&semantic);
         }
+        if told {
+            engine.load_told(&self.load_told()?);
+        }
+        if routines {
+            engine.load_routines(&self.load_routines()?, &self.load_phrases()?);
+        }
         Ok(compiled)
     }
 
@@ -441,10 +565,15 @@ impl FactorStore {
         let mut restored = Vec::new();
         let memories = tx.open_table(MEMORIES)?;
         if let Some(g) = memories.get("episodic")? {
+            let capacity = stored_capacity(&memories)?.unwrap_or(engine.episodic.capacity());
             engine.episodic = postcard::from_bytes(g.value())?;
+            engine.episodic.set_capacity(capacity);
         }
         if let Some(g) = memories.get("semantic")? {
             engine.semantic = postcard::from_bytes(g.value())?;
+        }
+        if let Some(a) = memories.get("activation")?.and_then(|g| postcard::from_bytes(g.value()).ok()) {
+            engine.activation = a;
         }
         if let Some(g) = memories.get("models")? {
             engine.models = LearnedModels::decode(g.value())?;
@@ -560,15 +689,25 @@ fn paired(state: &SyncState) -> impl Iterator<Item = [u8; 32]> + '_ {
         .filter_map(|(k, _)| k.strip_prefix(keys::DEVICE).and_then(|hex| crypto::pubkey_from_hex(hex).ok()))
 }
 
+/// The episodic capacity this device keeps, if one was saved (see [`EpisodicMemory::set_capacity`]).
+fn stored_capacity(t: &impl ReadableTable<&'static str, &'static [u8]>) -> StoreResult<Option<usize>> {
+    Ok(t.get("episodic-capacity")?.map(|g| postcard::from_bytes::<u64>(g.value())).transpose()?.map(|n| n as usize))
+}
+
 fn read_memories(tx: &WriteTransaction) -> StoreResult<(EpisodicMemory, SemanticMemory)> {
     let t = tx.open_table(MEMORIES)?;
-    let episodic = t.get("episodic")?.map(|g| postcard::from_bytes(g.value())).transpose()?;
+    let mut episodic: EpisodicMemory =
+        t.get("episodic")?.map(|g| postcard::from_bytes(g.value())).transpose()?.unwrap_or_default();
+    if let Some(n) = stored_capacity(&t)? {
+        episodic.set_capacity(n);
+    }
     let semantic = t.get("semantic")?.map(|g| postcard::from_bytes(g.value())).transpose()?;
-    Ok((episodic.unwrap_or_default(), semantic.unwrap_or_default()))
+    Ok((episodic, semantic.unwrap_or_default()))
 }
 
 fn write_memories(tx: &WriteTransaction, episodic: &EpisodicMemory, semantic: &SemanticMemory) -> StoreResult<()> {
     let mut t = tx.open_table(MEMORIES)?;
+    t.insert("episodic-capacity", postcard::to_allocvec(&(episodic.capacity() as u64))?.as_slice())?;
     t.insert("episodic", postcard::to_allocvec(episodic)?.as_slice())?;
     t.insert("semantic", postcard::to_allocvec(semantic)?.as_slice())?;
     Ok(())

@@ -5,7 +5,7 @@ use anyhow::{anyhow, Context, Result};
 use sigma_backup::BackupPlan;
 use sigma_core::substate::offered_to_peers;
 use sigma_core::{
-    crypto, desktop, files, language, ActionManifest, ActionSpec, ConfirmationGate, DesktopAction,
+    crypto, desktop, files, language, routines, ActionManifest, ActionSpec, ConfirmationGate, DesktopAction,
     Emotion as CoreEmotion, FactorStore, ImpasseKind, NodeIdentity, PredicateRole, PredicateSchema, SigmaEngine,
     SkillPackage, QUARANTINE,
 };
@@ -164,6 +164,9 @@ pub struct CognitiveStep {
     pub desktop_events: Vec<DesktopEvent>,
     /// Desktop control after this step (the failsafe may have stopped it).
     pub desktop: DesktopStatus,
+    /// Routines ("when X, do Y") that fired on this step's observations, as they were said.
+    /// Their goals were pushed.
+    pub routines_fired: Vec<String>,
 }
 
 /// One desktop or file action the actuator performed or refused.
@@ -240,6 +243,8 @@ pub fn init_agent(storage_dir: String, swarm_passphrase: String, bootstrap_peers
     // OWL ontologies the user imported here or on a paired device; one that no longer
     // installs is skipped rather than stopping the agent.
     let _ = store.install_ontologies(&mut engine).map_err(err)?;
+    // What the user told Sigma in plain English, here or on a paired device (sigma_core::told).
+    let _ = engine.load_told(&store.load_told().map_err(err)?);
     // Sigma's first skill: back up the user's files to reach GoalBackup (see sigma_core::files).
     // Saved like a taught skill, so what it learns persists and follows the user's devices.
     if engine.export_skill(files::BACKUP_SKILL).is_none() {
@@ -270,6 +275,8 @@ pub fn init_agent(storage_dir: String, swarm_passphrase: String, bootstrap_peers
     });
     // Changes synced from the user's other devices go straight into the live engine.
     let phrases = Arc::new(Mutex::new(store.load_phrases().map_err(err)?));
+    // "When X, do Y" routines, read against the predicates the restored skills brought.
+    let _ = engine.lock().unwrap().load_routines(&store.load_routines().map_err(err)?, &phrases.lock().unwrap());
     let (e, n, s, p) = (engine.clone(), node.clone(), store.clone(), phrases.clone());
     rt.spawn(async move {
         while let Some(report) = synced.recv().await {
@@ -328,8 +335,11 @@ pub fn run_cognitive_step(evidence: Vec<Evidence>, active_goals: Vec<String>) ->
         }
         None => Vec::new(),
     };
+    let mut routines_fired = Vec::new();
     let out = {
         let mut engine = a.engine.lock().unwrap();
+        let mut observed: Vec<(String, usize)> = seen.iter().map(|(p, v)| (p.clone(), *v)).collect();
+        observed.extend(evidence.iter().map(|e| (e.predicate.clone(), e.value as usize)));
         for (predicate, value) in seen {
             let p = PredicateSchema::binary(&predicate, PredicateRole::Context);
             if engine.register_predicate(&p).is_ok() {
@@ -344,6 +354,11 @@ pub fn run_cognitive_step(evidence: Vec<Evidence>, active_goals: Vec<String>) ->
             }
             engine.set_evidence(&ev.predicate, ev.value as usize).map_err(err)?;
         }
+        // Routines whose condition just became true push their goals.
+        let fired = engine.fire_routines(&observed);
+        routines_fired.extend(fired.iter().map(|r| r.sentence.clone()));
+        let mut active_goals = active_goals;
+        active_goals.extend(fired.into_iter().flat_map(|r| r.then));
         for goal in active_goals.iter().filter(|g| !g.trim().is_empty()) {
             // Asked again for a goal Sigma achieved itself (another backup): it is open again.
             if a.achieved.lock().unwrap().remove(goal.trim()) {
@@ -408,6 +423,7 @@ pub fn run_cognitive_step(evidence: Vec<Evidence>, active_goals: Vec<String>) ->
         undo_stack,
         desktop_events,
         desktop: status(a),
+        routines_fired,
     })
 }
 
@@ -914,6 +930,136 @@ pub fn answer_question(text: String) -> Result<Option<String>> {
     let a = agent()?;
     let answer = a.engine.lock().unwrap().answer_text(&text);
     Ok(answer)
+}
+
+/// Reads what the user said as a fact or a rule to remember ("Cuba is a hostile nation.",
+/// "When an American sells weapons to a hostile nation, that American is a criminal."), or
+/// as a request to forget one ("forget that Cuba is a hostile nation"). Returns Sigma's reply,
+/// or None when it is not a statement (a command or a request is left to the caller). What
+/// is remembered is kept, and reaches the user's paired devices.
+pub fn tell_sigma(text: String) -> Result<Option<String>> {
+    let a = agent()?;
+    let trimmed = text.trim();
+    let forget = trimmed.get(..12).filter(|p| p.eq_ignore_ascii_case("forget that "));
+    if forget.is_some() {
+        let original = &trimmed[12..];
+        let stored = a.store.delete_told(original).map_err(err)? | a.store.delete_routine(original).map_err(err)?;
+        let known = {
+            let mut engine = a.engine.lock().unwrap();
+            engine.forget_told(original) | engine.remove_routine(original)
+        };
+        return Ok(Some(if stored || known {
+            "OK, I forgot that.".to_string()
+        } else {
+            "You never told me that.".to_string()
+        }));
+    }
+    Ok(match tell_one(a, &text)? {
+        Told::Routine(reply) | Told::Fact(reply) => Some(reply),
+        Told::Not(why) => why,
+    })
+}
+
+/// What telling one sentence did.
+enum Told {
+    Routine(String),
+    Fact(String),
+    /// Not a statement; the reason when it was said like a routine.
+    Not(Option<String>),
+}
+
+fn tell_one(a: &Agent, text: &str) -> Result<Told> {
+    // "When the NAS is mounted, back up my files": a routine, if its parts are the agent's
+    // own predicates and goals (sigma_core::routines); otherwise maybe a rule to remember.
+    let routine = {
+        let engine = a.engine.lock().unwrap();
+        let predicates: Vec<PredicateSchema> =
+            engine.variables().iter().map(|v| v.schema.clone()).filter(|p| !p.name.starts_with('@')).collect();
+        routines::parse_routine(text, &predicates, &a.phrases.lock().unwrap())
+    };
+    if let Ok(r) = routine {
+        a.store.save_routine(&r.sentence).map_err(err)?;
+        let reply = routines::describe(&r);
+        a.engine.lock().unwrap().add_routine(r).map_err(err)?;
+        return Ok(Told::Routine(reply));
+    }
+    let mut engine = a.engine.lock().unwrap();
+    let reply = match engine.tell(text) {
+        Ok(reply) => reply,
+        // Said like a routine, but a part of it is not understood: say which.
+        Err(_) => return Ok(Told::Not(routine.err().filter(|e| e.starts_with("I don't know")))),
+    };
+    let sentence = engine.told().entries().last().map(|e| e.sentence.clone()).unwrap_or_default();
+    drop(engine);
+    if let Err(e) = a.store.save_told(&sentence) {
+        a.engine.lock().unwrap().forget_told(&sentence);
+        return Err(err(e));
+    }
+    Ok(Told::Fact(reply))
+}
+
+/// What reading a text file of sentences did.
+pub struct TellFileReport {
+    /// Facts and rules remembered.
+    pub told: u32,
+    /// Routines kept.
+    pub routines: u32,
+    /// Sentences not understood.
+    pub failed: Vec<String>,
+}
+
+/// Reads a text file of facts, rules and routines, one per line or several per line (as
+/// AD-CASPAR's `feed()` of `kbs/west25.txt`). Lines starting with "#" are comments.
+pub fn tell_file(contents: Vec<u8>) -> Result<TellFileReport> {
+    let a = agent()?;
+    let text = String::from_utf8_lossy(&contents);
+    let mut report = TellFileReport { told: 0, routines: 0, failed: Vec::new() };
+    for sentence in sigma_core::told::split_sentences(&text) {
+        match tell_one(a, &sentence)? {
+            Told::Routine(_) => report.routines += 1,
+            Told::Fact(_) => report.told += 1,
+            Told::Not(_) => report.failed.push(sentence),
+        }
+    }
+    Ok(report)
+}
+
+/// Everything told and what follows from it, as a spreadsheet (CSV): each sentence with its
+/// logic, then each derived fact with the rule it came from.
+pub fn export_told() -> Result<String> {
+    let a = agent()?;
+    let engine = a.engine.lock().unwrap();
+    Ok(engine.told().to_csv())
+}
+
+/// The "when X, do Y" routines, as they were said, oldest first.
+pub fn routine_sentences() -> Result<Vec<String>> {
+    let a = agent()?;
+    let engine = a.engine.lock().unwrap();
+    Ok(engine.routines().iter().map(|r| r.sentence.clone()).collect())
+}
+
+/// Forgets a routine, on all of the user's paired devices. False if there was none.
+pub fn forget_routine(sentence: String) -> Result<bool> {
+    let a = agent()?;
+    let stored = a.store.delete_routine(&sentence).map_err(err)?;
+    let known = a.engine.lock().unwrap().remove_routine(&sentence);
+    Ok(stored || known)
+}
+
+/// Everything the user told Sigma, oldest first.
+pub fn told_sentences() -> Result<Vec<String>> {
+    let a = agent()?;
+    let engine = a.engine.lock().unwrap();
+    Ok(engine.told().entries().iter().map(|e| e.sentence.clone()).collect())
+}
+
+/// Forgets a told sentence, on all of the user's paired devices. False if it was not told.
+pub fn forget_told(sentence: String) -> Result<bool> {
+    let a = agent()?;
+    let stored = a.store.delete_told(&sentence).map_err(err)?;
+    let known = a.engine.lock().unwrap().forget_told(&sentence);
+    Ok(stored || known)
 }
 
 /// An imported OWL ontology.

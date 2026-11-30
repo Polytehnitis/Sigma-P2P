@@ -2,11 +2,13 @@
 //! skill store, seeds verified skills to the swarm and persists new ones 24/7. It also
 //! keeps memories, reputations and learned weights in sync with the user's paired devices.
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use clap::Parser;
 use sigma_core::{crypto, ActionManifest, ActionSpec, FactorStore, SigmaEngine};
 use sigma_net::{EndpointId, SkillMeshNode};
 use std::{path::PathBuf, sync::Arc};
+
+mod telegram;
 
 #[derive(Parser)]
 #[command(version, about = "Headless Sigma skill-mesh node")]
@@ -70,10 +72,35 @@ struct Args {
     /// Forget an imported ontology, on all your devices (repeatable; see the names at startup).
     #[arg(long, value_name = "NAME")]
     forget_ontology: Vec<String>,
+    /// Tell Sigma the facts, rules and routines in a text file, one per line or several per
+    /// line (as AD-CASPAR's `feed()`). They are kept and reach your paired devices
+    /// (repeatable).
+    #[arg(long, value_name = "FILE")]
+    tell_file: Vec<PathBuf>,
+    /// Write everything told, and what follows from it, to FILE as a spreadsheet (CSV) and
+    /// exit.
+    #[arg(long, value_name = "FILE")]
+    export_told: Option<PathBuf>,
     /// Start without the built-in knowledge (facts of the smem-question-answering,
     /// Soar-Lean-Agents and Rosie Soar agents).
     #[arg(long)]
     no_starting_knowledge: bool,
+    /// Open an interactive console on the restored engine (run cycles, watch, inspect working
+    /// memory, goals and candidates, explain choices; `help` lists the commands). Memories are
+    /// saved on `quit`. The node does not join the swarm while the console is open.
+    #[arg(long)]
+    console: bool,
+    /// Run a Telegram bot to tell Sigma facts and ask it questions from a chat, as AD-CASPAR's.
+    /// FILE holds the bot token from @BotFather (or set SIGMA_TELEGRAM_TOKEN instead).
+    #[arg(long, value_name = "FILE")]
+    telegram_token_file: Option<PathBuf>,
+    /// A Telegram chat id the bot answers (repeatable). Other chats are told their id.
+    #[arg(long = "telegram-chat", value_name = "ID", allow_negative_numbers = true)]
+    telegram_chats: Vec<i64>,
+    /// Episodes this device keeps (default 1024). An always-on NAS can keep the whole history
+    /// (up to 1048576) while phones keep the newest; the setting is saved with the memories.
+    #[arg(long, value_name = "N")]
+    episodic_capacity: Option<usize>,
 }
 
 /// The latest graph snapshot, as JSON, shared with the viewer's server thread.
@@ -215,6 +242,11 @@ async fn main() -> Result<()> {
 
     let mut engine = SigmaEngine::new();
     let restored = store.restore_engine(&mut engine).map_err(|e| anyhow!(e))?;
+    if let Some(n) = args.episodic_capacity {
+        engine.episodic.set_capacity(n);
+        store.save_memories(&engine).map_err(|e| anyhow!(e))?;
+        println!("Episodic capacity:   {}", engine.episodic.capacity());
+    }
     if !args.no_starting_knowledge {
         // Built in, signed by this node at every start: never stored, synced or offered.
         engine.install_starting_knowledge(&identity).map_err(|e| anyhow!("starting knowledge: {e}"))?;
@@ -222,6 +254,34 @@ async fn main() -> Result<()> {
     // Imported by the user (here or on a paired device), signed by this node at every start.
     for (name, e) in store.install_ontologies(&mut engine).map_err(|e| anyhow!(e))? {
         eprintln!("skipping ontology {name}: {e}");
+    }
+    // Told in plain English (here or on a paired device; see sigma_core::told).
+    for (sentence, e) in engine.load_told(&store.load_told().map_err(|e| anyhow!(e))?) {
+        eprintln!("skipping told sentence \"{sentence}\": {e}");
+    }
+    for path in &args.tell_file {
+        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let (mut told, mut failed) = (0, 0);
+        for sentence in sigma_core::told::split_sentences(&text) {
+            match engine.tell(&sentence) {
+                Ok(_) => {
+                    let kept = engine.told().entries().last().map(|e| e.sentence.clone()).unwrap_or_default();
+                    store.save_told(&kept).map_err(|e| anyhow!(e))?;
+                    told += 1;
+                }
+                Err(e) => {
+                    failed += 1;
+                    eprintln!("not understood: \"{sentence}\": {e}");
+                }
+            }
+        }
+        println!("Told from {}: {told} sentence(s), {failed} not understood", path.display());
+    }
+    println!("Told sentences:      {}", engine.told().entries().len());
+    if let Some(path) = &args.export_told {
+        std::fs::write(path, engine.told().to_csv())?;
+        println!("Wrote {} told sentence(s) to {}", engine.told().entries().len(), path.display());
+        return Ok(());
     }
     let ontologies = engine.ontologies();
     println!("Ontologies:          {}", ontologies.len());
@@ -252,6 +312,24 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
+    if args.console {
+        use std::io::{BufRead, Write};
+        let mut console = sigma_core::console::Console::new();
+        println!("Sigma console. Type `help` for commands, `quit` to save and leave.");
+        let stdin = std::io::stdin();
+        loop {
+            print!("sigma> ");
+            std::io::stdout().flush()?;
+            let mut line = String::new();
+            if stdin.lock().read_line(&mut line)? == 0 || matches!(line.trim(), "quit" | "exit" | "q") {
+                break;
+            }
+            print!("{}", console.execute(&mut engine, &line));
+        }
+        store.save_memories(&engine).map_err(|e| anyhow!(e))?;
+        store.save_goal_stack(&engine.goal_stack).map_err(|e| anyhow!(e))?;
+        return Ok(());
+    }
     let graph: SharedGraph = Arc::new(std::sync::Mutex::new(snapshot_json(&engine, args.show_internal)));
     if let Some(addr) = args.serve_graph {
         serve_graph(addr, graph.clone())?;
@@ -263,6 +341,16 @@ async fn main() -> Result<()> {
             }
         }
     };
+    let token = match &args.telegram_token_file {
+        Some(path) => Some(std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?),
+        None => std::env::var("SIGMA_TELEGRAM_TOKEN").ok().filter(|t| !t.trim().is_empty()),
+    };
+    let bot = token.map(|t| telegram::Bot::new(&t, args.telegram_chats.iter().copied())).transpose()?;
+    let (_no_bot, mut messages) = tokio::sync::mpsc::channel::<telegram::Incoming>(1);
+    if let Some(bot) = &bot {
+        println!("Telegram bot:        @{} ({} allowed chat(s))", bot.username().await?, args.telegram_chats.len());
+        messages = bot.spawn_poller();
+    }
     let mut node = SkillMeshNode::spawn(&args.swarm, args.bootstrap_peers, store.clone()).await?;
     // Ground chunks describe the user's own situations: they stay on the user's devices.
     for skill in restored.iter().filter(|s| sigma_core::substate::offered_to_peers(s)).cloned() {
@@ -310,6 +398,20 @@ async fn main() -> Result<()> {
                 refresh(&engine);
                 let from = &crypto::to_hex(&report.from)[..12];
                 println!("synced {} change(s) from device {from}", report.changed.len() + report.memories_changed as usize);
+            }
+            Some(message) = messages.recv() => {
+                let Some(bot) = bot.clone() else { continue };
+                let text = if bot.allows(message.chat) {
+                    telegram::reply(&mut engine, &store, &message.text)
+                } else {
+                    println!("Telegram chat {} is not allowed (--telegram-chat {0} allows it)", message.chat);
+                    telegram::not_allowed(message.chat)
+                };
+                tokio::spawn(async move {
+                    if let Err(e) = bot.send(message.chat, &text).await {
+                        eprintln!("{e}");
+                    }
+                });
             }
         }
     }

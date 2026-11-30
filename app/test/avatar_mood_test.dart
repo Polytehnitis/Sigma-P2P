@@ -35,6 +35,7 @@ CognitiveStep step({
     control: false,
     perception: false,
   ),
+  routinesFired: const [],
 );
 
 void main() {
@@ -210,6 +211,8 @@ void main() {
     expect(humanize('GoalBackup'), 'backup');
     expect(humanize('SubgoalMountNAS'), 'mount nas');
     expect(humanize('Does(bob,ActionWave)'), 'wave');
+    expect(humanize('Backup(usb)'), 'backup usb');
+    expect(humanize('TurnOff(light,kitchen)'), 'turn off light, kitchen');
     expect(humanize('files.backup'), 'back up your files');
     expect(humanize('water_plants'), 'water plants');
     expect(humanize('Goal'), 'Goal');

@@ -45,6 +45,14 @@ class FakeActions implements VoiceActions {
     calls.add('ask $question');
     return answers[question];
   }
+
+  /// What telling would reply, by sentence (null: not a statement).
+  final told = <String, String>{};
+  @override
+  Future<String?> tell(String sentence) async {
+    calls.add('tell $sentence');
+    return told[sentence];
+  }
 }
 
 SpokenIntent intent(IntentKind kind, {String? predicate, int value = 0}) =>
@@ -146,8 +154,9 @@ void main() {
     expect(r.text, 'Did you mean…?');
     expect(r.suggestions, [alt]);
     expect(describeIntent(alt), 'backup');
-    // "something" is not a question, so the knowledge was not asked; nothing was done.
-    expect(actions.calls, isEmpty);
+    // "something" is not a question, so the knowledge was not asked, and it was not a
+    // statement to remember either; nothing was done.
+    expect(actions.calls, ['tell something']);
     final empty = await voice.handle(heard(null, text: ''));
     expect(empty.text, "I didn't catch that.");
   });
@@ -234,7 +243,75 @@ void main() {
         said: 'clean the desk',
       );
       expect(r.text, 'OK, I will tidy desk.');
-      expect(actions.calls, ['goal GoalTidyDesk']);
+      expect(actions.calls, ['tell clean the desk', 'goal GoalTidyDesk']);
+    });
+
+    test('a statement is remembered, not guessed at', () async {
+      actions.told['Cuba is a hostile nation.'] =
+          'Got it: Cuba is a hostile nation.';
+      final r = await voice.handle(
+        heard(
+          intent(IntentKind.observe, predicate: 'Hostile', value: 1),
+          route: InterpretationRoute.inference,
+          text: 'cuba is a hostile nation',
+        ),
+        said: 'Cuba is a hostile nation.',
+      );
+      expect(r.text, 'Got it: Cuba is a hostile nation.');
+      expect(actions.calls, ['tell Cuba is a hostile nation.']);
+    });
+
+    test('a routine or a dated statement is told, not asked', () async {
+      actions.told['When the NAS is mounted, back up my files.'] = 'OK.';
+      final r = await voice.handle(
+        heard(null, text: 'when the nas is mounted back up my files'),
+        said: 'When the NAS is mounted, back up my files.',
+      );
+      expect(r.text, 'OK.');
+      expect(actions.calls, [
+        'tell When the NAS is mounted, back up my files.',
+      ]);
+      actions.calls.clear();
+      // Not a statement after all: then it is asked.
+      actions.answers['What is 47 plus 38.'] = '85.';
+      final a = await voice.handle(
+        heard(null, text: 'what is 47 plus 38'),
+        said: 'What is 47 plus 38.',
+      );
+      expect(a.text, '85.');
+      expect(actions.calls, [
+        'tell What is 47 plus 38.',
+        'ask What is 47 plus 38.',
+      ]);
+      expect(
+        looksLikeStatement('When the door opens, water the plants'),
+        isTrue,
+      );
+      expect(looksLikeStatement('When did Obama become president?'), isFalse);
+      expect(looksLikeStatement('when is the meeting'), isFalse);
+    });
+
+    test('a question about it is asked, not told', () async {
+      actions.answers['Is Cuba hostile?'] = 'Yes.';
+      final r = await voice.handle(
+        heard(null, text: 'is cuba hostile'),
+        said: 'Is Cuba hostile?',
+      );
+      expect(r.text, 'Yes.');
+      expect(actions.calls, ['ask Is Cuba hostile?']);
+    });
+
+    test('a command still comes first', () async {
+      actions.told['the nas is mounted'] = 'Got it.';
+      await voice.handle(
+        heard(
+          intent(IntentKind.observe, predicate: 'SubgoalMountNAS', value: 1),
+          route: InterpretationRoute.fastPath,
+          text: 'the nas is mounted',
+        ),
+        said: 'the nas is mounted',
+      );
+      expect(actions.calls.first, startsWith('observe SubgoalMountNAS=1'));
     });
 
     test('what counts as a question', () {

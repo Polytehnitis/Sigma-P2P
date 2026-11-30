@@ -242,8 +242,17 @@ const _fileActions = {
 String humanize(String predicate) {
   var p = predicate.trim();
   if (_fileActions[p] case final words?) return words;
-  final call = RegExp(r'^\w+\((.*)\)$').firstMatch(p);
-  if (call != null) p = call.group(1)!.split(',').last.trim();
+  final call = RegExp(r'^(\w+)\((.*)\)$').firstMatch(p);
+  if (call != null) {
+    final args = call.group(2)!.split(',').map((a) => a.trim()).toList();
+    // `Does(bob,ActionWave)` is about the action; `TurnOff(light,kitchen)` is a command
+    // with its arguments: "turn off light, kitchen".
+    if (RegExp(r'^[A-Z]').hasMatch(args.last)) {
+      p = args.last;
+    } else {
+      return '${humanize(call.group(1)!)} ${args.map(humanize).join(', ')}';
+    }
+  }
   p = p.replaceFirst(RegExp(r'^(Action|Subgoal|Goal)(?=[A-Z0-9_]|$)'), '');
   final words = p
       .replaceAll(RegExp(r'[_\-]+'), ' ')

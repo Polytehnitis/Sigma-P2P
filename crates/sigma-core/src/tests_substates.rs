@@ -181,6 +181,8 @@ fn two_step_sunny(id: &NodeIdentity, sunny: usize) -> SigmaEngine {
 fn settled_substates_are_chunked_into_signed_rules() {
     let id = NodeIdentity::generate();
     let mut engine = two_step_sunny(&id, 1);
+    // Chunks over the situation (traced chunks are tested in `traced_chunks_test_what_the_result_depends_on`).
+    engine.chunking = crate::substate::Chunking::Situation;
     engine.chunk_author = Some(id.clone());
     assert!(engine.cognitive_cycle().chunk.is_none(), "nothing settled yet");
     let out = engine.cognitive_cycle();
@@ -280,6 +282,7 @@ fn devices(id: &NodeIdentity, goal: &str) -> SigmaEngine {
 fn chunks_are_variablized_and_apply_to_other_constants() {
     let id = NodeIdentity::generate();
     let mut engine = devices(&id, "G(nas)");
+    engine.chunking = crate::substate::Chunking::Situation;
     engine.cognitive_cycle();
     let out = engine.cognitive_cycle();
     assert_eq!(out.selected_action.as_deref(), Some("A(nas)"));
@@ -322,6 +325,67 @@ fn chunks_are_variablized_and_apply_to_other_constants() {
     assert_eq!(cloudy.cognitive_cycle().decision_impasse.map(|d| d.kind), Some(ImpasseKind::None));
     // The same rule learned from another device is the same chunk.
     let mut again = devices(&id, "G(pc)");
+    again.chunking = crate::substate::Chunking::Situation;
     again.cognitive_cycle();
     assert_eq!(again.cognitive_cycle().chunk.map(|c| c.skill_name), Some(chunk.skill_name));
+}
+
+/// G needs Ready. With the power on, A readies it; with it off, B does. Sunny is linked to
+/// Ready but matters to nothing.
+fn powered(id: &NodeIdentity, power: usize, sunny: usize) -> SigmaEngine {
+    let mut engine = SigmaEngine::new();
+    // Rows (Power, Ready), each [act = 0, act = 1].
+    let effect = |on: usize| {
+        let mut t = Vec::new();
+        for p in 0..2 {
+            for r in 0..2 {
+                t.extend([1.0, if p == on && r == 1 { 40.0 } else { 4.0 }]);
+            }
+        }
+        t
+    };
+    for skill in [
+        signed(id, "g-needs-ready", vec![bin("G", Goal), bin("Ready", Subgoal)], vec![1.0, 1.0, 1.0, 10.0]),
+        signed(id, "a-with-power", vec![bin("Power", Context), bin("Ready", Subgoal), bin("A", Action)], effect(1)),
+        signed(id, "b-without", vec![bin("Power", Context), bin("Ready", Subgoal), bin("B", Action)], effect(0)),
+        signed(id, "weather", vec![bin("Ready", Subgoal), bin("Sunny", Context)], vec![1.0; 4]),
+    ] {
+        engine.compile_skill(skill).unwrap();
+    }
+    engine.set_evidence("Power", power).unwrap();
+    engine.set_evidence("Sunny", sunny).unwrap();
+    engine.push_goal("G");
+    engine
+}
+
+#[test]
+fn traced_chunks_test_what_the_result_depends_on() {
+    let id = NodeIdentity::generate();
+    let mut engine = powered(&id, 1, 1);
+    assert_eq!(engine.chunking, crate::substate::Chunking::Traced, "the default");
+    let mut out = engine.cognitive_cycle();
+    for _ in 0..crate::substate::MAX_HORIZON {
+        if out.chunk.is_some() {
+            break;
+        }
+        out = engine.cognitive_cycle();
+    }
+    assert_eq!(out.selected_action.as_deref(), Some("A"));
+    // The substate's choice of A depended on the power being on, not on the weather.
+    assert_eq!(out.substate.as_ref().unwrap().dependencies, ["Power=1"]);
+    let chunk = out.chunk.expect("chunked");
+    let table = chunk.as_v1().expect("a ground chunk");
+    let names: Vec<&str> = table.predicates.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["Ready", "Power", "A"]);
+    let mut signed_chunk = chunk.clone();
+    id.sign(&mut signed_chunk);
+    // So it applies whatever the weather (a situation chunk would not)...
+    let mut cloudy = powered(&id, 1, 0);
+    cloudy.compile_skill(signed_chunk.clone()).unwrap();
+    let out = cloudy.cognitive_cycle();
+    assert_eq!((out.selected_action.as_deref(), out.decision_impasse), (Some("A"), None));
+    // ...and not without power, where A is not what the reasoning would choose.
+    let mut dark = powered(&id, 0, 1);
+    dark.compile_skill(signed_chunk).unwrap();
+    assert!(dark.cognitive_cycle().decision_impasse.is_some());
 }

@@ -123,7 +123,8 @@ pub fn normalize(text: &str) -> String {
 }
 
 /// Light suffix stripping, enough to tie "mounted", "mounting" and "mounts" to "mount", then
-/// a few synonyms.
+/// a few synonyms. Other words for the same thing are found in WordNet when matching
+/// (see [`Utterance::match_words`]).
 fn stem(word: &str) -> String {
     let base = strip_suffix(word);
     synonym(&base).map_or(base, String::from)
@@ -324,6 +325,18 @@ pub fn name_words(name: &str) -> Vec<String> {
     words
 }
 
+/// A ground atom's predicate and arguments: `Move(box,kitchen)` -> ("Move", ["box", "kitchen"]).
+/// A name without arguments is its own predicate.
+pub fn split_atom(name: &str) -> (&str, Vec<&str>) {
+    match name.split_once('(') {
+        Some((pred, rest)) if rest.ends_with(')') => {
+            let args = rest[..rest.len() - 1].split(',').map(str::trim).filter(|a| !a.is_empty()).collect();
+            (pred, args)
+        }
+        _ => (name, Vec::new()),
+    }
+}
+
 /// The content words of a predicate name, its role prefix dropped (`GoalBackup` -> ["backup"]).
 fn predicate_words(p: &PredicateSchema) -> Vec<String> {
     content_words(p).iter().map(|w| stem(w)).collect()
@@ -437,6 +450,91 @@ impl Utterance {
         }
     }
 
+    /// How well some word of the utterance, or two neighbouring words ("turn on"), can mean
+    /// the predicate word `w` in WordNet (see [`crate::wordnet::WordNet::same_meaning`]).
+    /// Stopwords alone never match.
+    fn wordnet_match(&self, w: &str) -> f32 {
+        let wn = crate::wordnet::wordnet();
+        let mut candidates: Vec<String> =
+            self.words.iter().filter(|x| !STOPWORDS.contains(&x.as_str())).cloned().collect();
+        candidates.extend(self.words.windows(2).map(|p| format!("{} {}", p[0], p[1])));
+        candidates.iter().map(|c| wn.same_meaning_any(c, w)).fold(0.0, f32::max)
+    }
+
+    /// Where the utterance says `w` best (a word, or two joined), and how well.
+    fn position(&self, w: &str) -> Option<(usize, f32)> {
+        let n = self.words.len();
+        let mut best: Option<(usize, f32)> = None;
+        for (k, word) in self.words.iter().enumerate() {
+            let mut score = similarity(&stem(word), w);
+            if k + 1 < n {
+                score = score.max(similarity(&stem(&format!("{}{}", word, self.words[k + 1])), w));
+            }
+            if score < WORD_MATCH && !STOPWORDS.contains(&word.as_str()) {
+                score = score.max(crate::wordnet::wordnet().same_meaning_any(word, w));
+            }
+            if score >= WORD_MATCH && best.is_none_or(|b| score > b.1) {
+                best = Some((k, score));
+            }
+        }
+        best
+    }
+
+    /// How well a ground atom with arguments is said: its predicate's words (or a phrase
+    /// with the same meaning, "switch off" for `TurnOff`) and each argument ("turn off the
+    /// light in the kitchen" for `TurnOff(light,kitchen)`), arguments in the order the atom
+    /// has them scoring best. With an argument missing it is only a weak reading, so that
+    /// "back up" between `Backup(usb)` and `Backup(nas)` asks which.
+    fn match_atom(&self, p: &PredicateSchema, args: &[&str]) -> (f32, bool) {
+        let (pred, _) = split_atom(&p.name);
+        let schema = PredicateSchema { name: pred.to_string(), domain_size: p.domain_size, role: p.role };
+        let words = predicate_words(&schema);
+        let (mut score, flipped) = self.match_words(&words);
+        if score == 0.0 {
+            // A phrase with the same meaning: "switch off" for "turn off".
+            let phrase = content_words(&schema).join(" ");
+            let wn = crate::wordnet::wordnet();
+            let n = self.words.len();
+            let grams = (0..n).flat_map(|i| (1..=3).filter(move |l| i + l <= n).map(move |l| (i, l)));
+            let best =
+                grams.map(|(i, l)| wn.same_meaning_any(&self.words[i..i + l].join(" "), &phrase)).fold(0.0, f32::max);
+            if best >= 0.8 {
+                score = best;
+            }
+        }
+        if score == 0.0 {
+            return (0.0, false);
+        }
+        let mut positions = Vec::new();
+        let mut total = 0.0;
+        for a in args {
+            let mut best: Option<(usize, f32)> = None;
+            let arg_words: Vec<String> = name_words(a).iter().map(|w| stem(w)).collect();
+            let mut all = true;
+            let mut sum = 0.0;
+            for w in &arg_words {
+                match self.position(w) {
+                    Some((k, s)) => {
+                        sum += s;
+                        best = best.or(Some((k, s)));
+                    }
+                    None => all = false,
+                }
+            }
+            match best {
+                Some((k, _)) if all => {
+                    positions.push(k);
+                    total += sum / arg_words.len().max(1) as f32;
+                }
+                _ => return (0.5 * score, flipped),
+            }
+        }
+        let in_order = positions.windows(2).all(|w| w[0] < w[1]);
+        let mean = total / args.len().max(1) as f32;
+        let order = if in_order { 0.05 } else { -0.1 };
+        ((0.55 * score + 0.45 * mean + order).min(1.0), flipped)
+    }
+
     /// Words that carry meaning (stopwords, negations and cue words dropped).
     fn content(&self) -> Vec<String> {
         self.words
@@ -456,6 +554,8 @@ impl Utterance {
         let mut flipped = false;
         for w in words {
             let direct = self.stems.iter().map(|s| similarity(s, w)).fold(0.0, f32::max);
+            // Another word for the same thing ("switch on" for "power", "duplicate" for "copy").
+            let direct = if direct < WORD_MATCH { direct.max(self.wordnet_match(w)) } else { direct };
             let un = self
                 .stems
                 .iter()
@@ -560,7 +660,9 @@ pub fn interpret(
         }
     }
     for p in targets(predicates) {
-        let (mut score, flipped) = u.match_words(&predicate_words(p));
+        let args = split_atom(&p.name).1;
+        let (mut score, flipped) =
+            if args.is_empty() { u.match_words(&predicate_words(p)) } else { u.match_atom(p, &args) };
         if u.question && p.role != PredicateRole::Goal {
             // Never take a question for a fact; at most offer it as a reading.
             score -= 0.3;
@@ -596,7 +698,9 @@ pub fn interpret(
         });
     if let Some(cu) = &core {
         for p in targets(predicates) {
-            let (mut score, flipped) = cu.match_words(&predicate_words(p));
+            let args = split_atom(&p.name).1;
+            let (mut score, flipped) =
+                if args.is_empty() { cu.match_words(&predicate_words(p)) } else { cu.match_atom(p, &args) };
             // Matching the command's core is stronger evidence than matching anywhere.
             if score > 0.0 {
                 score = (score + CORE_BONUS).min(1.0);
@@ -614,6 +718,18 @@ pub fn interpret(
             }
         }
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    }
+
+    // "Back up" between `Backup(usb)` and `Backup(nas)`: the command is clear but not what it
+    // is about, so ask which rather than guess.
+    if let Some(which) = same_command(&ranked) {
+        return Interpretation {
+            normalized: normalized.clone(),
+            intent: None,
+            confidence: 0.0,
+            route: Route::NoMatch,
+            alternatives: which,
+        };
     }
 
     // Inference: naive Bayes over everything known, blended with the direct matches.
@@ -648,6 +764,31 @@ pub fn interpret(
             alternatives: blended.into_iter().filter(|a| a.1 > 0.05).take(3).collect(),
         },
     }
+}
+
+/// The best direct readings when they are one predicate with different arguments, equally
+/// likely (within 0.05) and none sure enough for the fast path.
+fn same_command(ranked: &[(Intent, f32)]) -> Option<Vec<(Intent, f32)>> {
+    let atom = |i: &Intent| match i {
+        Intent::SetGoal(g) => Some(split_atom(g).0.to_string()),
+        Intent::Observe { predicate, .. } => Some(split_atom(predicate).0.to_string()),
+        _ => None,
+    };
+    let (best, score) = ranked.first()?;
+    let pred = atom(best)?;
+    if *score >= FAST_PATH_SCORE || *score < 0.35 {
+        return None;
+    }
+    let group: Vec<(Intent, f32)> = ranked
+        .iter()
+        .filter(|(i, s)| *s >= score - 0.05 && atom(i).as_deref() == Some(pred.as_str()))
+        .cloned()
+        .collect();
+    let distinct = group
+        .iter()
+        .filter(|(i, _)| matches!(i, Intent::SetGoal(g) | Intent::Observe { predicate: g, .. } if g.contains('(')))
+        .count();
+    (distinct >= 2).then_some(group.into_iter().take(4).collect())
 }
 
 /// Multinomial naive Bayes, intent <- words. Examples are taught phrases (weighted most),

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -15,6 +16,7 @@ import 'voice/speech_input.dart';
 import 'voice/speech_model.dart';
 import 'voice/speech_output.dart';
 import 'voice/voice_commands.dart';
+import 'voice/wake_word.dart';
 
 Future<void> main() async {
   await RustLib.init();
@@ -58,6 +60,12 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
   AgentInfo? _info;
   List<String> _devices = const [];
   List<OntologyInfo> _ontologies = const [];
+
+  /// What the user told Sigma in plain English, oldest first.
+  List<String> _told = const [];
+
+  /// "When X, do Y" routines, oldest first.
+  List<String> _routines = const [];
   CognitiveStep? _step;
   ConfirmationRequest? _pending;
   List<String> _undoStack = const [];
@@ -81,6 +89,14 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
   late final _voice = VoiceCommands(this);
   SpeechModelStore? _speechModel;
   SpeechInput? _speech;
+
+  /// Hands-free: listening all the time on this device, acting on what starts with "Sigma".
+  /// Off at every start.
+  bool _handsFree = false;
+
+  /// The wake word was said alone: the next utterance is for Sigma without it.
+  bool _awake = false;
+  static const _wake = WakeWord();
   bool _listening = false;
   String _heard = '';
 
@@ -112,6 +128,7 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
   void dispose() {
     _heartbeat?.cancel();
     _noteTimer?.cancel();
+    _handsFree = false;
     _speech?.dispose();
     _replyVoice.dispose();
     super.dispose();
@@ -185,6 +202,8 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
     );
     final devices = await pairedDevices();
     final ontologies = await importedOntologies();
+    final told = await toldSentences();
+    final routines = await routineSentences();
     final plan = await backupPlan();
     _backupSources.text = plan.sources.join('\n');
     _backupDestination.text = plan.destination;
@@ -192,6 +211,8 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
       _info = info;
       _devices = devices;
       _ontologies = ontologies;
+      _told = told;
+      _routines = routines;
       _speechModel = SpeechModelStore(Directory('${dir.path}/sigma/speech'));
     });
     // The spoken-replies choice is kept with Sigma's other data.
@@ -287,9 +308,13 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
     final reached = await syncNow();
     final devices = await pairedDevices();
     final ontologies = await importedOntologies();
+    final told = await toldSentences();
+    final routines = await routineSentences();
     setState(() {
       _devices = devices;
       _ontologies = ontologies;
+      _told = told;
+      _routines = routines;
     });
     _toast('Synced with $reached of ${devices.length} device(s)');
   });
@@ -342,6 +367,8 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
       _toast('Could not ${_actionWords(failed.action)}: ${failed.message}');
     } else if (wasOn && !step.desktop.control) {
       _toast('Stopped using your mouse and keyboard');
+    } else if (step.routinesFired.isNotEmpty) {
+      _toast('Routine: ${step.routinesFired.join('; ')}');
     }
   }
 
@@ -580,6 +607,70 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
     }
   }
 
+  /// Turns hands-free listening on or off.
+  Future<void> _toggleHandsFree() async {
+    if (_handsFree) {
+      setState(() => _handsFree = false);
+      await _speech?.stop();
+      return;
+    }
+    final model = _speechModel;
+    if (model == null) return;
+    if (!model.installed && !await _installSpeechModel(model)) return;
+    setState(() {
+      _handsFree = true;
+      _awake = false;
+    });
+    _toast('Listening for "Sigma, …"');
+    unawaited(_handsFreeLoop(model));
+  }
+
+  /// Hears one utterance after another while hands-free is on, and acts on those that start
+  /// with the wake word (or follow it said alone). Nothing else is acted on or kept.
+  Future<void> _handsFreeLoop(SpeechModelStore model) async {
+    final speech = _speech ??= OnDeviceSpeechInput(model);
+    while (mounted && _handsFree) {
+      // Not while Sigma is talking: the microphone would hear it.
+      while (mounted && _replyVoice.speaking.value) {
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+      }
+      if (_listening) {
+        await Future<void>.delayed(const Duration(milliseconds: 300));
+        continue;
+      }
+      try {
+        String heard = '';
+        double confidence = 0;
+        await for (final h in speech.listen()) {
+          if (h.isFinal) {
+            heard = h.text;
+            confidence = h.confidence;
+          }
+        }
+        if (!mounted || !_handsFree || heard.isEmpty) continue;
+        final command = _awake ? heard : _wake.command(heard);
+        if (command == null) continue;
+        if (command.isEmpty) {
+          setState(() => _awake = true);
+          _answer('Yes?');
+          continue;
+        }
+        setState(() {
+          _awake = false;
+          _transcript = command;
+          _transcriptStatus = 'Heard';
+        });
+        await _understand(command, confidence.clamp(0, 0.95).toDouble());
+      } catch (e) {
+        if (mounted) {
+          setState(() => _handsFree = false);
+          _toast('Hands-free stopped: $e');
+        }
+        return;
+      }
+    }
+  }
+
   Future<bool> _installSpeechModel(SpeechModelStore model) async {
     final ok = await showDialog<bool>(
       context: context,
@@ -703,6 +794,67 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
 
   @override
   Future<String?> answer(String question) => answerQuestion(text: question);
+
+  @override
+  Future<String?> tell(String sentence) async {
+    final reply = await tellSigma(text: sentence);
+    if (reply != null) {
+      final told = await toldSentences();
+      final routines = await routineSentences();
+      setState(() {
+        _told = told;
+        _routines = routines;
+      });
+    }
+    return reply;
+  }
+
+  /// Reads a text file of facts, rules and routines (as AD-CASPAR's `feed()`).
+  Future<void> _tellFile() => _guard(() async {
+    final file = await FilePicker.pickFile(
+      dialogTitle: 'Tell Sigma what a text file says',
+    );
+    if (file == null) return;
+    final report = await tellFile(contents: await file.readAsBytes());
+    final told = await toldSentences();
+    final routines = await routineSentences();
+    setState(() {
+      _told = told;
+      _routines = routines;
+    });
+    final failed = report.failed.isEmpty
+        ? ''
+        : ' Not understood: ${report.failed.take(3).map((f) => '"$f"').join(', ')}'
+              '${report.failed.length > 3 ? ' and ${report.failed.length - 3} more' : ''}.';
+    _toast(
+      'Read ${file.name}: ${report.told} fact(s) and rule(s), '
+      '${report.routines} routine(s).$failed',
+    );
+  });
+
+  /// Saves what Sigma was told, and what follows from it, as a spreadsheet (CSV).
+  Future<void> _exportTold() => _guard(() async {
+    final csv = await exportTold();
+    final saved = await FilePicker.saveFile(
+      dialogTitle: 'Export what you told Sigma',
+      fileName: 'sigma-told.csv',
+      bytes: Uint8List.fromList(utf8.encode(csv)),
+      mimeType: 'text/csv',
+    );
+    if (saved != null) _toast('Exported ${_told.length} sentence(s)');
+  });
+
+  Future<void> _forgetRoutine(String sentence) => _guard(() async {
+    await forgetRoutine(sentence: sentence);
+    final routines = await routineSentences();
+    setState(() => _routines = routines);
+  });
+
+  Future<void> _forgetTold(String sentence) => _guard(() async {
+    await forgetTold(sentence: sentence);
+    final told = await toldSentences();
+    setState(() => _told = told);
+  });
 
   @override
   Future<void> feedback(double reward) => provideFeedback(reward: reward);
@@ -1043,6 +1195,58 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
                     icon: const Icon(Icons.delete_outline),
                   ),
                 ),
+              const Text(
+                'You can also tell Sigma facts and rules in plain English, '
+                'typed or spoken: "Cuba is a hostile nation.", "When an '
+                'American sells weapons to a hostile nation, that American is '
+                'a criminal." Then ask "Who is a criminal?". Say "forget '
+                'that …" to take one back.',
+              ),
+              if (_told.isNotEmpty)
+                ExpansionTile(
+                  key: const Key('told'),
+                  tilePadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.record_voice_over),
+                  title: Text('What you told me (${_told.length})'),
+                  children: [
+                    for (final t in _told)
+                      ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(t),
+                        trailing: IconButton(
+                          tooltip: 'Forget',
+                          onPressed: _busy ? null : () => _forgetTold(t),
+                          icon: const Icon(Icons.delete_outline),
+                        ),
+                      ),
+                  ],
+                ),
+              const Text(
+                'Routines: say "When the NAS is mounted, back up my files." '
+                'and Sigma takes on that goal each time it happens. A routine '
+                'only sets goals; actions still wait for your Confirm.',
+              ),
+              if (_routines.isNotEmpty)
+                ExpansionTile(
+                  key: const Key('routines'),
+                  tilePadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.alt_route),
+                  title: Text('Routines (${_routines.length})'),
+                  children: [
+                    for (final r in _routines)
+                      ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(r),
+                        trailing: IconButton(
+                          tooltip: 'Forget',
+                          onPressed: _busy ? null : () => _forgetRoutine(r),
+                          icon: const Icon(Icons.delete_outline),
+                        ),
+                      ),
+                  ],
+                ),
               Wrap(
                 spacing: 8,
                 children: [
@@ -1051,6 +1255,18 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
                     onPressed: _busy ? null : _importOntology,
                     icon: const Icon(Icons.upload_file),
                     label: const Text('Import OWL file'),
+                  ),
+                  OutlinedButton.icon(
+                    key: const Key('tell-file'),
+                    onPressed: _busy ? null : _tellFile,
+                    icon: const Icon(Icons.description),
+                    label: const Text('Tell from a text file'),
+                  ),
+                  OutlinedButton.icon(
+                    key: const Key('export-told'),
+                    onPressed: _busy || _told.isEmpty ? null : _exportTold,
+                    icon: const Icon(Icons.table_view),
+                    label: const Text('Export to spreadsheet'),
                   ),
                 ],
               ),
@@ -1076,10 +1292,30 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
                   ),
                   IconButton.filled(
                     tooltip: _listening ? 'Stop listening' : 'Speak',
-                    onPressed: _modelProgress != null ? null : _listen,
+                    onPressed: _modelProgress != null || _handsFree
+                        ? null
+                        : _listen,
                     icon: Icon(_listening ? Icons.stop : Icons.mic),
                   ),
                 ],
+              ),
+              SwitchListTile(
+                key: const Key('hands-free'),
+                contentPadding: EdgeInsets.zero,
+                secondary: const Icon(Icons.record_voice_over),
+                title: const Text('Hands-free: say "Sigma, …"'),
+                subtitle: Text(
+                  _handsFree
+                      ? (_awake
+                            ? 'Listening for what you want…'
+                            : 'Listening on this device for "Sigma". '
+                                  'Nothing else is acted on or kept.')
+                      : 'Off. The microphone is used only when you tap it.',
+                ),
+                value: _handsFree,
+                onChanged: _modelProgress != null
+                    ? null
+                    : (_) => _toggleHandsFree(),
               ),
               if (_modelProgress case final p?)
                 Column(
