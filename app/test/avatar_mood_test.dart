@@ -35,6 +35,7 @@ CognitiveStep step({
     control: false,
     perception: false,
   ),
+  routinesFired: const [],
 );
 
 void main() {

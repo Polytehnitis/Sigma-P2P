@@ -4,7 +4,7 @@
 //! memories (each with its own join, see [`EpisodicMemory::merge`] and
 //! [`SemanticMemory::merge`]) plus a map of last-writer-wins registers for everything else
 //! (reputations, skills with their learned weights, predicates, the goal stack, taught phrases,
-//! imported ontologies, told sentences and the set of paired devices). Merging is commutative, associative and idempotent, so devices that were
+//! imported ontologies, told sentences, routines and the set of paired devices). Merging is commutative, associative and idempotent, so devices that were
 //! offline converge as soon as any of them meet again, in any order. The transport (paired
 //! devices only, end-to-end encrypted) lives in `sigma-net`.
 
@@ -155,6 +155,13 @@ pub mod keys {
 
     pub fn told(sentence: &str) -> String {
         format!("{TOLD}{}", crate::language::normalize(sentence))
+    }
+
+    /// A "when X, do Y" routine (see [`crate::routines`]), by its normalized sentence.
+    pub const ROUTINE: &str = "routine/";
+
+    pub fn routine(sentence: &str) -> String {
+        format!("{ROUTINE}{}", crate::language::normalize(sentence))
     }
 
     pub fn device(pubkey: &[u8; 32]) -> String {

@@ -61,6 +61,9 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
 
   /// What the user told Sigma in plain English, oldest first.
   List<String> _told = const [];
+
+  /// "When X, do Y" routines, oldest first.
+  List<String> _routines = const [];
   CognitiveStep? _step;
   ConfirmationRequest? _pending;
   List<String> _undoStack = const [];
@@ -189,6 +192,7 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
     final devices = await pairedDevices();
     final ontologies = await importedOntologies();
     final told = await toldSentences();
+    final routines = await routineSentences();
     final plan = await backupPlan();
     _backupSources.text = plan.sources.join('\n');
     _backupDestination.text = plan.destination;
@@ -197,6 +201,7 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
       _devices = devices;
       _ontologies = ontologies;
       _told = told;
+      _routines = routines;
       _speechModel = SpeechModelStore(Directory('${dir.path}/sigma/speech'));
     });
     // The spoken-replies choice is kept with Sigma's other data.
@@ -293,10 +298,12 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
     final devices = await pairedDevices();
     final ontologies = await importedOntologies();
     final told = await toldSentences();
+    final routines = await routineSentences();
     setState(() {
       _devices = devices;
       _ontologies = ontologies;
       _told = told;
+      _routines = routines;
     });
     _toast('Synced with $reached of ${devices.length} device(s)');
   });
@@ -349,6 +356,8 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
       _toast('Could not ${_actionWords(failed.action)}: ${failed.message}');
     } else if (wasOn && !step.desktop.control) {
       _toast('Stopped using your mouse and keyboard');
+    } else if (step.routinesFired.isNotEmpty) {
+      _toast('Routine: ${step.routinesFired.join('; ')}');
     }
   }
 
@@ -716,10 +725,20 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
     final reply = await tellSigma(text: sentence);
     if (reply != null) {
       final told = await toldSentences();
-      setState(() => _told = told);
+      final routines = await routineSentences();
+      setState(() {
+        _told = told;
+        _routines = routines;
+      });
     }
     return reply;
   }
+
+  Future<void> _forgetRoutine(String sentence) => _guard(() async {
+    await forgetRoutine(sentence: sentence);
+    final routines = await routineSentences();
+    setState(() => _routines = routines);
+  });
 
   Future<void> _forgetTold(String sentence) => _guard(() async {
     await forgetTold(sentence: sentence);
@@ -1088,6 +1107,31 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
                         trailing: IconButton(
                           tooltip: 'Forget',
                           onPressed: _busy ? null : () => _forgetTold(t),
+                          icon: const Icon(Icons.delete_outline),
+                        ),
+                      ),
+                  ],
+                ),
+              const Text(
+                'Routines: say "When the NAS is mounted, back up my files." '
+                'and Sigma takes on that goal each time it happens. A routine '
+                'only sets goals; actions still wait for your Confirm.',
+              ),
+              if (_routines.isNotEmpty)
+                ExpansionTile(
+                  key: const Key('routines'),
+                  tilePadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.alt_route),
+                  title: Text('Routines (${_routines.length})'),
+                  children: [
+                    for (final r in _routines)
+                      ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(r),
+                        trailing: IconButton(
+                          tooltip: 'Forget',
+                          onPressed: _busy ? null : () => _forgetRoutine(r),
                           icon: const Icon(Icons.delete_outline),
                         ),
                       ),

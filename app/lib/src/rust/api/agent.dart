@@ -162,6 +162,14 @@ Future<String?> answerQuestion({required String text}) =>
 Future<String?> tellSigma({required String text}) =>
     RustLib.instance.api.crateApiAgentTellSigma(text: text);
 
+/// The "when X, do Y" routines, as they were said, oldest first.
+Future<List<String>> routineSentences() =>
+    RustLib.instance.api.crateApiAgentRoutineSentences();
+
+/// Forgets a routine, on all of the user's paired devices. False if there was none.
+Future<bool> forgetRoutine({required String sentence}) =>
+    RustLib.instance.api.crateApiAgentForgetRoutine(sentence: sentence);
+
 /// Everything the user told Sigma, oldest first.
 Future<List<String>> toldSentences() =>
     RustLib.instance.api.crateApiAgentToldSentences();
@@ -376,6 +384,10 @@ class CognitiveStep {
   /// Desktop control after this step (the failsafe may have stopped it).
   final DesktopStatus desktop;
 
+  /// Routines ("when X, do Y") that fired on this step's observations, as they were said.
+  /// Their goals were pushed.
+  final List<String> routinesFired;
+
   const CognitiveStep({
     required this.goalStack,
     this.selectedAction,
@@ -390,6 +402,7 @@ class CognitiveStep {
     required this.undoStack,
     required this.desktopEvents,
     required this.desktop,
+    required this.routinesFired,
   });
 
   @override
@@ -406,7 +419,8 @@ class CognitiveStep {
       motorCommands.hashCode ^
       undoStack.hashCode ^
       desktopEvents.hashCode ^
-      desktop.hashCode;
+      desktop.hashCode ^
+      routinesFired.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -425,7 +439,8 @@ class CognitiveStep {
           motorCommands == other.motorCommands &&
           undoStack == other.undoStack &&
           desktopEvents == other.desktopEvents &&
-          desktop == other.desktop;
+          desktop == other.desktop &&
+          routinesFired == other.routinesFired;
 }
 
 class ConfirmationRequest {

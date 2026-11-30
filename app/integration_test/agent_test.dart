@@ -218,5 +218,35 @@ void main() {
       await answerQuestion(text: 'Who is a criminal?'),
       startsWith("I don't know"),
     );
+
+    // A routine pushes its goal when its condition becomes true, once.
+    await runCognitiveStep(
+      evidence: [Evidence(predicate: 'DoorOpen', value: 0)],
+      activeGoals: const [],
+    );
+    expect(
+      await tellSigma(text: 'When the door is open, tidy the desk.'),
+      startsWith('OK. When the door is open'),
+    );
+    expect(await routineSentences(), ['When the door is open, tidy the desk']);
+    final fired = await runCognitiveStep(
+      evidence: [Evidence(predicate: 'DoorOpen', value: 1)],
+      activeGoals: const [],
+    );
+    expect(fired.routinesFired, ['When the door is open, tidy the desk']);
+    final again = await runCognitiveStep(
+      evidence: [Evidence(predicate: 'DoorOpen', value: 1)],
+      activeGoals: const [],
+    );
+    expect(again.routinesFired, isEmpty);
+    expect(
+      await tellSigma(text: 'When the moon is full, tidy the desk.'),
+      contains('the moon is full'),
+    );
+    expect(
+      await forgetRoutine(sentence: 'When the door is open, tidy the desk'),
+      isTrue,
+    );
+    expect(await routineSentences(), isEmpty);
   });
 }
