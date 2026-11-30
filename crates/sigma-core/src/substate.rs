@@ -443,6 +443,7 @@ impl SigmaEngine {
             appraisal_priors: self.appraisal_priors.clone(),
             knowledge: self.knowledge.clone(),
             knowledge_atoms: self.knowledge_atoms.clone(),
+            ontologies: self.ontologies.clone(),
             ..SigmaEngine::default()
         }
     }
