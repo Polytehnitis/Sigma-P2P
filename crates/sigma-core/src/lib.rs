@@ -456,6 +456,10 @@ pub struct SigmaEngine {
     /// Factors of installed knowledge that no stacked goal reaches, left out of message passing
     /// during a decision cycle (see [`SigmaEngine::idle_knowledge_mask`]).
     idle: Option<Vec<bool>>,
+    /// How chunks choose their conditions (see [`substate::Chunking`]).
+    pub chunking: substate::Chunking,
+    /// The last settled substate's trace: (goal, action, the facts its result depends on).
+    chunk_trace: Option<(usize, usize, Option<Vec<usize>>)>,
     /// Actions carried out by substates: action -> completion goal (see [`operators`]).
     decompositions: HashMap<String, String>,
     /// Decomposed operators being carried out, outermost first.
