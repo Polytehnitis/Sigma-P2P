@@ -116,6 +116,15 @@ pub mod keys {
         format!("{MODEL}{action}")
     }
 
+    /// A fact stored deliberately in a knowledge base (see [`crate::activation`]), keyed by a
+    /// digest of `(kb, node, attribute, value)`.
+    pub const FACT: &str = "fact/";
+
+    pub fn fact(kb: &str, node: &str, attribute: &str, value: &str) -> String {
+        let digest = blake3::hash(&postcard::to_allocvec(&(kb, node, attribute, value)).expect("in-memory encoding"));
+        format!("{FACT}{}", crypto::to_hex(&digest.as_bytes()[..16]))
+    }
+
     /// A perception model `P(observation | state)`.
     pub const PERCEPTION: &str = "perception/";
 
