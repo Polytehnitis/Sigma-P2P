@@ -189,5 +189,34 @@ void main() {
       await answerQuestion(text: 'What is the capital of France?'),
       isNull,
     );
+
+    // Facts and rules told in plain English, reasoned over, kept, and forgotten.
+    for (final s in [
+      'Colonel West is American.',
+      'Cuba is a hostile nation.',
+      'Missiles are weapons.',
+      'Colonel West sells missiles to Cuba.',
+      'When an American sells weapons to a hostile nation, '
+          'that American is a criminal.',
+    ]) {
+      expect(await tellSigma(text: s), startsWith('Got it'), reason: s);
+    }
+    expect(await tellSigma(text: 'back up my files'), isNull);
+    expect(await toldSentences(), hasLength(5));
+    expect(
+      await answerQuestion(text: 'Is Colonel West a criminal?'),
+      startsWith('Yes'),
+    );
+    expect(await answerQuestion(text: 'Who is a criminal?'), 'Colonel West.');
+    expect(
+      await tellSigma(text: 'forget that Colonel West sells missiles to Cuba'),
+      'OK, I forgot that.',
+    );
+    expect(await forgetTold(sentence: 'Missiles are weapons.'), isTrue);
+    expect(await toldSentences(), hasLength(3));
+    expect(
+      await answerQuestion(text: 'Who is a criminal?'),
+      startsWith("I don't know"),
+    );
   });
 }

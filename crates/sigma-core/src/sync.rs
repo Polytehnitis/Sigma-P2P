@@ -4,7 +4,7 @@
 //! memories (each with its own join, see [`EpisodicMemory::merge`] and
 //! [`SemanticMemory::merge`]) plus a map of last-writer-wins registers for everything else
 //! (reputations, skills with their learned weights, predicates, the goal stack, taught phrases,
-//! imported ontologies and the set of paired devices). Merging is commutative, associative and idempotent, so devices that were
+//! imported ontologies, told sentences and the set of paired devices). Merging is commutative, associative and idempotent, so devices that were
 //! offline converge as soon as any of them meet again, in any order. The transport (paired
 //! devices only, end-to-end encrypted) lives in `sigma-net`.
 
@@ -116,6 +116,15 @@ pub mod keys {
         format!("{MODEL}{action}")
     }
 
+    /// A fact stored deliberately in a knowledge base (see [`crate::activation`]), keyed by a
+    /// digest of `(kb, node, attribute, value)`.
+    pub const FACT: &str = "fact/";
+
+    pub fn fact(kb: &str, node: &str, attribute: &str, value: &str) -> String {
+        let digest = blake3::hash(&postcard::to_allocvec(&(kb, node, attribute, value)).expect("in-memory encoding"));
+        format!("{FACT}{}", crypto::to_hex(&digest.as_bytes()[..16]))
+    }
+
     /// A perception model `P(observation | state)`.
     pub const PERCEPTION: &str = "perception/";
 
@@ -148,6 +157,13 @@ pub mod keys {
 
     pub fn ontology(name: &str) -> String {
         format!("{ONTOLOGY}{name}")
+    }
+
+    /// A sentence the user told Sigma (see [`crate::told`]), by its normalized text.
+    pub const TOLD: &str = "told/";
+
+    pub fn told(sentence: &str) -> String {
+        format!("{TOLD}{}", crate::language::normalize(sentence))
     }
 
     pub fn device(pubkey: &[u8; 32]) -> String {

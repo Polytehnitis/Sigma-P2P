@@ -74,6 +74,10 @@ struct Args {
     /// Soar-Lean-Agents and Rosie Soar agents).
     #[arg(long)]
     no_starting_knowledge: bool,
+    /// Episodes this device keeps (default 1024). An always-on NAS can keep the whole history
+    /// (up to 1048576) while phones keep the newest; the setting is saved with the memories.
+    #[arg(long, value_name = "N")]
+    episodic_capacity: Option<usize>,
 }
 
 /// The latest graph snapshot, as JSON, shared with the viewer's server thread.
@@ -215,6 +219,11 @@ async fn main() -> Result<()> {
 
     let mut engine = SigmaEngine::new();
     let restored = store.restore_engine(&mut engine).map_err(|e| anyhow!(e))?;
+    if let Some(n) = args.episodic_capacity {
+        engine.episodic.set_capacity(n);
+        store.save_memories(&engine).map_err(|e| anyhow!(e))?;
+        println!("Episodic capacity:   {}", engine.episodic.capacity());
+    }
     if !args.no_starting_knowledge {
         // Built in, signed by this node at every start: never stored, synced or offered.
         engine.install_starting_knowledge(&identity).map_err(|e| anyhow!("starting knowledge: {e}"))?;
@@ -223,6 +232,11 @@ async fn main() -> Result<()> {
     for (name, e) in store.install_ontologies(&mut engine).map_err(|e| anyhow!(e))? {
         eprintln!("skipping ontology {name}: {e}");
     }
+    // Told in plain English (here or on a paired device; see sigma_core::told).
+    for (sentence, e) in engine.load_told(&store.load_told().map_err(|e| anyhow!(e))?) {
+        eprintln!("skipping told sentence \"{sentence}\": {e}");
+    }
+    println!("Told sentences:      {}", engine.told().entries().len());
     let ontologies = engine.ontologies();
     println!("Ontologies:          {}", ontologies.len());
     for o in ontologies {

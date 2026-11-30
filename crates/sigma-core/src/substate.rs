@@ -168,7 +168,13 @@ impl SigmaEngine {
             observed_false.iter().for_each(|&v| needs.vars[v].evidence = None);
             needs.infer(goals)
         };
-        let (_, chain) = self.reachable(root);
+        // Subgoals of the root goal, and of the goals of operators carried out in substates.
+        let mut chain = self.reachable(root).1;
+        for f in &self.operator_stack {
+            if let Some(&g) = self.index.get(&f.goal) {
+                chain.extend(self.reachable(g).1);
+            }
+        }
         for v in chain {
             let s = &self.vars[v].schema;
             if s.role == PredicateRole::Subgoal
@@ -192,6 +198,7 @@ impl SigmaEngine {
         let mut ranked: Vec<(usize, f32)> = candidates
             .into_iter()
             .filter(|&v| self.vars[v].schema.role == PredicateRole::Action)
+            .filter(|&v| !self.operator_blocked(&self.vars[v].schema.name))
             .filter_map(|v| p2[v].get(1).map(|&p| (v, p)))
             .filter(|&(_, p)| p > 0.5)
             .collect();
