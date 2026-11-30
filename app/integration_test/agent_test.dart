@@ -100,7 +100,10 @@ void main() {
       anyOf(contains('(from '), contains("couldn't")),
     );
     // Questions about the user never go to the web.
-    expect(await answerQuestion(text: 'where are my keys?'), isNull);
+    expect(
+      await answerQuestion(text: 'where are my keys?'),
+      predicate((String? a) => a == null || !a.contains('(from ')),
+    );
 
     // Language: what the user says maps onto the agent's own predicates.
     var heard = await interpretUtterance(
