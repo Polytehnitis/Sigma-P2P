@@ -10,6 +10,8 @@ struct Log {
     app: Option<String>,
     /// Stop this switch on the next `text` call (a user pressing Stop mid-typing).
     stop_on_text: Option<StopSwitch>,
+    /// What is on the fake screen, by name.
+    items: Vec<ScreenItem>,
 }
 
 #[derive(Clone, Default)]
@@ -51,6 +53,9 @@ impl InputDevice for Fake {
 }
 
 impl Screen for Fake {
+    fn items(&mut self) -> Result<Vec<ScreenItem>, String> {
+        Ok(self.0.lock().unwrap().items.clone())
+    }
     fn bounds(&mut self) -> Result<Bounds, String> {
         Ok(Bounds { x: 0, y: 0, width: 1920, height: 1080 })
     }
@@ -234,4 +239,30 @@ fn open_searches_for_the_app_and_starts_it() {
     stop.stop();
     assert!(c.execute("desktop.open(notepad)").unwrap().is_err());
     assert!(events(&f).is_empty());
+}
+
+fn item(name: &str, center: (i32, i32)) -> ScreenItem {
+    ScreenItem { name: name.into(), kind: "item".into(), center }
+}
+
+#[test]
+fn things_on_screen_are_found_and_clicked_by_name() {
+    let items =
+        vec![item("Projects", (100, 200)), item("Project Notes.txt", (100, 260)), item("Notepad.lnk", (40, 40))];
+    assert_eq!(find_item(&items, "projects folder").map(|i| i.center), Some((100, 200)));
+    assert_eq!(find_item(&items, "project notes").map(|i| i.center), Some((100, 260)));
+    assert_eq!(find_item(&items, "notepad").map(|i| i.center), Some((40, 40)));
+    assert_eq!(find_item(&items, "music"), None);
+
+    let (mut c, f) = control();
+    f.0.lock().unwrap().items = items;
+    c.set_control(true);
+    assert_eq!(c.screen_items().unwrap().len(), 3);
+    assert_eq!(c.execute("desktop.double_click_on(Projects)").unwrap().unwrap(), "double-click \"Projects\"");
+    assert_eq!(events(&f), ["move 100,200", "Left Click", "Left Click"]);
+    let missing = c.execute("desktop.click_on(Music)").unwrap().unwrap_err();
+    assert!(missing.contains("can't see"), "{missing}");
+    // Open: what is on screen by that name is double-clicked, not searched for.
+    c.execute("desktop.open(Notepad)").unwrap().unwrap();
+    assert_eq!(events(&f), ["move 40,40", "Left Click", "Left Click"]);
 }

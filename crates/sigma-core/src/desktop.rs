@@ -156,7 +156,15 @@ pub enum DesktopAction {
     TypeText(String),
     /// Presses the keys together (modifiers first) and releases them in reverse order.
     KeyChord(Vec<Key>),
-    /// Opens an app (or file, or setting) by name through the system's search: the Start
+    /// Clicks `count` times on the thing on screen called `name` (a desktop icon, a folder
+    /// in Explorer, a button), found by its name (see `sigma_desktop`'s screen reading).
+    ClickOn {
+        button: MouseButton,
+        count: u8,
+        name: String,
+    },
+    /// Opens an app (or file, or setting) by name: what is on screen by that name is
+    /// double-clicked, otherwise the system's search is used: the Start
     /// menu on Windows, Spotlight on macOS, the activities search on Linux.
     Open(String),
 }
@@ -189,6 +197,18 @@ impl DesktopAction {
             }
         };
         let click = |button, count| Ok(DesktopAction::Click { button, count, at: point(args)? });
+        let name = |args: Option<&str>| -> Result<String, &'static str> {
+            let name = args.ok_or("needs a name")?.trim();
+            let n = name.chars().count();
+            if n == 0 || n > MAX_APP_NAME {
+                return Err("name empty or too long");
+            }
+            if name.chars().any(|c| c.is_control() || c == '(' || c == ')') {
+                return Err("name has control characters or parentheses");
+            }
+            Ok(name.to_string())
+        };
+        let click_on = |button, count| Ok(DesktopAction::ClickOn { button, count, name: name(args)? });
         match verb {
             "move" => {
                 let (x, y) = point(args)?.ok_or("move needs x,y")?;
@@ -198,6 +218,9 @@ impl DesktopAction {
             "double_click" => click(MouseButton::Left, 2),
             "right_click" => click(MouseButton::Right, 1),
             "middle_click" => click(MouseButton::Middle, 1),
+            "click_on" => click_on(MouseButton::Left, 1),
+            "double_click_on" => click_on(MouseButton::Left, 2),
+            "right_click_on" => click_on(MouseButton::Right, 1),
             "drag" => match numbers(args.ok_or("drag needs x1,y1,x2,y2")?)?.as_slice() {
                 [x1, y1, x2, y2] => Ok(DesktopAction::Drag { from: (*x1, *y1), to: (*x2, *y2) }),
                 _ => Err("expected x1,y1,x2,y2"),
@@ -218,17 +241,7 @@ impl DesktopAction {
                 }
                 Ok(DesktopAction::TypeText(text.to_string()))
             }
-            "open" => {
-                let name = args.ok_or("open needs a name")?.trim();
-                let n = name.chars().count();
-                if n == 0 || n > MAX_APP_NAME {
-                    return Err("name empty or too long");
-                }
-                if name.chars().any(|c| c.is_control() || c == '(' || c == ')') {
-                    return Err("name has control characters or parentheses");
-                }
-                Ok(DesktopAction::Open(name.to_string()))
-            }
+            "open" => Ok(DesktopAction::Open(name(args)?)),
             "key" => {
                 let chord = args.ok_or("key needs a key")?;
                 let keys =
@@ -281,6 +294,15 @@ impl DesktopAction {
             DesktopAction::KeyChord(keys) => {
                 format!("press {}", keys.iter().map(|k| k.name()).collect::<Vec<_>>().join("+"))
             }
+            DesktopAction::ClickOn { button, count, name } => {
+                let what = match (button, count) {
+                    (MouseButton::Left, 2) => "double-click",
+                    (MouseButton::Left, _) => "click",
+                    (MouseButton::Right, _) => "right-click",
+                    (MouseButton::Middle, _) => "middle-click",
+                };
+                format!("{what} \"{name}\"")
+            }
             DesktopAction::Open(name) => format!("open \"{name}\""),
         }
     }
@@ -307,6 +329,14 @@ impl fmt::Display for DesktopAction {
             DesktopAction::TypeText(t) => write!(f, "{PREFIX}type({t})"),
             DesktopAction::KeyChord(keys) => {
                 write!(f, "{PREFIX}key({})", keys.iter().map(|k| k.name()).collect::<Vec<_>>().join("+"))
+            }
+            DesktopAction::ClickOn { button, count, name } => {
+                let verb = match (button, count) {
+                    (MouseButton::Left, 2) => "double_click_on",
+                    (MouseButton::Right, _) => "right_click_on",
+                    _ => "click_on",
+                };
+                write!(f, "{PREFIX}{verb}({name})")
             }
             DesktopAction::Open(name) => write!(f, "{PREFIX}open({name})"),
         }
@@ -379,7 +409,37 @@ pub fn from_words(text: &str) -> Option<DesktopAction> {
             _ => None,
         }
     };
-    let click = |button, count, args: &[&str]| Some(DesktopAction::Click { button, count, at: point(args) });
+    // "double click the Projects folder": the words after the click name what to click.
+    // "here", "it", "this" or nothing: where the pointer is.
+    let click = |button, count, args: &[&str]| {
+        if let Some(at) = point(args) {
+            return Some(DesktopAction::Click { button, count, at: Some(at) });
+        }
+        let filler = ["on", "the", "my", "a", "an", "at", "of", "here", "it", "this", "that", "there", "please"];
+        let kinds = ["folder", "icon", "button", "file", "item", "link", "tab", "shortcut", "app"];
+        let mut target: Vec<&str> = args.iter().copied().filter(|w| !filler.contains(w)).collect();
+        while target.last().is_some_and(|w| kinds.contains(w)) && target.len() > 1 {
+            target.pop();
+        }
+        if target.len() == 1 && kinds.contains(&target[0]) {
+            target.clear();
+        }
+        if target.is_empty() {
+            return Some(DesktopAction::Click { button, count, at: None });
+        }
+        // The name as said, case kept: the same words in the original text.
+        let said: Vec<&str> = rest
+            .split_whitespace()
+            .filter(|w| {
+                let l = w.to_lowercase();
+                let l = l.trim_matches(|c: char| !c.is_alphanumeric());
+                target.contains(&l)
+            })
+            .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+            .collect();
+        let name = if said.len() == target.len() { said.join(" ") } else { target.join(" ") };
+        (name.chars().count() <= MAX_APP_NAME).then_some(DesktopAction::ClickOn { button, count, name })
+    };
     match w.as_slice() {
         ["double", "click", args @ ..] | ["doubleclick", args @ ..] | ["double-click", args @ ..] => {
             click(MouseButton::Left, 2, args)
@@ -410,9 +470,16 @@ pub fn from_words(text: &str) -> Option<DesktopAction> {
                 .then(|| DesktopAction::TypeText(typed.to_string()))
         }
         ["open" | "launch", name @ ..] if !name.is_empty() => {
-            let name: Vec<&str> =
-                name.iter().copied().filter(|w| !["the", "my", "a", "app", "program"].contains(w)).collect();
-            let name = name.join(" ");
+            let skip = ["the", "my", "a", "app", "program"];
+            let wanted: Vec<&str> = name.iter().copied().filter(|w| !skip.contains(w)).collect();
+            // The name as said, case kept ("Open the Projects folder" opens "Projects folder").
+            let said: Vec<&str> = rest
+                .split_whitespace()
+                .skip(1)
+                .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric() && c != '.'))
+                .filter(|w| !skip.contains(&w.to_lowercase().as_str()) && !w.is_empty())
+                .collect();
+            let name = if said.len() == wanted.len() { said.join(" ") } else { wanted.join(" ") };
             let n = name.chars().count();
             (n > 0 && n <= MAX_APP_NAME).then_some(DesktopAction::Open(name))
         }

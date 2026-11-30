@@ -121,6 +121,11 @@ fn spoken_desktop_commands_read_into_actions() {
     let click = |button, count, at| Some(D::Click { button, count, at });
     assert_eq!(from_words("double click"), click(MouseButton::Left, 2, None));
     assert_eq!(from_words("Please double-click the folder."), click(MouseButton::Left, 2, None));
+    assert_eq!(from_words("double click here"), click(MouseButton::Left, 2, None));
+    let on = |button, count, name: &str| Some(D::ClickOn { button, count, name: name.into() });
+    assert_eq!(from_words("double click the Projects folder"), on(MouseButton::Left, 2, "Projects"));
+    assert_eq!(from_words("click on Save"), on(MouseButton::Left, 1, "Save"));
+    assert_eq!(from_words("right click My Documents"), on(MouseButton::Right, 1, "Documents"));
     assert_eq!(from_words("right click"), click(MouseButton::Right, 1, None));
     assert_eq!(from_words("click at 300 200"), click(MouseButton::Left, 1, Some((300, 200))));
     assert_eq!(from_words("press control s"), Some(D::KeyChord(vec![Key::Ctrl, Key::Char('s')])));
@@ -129,7 +134,7 @@ fn spoken_desktop_commands_read_into_actions() {
     assert_eq!(from_words("type Hello World"), Some(D::TypeText("Hello World".into())));
     assert_eq!(from_words("scroll down"), Some(D::Scroll { dy: crate::desktop::SPOKEN_SCROLL }));
     assert_eq!(from_words("scroll up 3 lines"), Some(D::Scroll { dy: -3 }));
-    assert_eq!(from_words("Sigma, open Notepad"), Some(D::Open("notepad".into())));
+    assert_eq!(from_words("Sigma, open Notepad"), Some(D::Open("Notepad".into())));
     assert_eq!(from_words("open the file explorer"), Some(D::Open("file explorer".into())));
     for not in ["back up my files", "run the backup", "open", "press", "type", "what is a fork", "the door is open"] {
         assert_eq!(from_words(not), None, "{not}");
@@ -140,6 +145,11 @@ fn spoken_desktop_commands_read_into_actions() {
     assert_eq!(D::parse("desktop.open(notepad)"), Some(Ok(open.clone())));
     assert!(open.needs_confirmation());
     assert!(D::parse("desktop.open()").unwrap().is_err());
+    let on = D::ClickOn { button: MouseButton::Left, count: 2, name: "My Projects".into() };
+    assert_eq!(on.to_string(), "desktop.double_click_on(My Projects)");
+    assert_eq!(D::parse("desktop.double_click_on(My Projects)"), Some(Ok(on.clone())));
+    assert_eq!(on.describe(), "double-click \"My Projects\"");
+    assert!(on.needs_confirmation());
 }
 
 /// What the user asked for in so many words runs without confirmation; what the engine

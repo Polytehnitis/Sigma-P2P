@@ -951,13 +951,43 @@ pub fn interpret_utterance(text: String, recognition_confidence: f32) -> Result<
 /// mug?"), animals and other concepts ("what is a dog?"), the faculty directory ("where
 /// is Brenna Argall's office?") and imported OWL ontologies. None when the knowledge has no answer.
 pub fn answer_question(text: String) -> Result<Option<String>> {
+    // "What is on the screen?": the names of what the user is looking at (Windows).
+    if folders::screen_request(&text) {
+        return Ok(Some(match screen_items() {
+            Ok(items) => folders::describe_screen(&items, false),
+            Err(e) => e,
+        }));
+    }
     // "What folders are on my desktop?": read from this device's disk, never changed.
     if let Some(req) = folders::folder_request(&text) {
+        if req.place == folders::Place::OnScreen {
+            // The folders the user is looking at; where the screen cannot be read (or shows
+            // none), the desktop's, from disk.
+            if let Ok(items) = screen_items() {
+                if items.iter().any(|(_, kind)| kind == "item") {
+                    return Ok(Some(folders::describe_screen(&items, req.only_folders)));
+                }
+            }
+        }
         return Ok(Some(read_folder(&req)));
     }
     let a = agent()?;
     let answer = a.engine.lock().unwrap().answer_text(&text);
     Ok(answer)
+}
+
+/// The named things on screen, `(name, kind)`. Reading changes nothing, so it does not need
+/// desktop control switched on: the user asked.
+fn screen_items() -> Result<Vec<(String, String)>, String> {
+    let a = AGENT.get().ok_or("Sigma is not started yet")?;
+    let mut desktop = a.desktop.lock().unwrap();
+    if desktop.is_none() {
+        let d = DesktopControl::native()?;
+        *a.desktop_stop.lock().unwrap() = Some(d.stop_switch());
+        *desktop = Some(d);
+    }
+    let items = desktop.as_mut().expect("just created").screen_items()?;
+    Ok(items.into_iter().map(|i| (i.name, i.kind)).collect())
 }
 
 /// Lists the folder a request names, in words; a folder that cannot be found or opened is
@@ -975,6 +1005,7 @@ fn read_folder(req: &folders::FolderRequest) -> String {
     };
     let (dir, place) = match &req.place {
         Place::Known(k) => (known(*k), k.words().to_string()),
+        Place::OnScreen => (known(Known::Desktop), Known::Desktop.words().to_string()),
         Place::Path(p) => {
             let said = p.display().to_string();
             let p = match p.strip_prefix("~") {
