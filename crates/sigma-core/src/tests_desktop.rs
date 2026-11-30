@@ -114,3 +114,60 @@ fn a_scroll_undoes_by_scrolling_back() {
     assert_eq!(engine.take_motor_commands(), ["desktop.scroll(4)"]);
     assert_eq!(engine.undo().unwrap().reverse_action.as_deref(), Some("desktop.scroll(-4)"));
 }
+
+#[test]
+fn spoken_desktop_commands_read_into_actions() {
+    use crate::desktop::from_words;
+    let click = |button, count, at| Some(D::Click { button, count, at });
+    assert_eq!(from_words("double click"), click(MouseButton::Left, 2, None));
+    assert_eq!(from_words("Please double-click the folder."), click(MouseButton::Left, 2, None));
+    assert_eq!(from_words("right click"), click(MouseButton::Right, 1, None));
+    assert_eq!(from_words("click at 300 200"), click(MouseButton::Left, 1, Some((300, 200))));
+    assert_eq!(from_words("press control s"), Some(D::KeyChord(vec![Key::Ctrl, Key::Char('s')])));
+    assert_eq!(from_words("press ctrl+shift+t"), Some(D::KeyChord(vec![Key::Ctrl, Key::Shift, Key::Char('t')])));
+    assert_eq!(from_words("press enter"), Some(D::KeyChord(vec![Key::Enter])));
+    assert_eq!(from_words("type Hello World"), Some(D::TypeText("Hello World".into())));
+    assert_eq!(from_words("scroll down"), Some(D::Scroll { dy: crate::desktop::SPOKEN_SCROLL }));
+    assert_eq!(from_words("scroll up 3 lines"), Some(D::Scroll { dy: -3 }));
+    assert_eq!(from_words("Sigma, open Notepad"), Some(D::Open("notepad".into())));
+    assert_eq!(from_words("open the file explorer"), Some(D::Open("file explorer".into())));
+    for not in ["back up my files", "run the backup", "open", "press", "type", "what is a fork", "the door is open"] {
+        assert_eq!(from_words(not), None, "{not}");
+    }
+    // `desktop.open` round-trips and always needs confirmation when the engine picks it.
+    let open = D::Open("notepad".into());
+    assert_eq!(open.to_string(), "desktop.open(notepad)");
+    assert_eq!(D::parse("desktop.open(notepad)"), Some(Ok(open.clone())));
+    assert!(open.needs_confirmation());
+    assert!(D::parse("desktop.open()").unwrap().is_err());
+}
+
+/// What the user asked for in so many words runs without confirmation; what the engine
+/// selects itself still waits.
+#[test]
+fn a_requested_desktop_action_runs_at_once() {
+    let mut engine = SigmaEngine::new();
+    engine.take_requested_action("desktop.double_click").unwrap();
+    assert_eq!(engine.pending_action(), None);
+    assert_eq!(engine.take_motor_commands(), vec!["desktop.double_click".to_string()]);
+    assert!(engine.take_requested_action("ActionDeleteEverything").is_err());
+    assert!(engine.take_requested_action("files.backup").is_err());
+    assert!(engine.take_requested_action("desktop.click(x)").is_err());
+    assert!(engine.take_motor_commands().is_empty());
+    // A routine's desktop action is proposed, and waits like a selected one.
+    assert!(engine.propose_action("desktop.open(notepad)").is_some());
+    assert!(engine.take_motor_commands().is_empty());
+}
+
+/// A goal the user just asked for: the action its cycle chose is released without a token.
+#[test]
+fn a_requested_goal_releases_its_action() {
+    let id = NodeIdentity::generate();
+    let mut engine = desk_engine(&id, "desktop.click(5,5)", vec![]);
+    let out = engine.cognitive_cycle();
+    assert!(out.awaiting_confirmation.is_some());
+    assert_eq!(engine.release_for_request(), Some("desktop.click(5,5)".to_string()));
+    assert_eq!(engine.pending_action(), None);
+    assert_eq!(engine.take_motor_commands(), vec!["desktop.click(5,5)".to_string()]);
+    assert_eq!(engine.release_for_request(), None);
+}

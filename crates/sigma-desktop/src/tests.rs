@@ -217,3 +217,21 @@ fn app_predicates_are_tidy() {
     assert_eq!(app_predicate("Google Chrome"), "desktop.app.google_chrome");
     assert_eq!(app_predicate("EXCEL.EXE"), "desktop.app.excel");
 }
+
+#[test]
+fn open_searches_for_the_app_and_starts_it() {
+    let (mut c, f) = control();
+    c.set_control(true);
+    assert_eq!(c.execute("desktop.open(notepad)").unwrap().unwrap(), "open \"notepad\"");
+    let search: &[&str] =
+        if cfg!(target_os = "macos") { &["Meta Down", "Space Click", "Meta Up"] } else { &["Meta Click"] };
+    let mut expected: Vec<&str> = search.to_vec();
+    expected.extend(["text notepad", "Enter Click"]);
+    assert_eq!(events(&f), expected);
+    // Stop pressed while the search opens: nothing is typed.
+    let stop = c.stop_switch();
+    f.0.lock().unwrap().stop_on_text = None;
+    stop.stop();
+    assert!(c.execute("desktop.open(notepad)").unwrap().is_err());
+    assert!(events(&f).is_empty());
+}

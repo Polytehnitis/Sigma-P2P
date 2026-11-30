@@ -24,6 +24,10 @@ pub const UNDO_MOVE: &str = "desktop.undo_move";
 pub const MAX_TEXT: usize = 256;
 /// Most keys one `desktop.key(...)` chord may hold.
 pub const MAX_CHORD: usize = 4;
+/// Longest app name one `desktop.open(...)` may carry (characters).
+pub const MAX_APP_NAME: usize = 64;
+/// Lines one spoken "scroll down" scrolls when it says no number.
+pub const SPOKEN_SCROLL: i32 = 5;
 /// Largest scroll, in lines, of one action.
 pub const MAX_SCROLL: i32 = 50;
 /// Coordinates are clamped to this range before they reach the actuator.
@@ -152,6 +156,9 @@ pub enum DesktopAction {
     TypeText(String),
     /// Presses the keys together (modifiers first) and releases them in reverse order.
     KeyChord(Vec<Key>),
+    /// Opens an app (or file, or setting) by name through the system's search: the Start
+    /// menu on Windows, Spotlight on macOS, the activities search on Linux.
+    Open(String),
 }
 
 impl DesktopAction {
@@ -211,6 +218,17 @@ impl DesktopAction {
                 }
                 Ok(DesktopAction::TypeText(text.to_string()))
             }
+            "open" => {
+                let name = args.ok_or("open needs a name")?.trim();
+                let n = name.chars().count();
+                if n == 0 || n > MAX_APP_NAME {
+                    return Err("name empty or too long");
+                }
+                if name.chars().any(|c| c.is_control() || c == '(' || c == ')') {
+                    return Err("name has control characters or parentheses");
+                }
+                Ok(DesktopAction::Open(name.to_string()))
+            }
             "key" => {
                 let chord = args.ok_or("key needs a key")?;
                 let keys =
@@ -263,6 +281,7 @@ impl DesktopAction {
             DesktopAction::KeyChord(keys) => {
                 format!("press {}", keys.iter().map(|k| k.name()).collect::<Vec<_>>().join("+"))
             }
+            DesktopAction::Open(name) => format!("open \"{name}\""),
         }
     }
 }
@@ -289,6 +308,7 @@ impl fmt::Display for DesktopAction {
             DesktopAction::KeyChord(keys) => {
                 write!(f, "{PREFIX}key({})", keys.iter().map(|k| k.name()).collect::<Vec<_>>().join("+"))
             }
+            DesktopAction::Open(name) => write!(f, "{PREFIX}open({name})"),
         }
     }
 }
@@ -312,4 +332,90 @@ pub(crate) fn needs_confirmation(action: &str) -> Option<bool> {
 /// Built-in reverse of a desktop action.
 pub(crate) fn reverse_of(action: &str) -> Option<String> {
     DesktopAction::parse(action)?.ok()?.reverse()
+}
+
+/// A spoken or typed desktop command, read into the action it asks for: "double click",
+/// "right click", "click at 300 200", "press control s", "type hello world", "scroll down",
+/// "open notepad". `None` when the words are not one. `text` is as said, so typed text keeps
+/// its case.
+///
+/// A click with a target ("double click the folder") is a click where the pointer is: Sigma
+/// cannot find things on the screen by name yet. Every command but scrolling still waits for
+/// the user's confirmation (see [`DesktopAction::needs_confirmation`]), which shows what
+/// will be done.
+pub fn from_words(text: &str) -> Option<DesktopAction> {
+    let text = text.trim().trim_end_matches(['.', '!', '?']).trim();
+    // Politeness and the agent's name around the command.
+    let mut rest = text;
+    loop {
+        let lower = rest.to_lowercase();
+        let before = rest.len();
+        for lead in ["please ", "sigma ", "sigma, ", "can you ", "could you ", "would you ", "now ", "then "] {
+            if lower.starts_with(lead) {
+                rest = rest[lead.len()..].trim_start();
+                break;
+            }
+        }
+        if rest.len() == before {
+            break;
+        }
+    }
+    let mut rest = rest.to_string();
+    for tail in [" please", " for me", " now"] {
+        if rest.to_lowercase().ends_with(tail) {
+            rest.truncate(rest.len() - tail.len());
+        }
+    }
+    let words: Vec<String> = rest
+        .split(|c: char| c.is_whitespace())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_lowercase().trim_matches(|c: char| !c.is_alphanumeric() && c != '+').to_string())
+        .collect();
+    let w: Vec<&str> = words.iter().map(String::as_str).collect();
+    let point = |args: &[&str]| -> Option<(i32, i32)> {
+        let nums: Vec<i32> = args.iter().filter_map(|a| a.parse().ok()).collect();
+        match nums.as_slice() {
+            [x, y] => Some(((*x).clamp(0, MAX_COORD), (*y).clamp(0, MAX_COORD))),
+            _ => None,
+        }
+    };
+    let click = |button, count, args: &[&str]| Some(DesktopAction::Click { button, count, at: point(args) });
+    match w.as_slice() {
+        ["double", "click", args @ ..] | ["doubleclick", args @ ..] | ["double-click", args @ ..] => {
+            click(MouseButton::Left, 2, args)
+        }
+        ["right", "click", args @ ..] | ["rightclick", args @ ..] | ["right-click", args @ ..] => {
+            click(MouseButton::Right, 1, args)
+        }
+        ["middle", "click", args @ ..] => click(MouseButton::Middle, 1, args),
+        ["left", "click", args @ ..] | ["click", args @ ..] => click(MouseButton::Left, 1, args),
+        ["scroll", dir, args @ ..] if *dir == "up" || *dir == "down" => {
+            let n = args.iter().find_map(|a| a.parse::<i32>().ok()).unwrap_or(SPOKEN_SCROLL).clamp(1, MAX_SCROLL);
+            Some(DesktopAction::Scroll { dy: if *dir == "up" { -n } else { n } })
+        }
+        ["press", keys @ ..] | ["hit", keys @ ..] if !keys.is_empty() => {
+            let keys: Vec<&str> = keys
+                .iter()
+                .flat_map(|k| k.split('+'))
+                .filter(|k| !k.is_empty() && !["and", "the", "key", "keys", "button"].contains(k))
+                .collect();
+            let keys: Option<Vec<Key>> = keys.iter().map(|k| Key::parse(k)).collect();
+            keys.filter(|k| !k.is_empty() && k.len() <= MAX_CHORD).map(DesktopAction::KeyChord)
+        }
+        ["type", ..] => {
+            // The text as said, after the first word.
+            let typed = rest.trim_start()[4..].trim();
+            let n = typed.chars().count();
+            (n > 0 && n <= MAX_TEXT && !typed.chars().any(char::is_control))
+                .then(|| DesktopAction::TypeText(typed.to_string()))
+        }
+        ["open" | "launch", name @ ..] if !name.is_empty() => {
+            let name: Vec<&str> =
+                name.iter().copied().filter(|w| !["the", "my", "a", "app", "program"].contains(w)).collect();
+            let name = name.join(" ");
+            let n = name.chars().count();
+            (n > 0 && n <= MAX_APP_NAME).then_some(DesktopAction::Open(name))
+        }
+        _ => None,
+    }
 }

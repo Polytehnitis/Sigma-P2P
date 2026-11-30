@@ -6,7 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 
 /// Sigma's first goal, end to end through the FFI: "back up my files" proposes a backup,
-/// nothing is copied until Confirm, and Undo takes the backup back.
+/// asking for it backs up at once, and Undo takes the backup back.
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
   setUpAll(() async => await RustLib.init());
@@ -45,20 +45,18 @@ void main() {
     expect(heard.intent?.kind, IntentKind.setGoal);
     expect(heard.intent?.predicate, 'GoalBackup');
 
+    // Asked in so many words: the backup runs at once, without the Confirm tap.
     var step = await runCognitiveStep(
       evidence: const [],
       activeGoals: [heard.intent!.predicate!],
     );
     expect(step.selectedAction, 'files.backup');
-    final req = step.awaitingConfirmation!;
-    expect(req.action, 'files.backup');
-    expect(step.motorCommands, isEmpty);
-    expect(copy.existsSync(), isFalse, reason: 'nothing before Confirm');
-
-    final done = await confirmAction(token: req.token);
-    expect(done.action, 'files.backup');
+    expect(step.awaitingConfirmation, isNull);
+    expect(step.motorCommands, ['files.backup']);
+    final done = step.desktopEvents.single;
+    expect(done.ok, isTrue);
     expect(done.message, startsWith('Backed up 1 new'));
-    expect(done.undoStack, ['files.backup']);
+    expect(step.undoStack, ['files.backup']);
     expect(copy.readAsStringSync(), 'dear sigma');
 
     // The goal is reached, so Sigma does not ask again on its own.
@@ -72,12 +70,13 @@ void main() {
     expect(copy.existsSync(), isFalse);
     expect(File('${docs.path}/letter.txt').readAsStringSync(), 'dear sigma');
 
-    // Asking again opens the goal again.
+    // Asking again opens the goal again, and backs up again.
     step = await runCognitiveStep(
       evidence: const [],
       activeGoals: const ['GoalBackup'],
     );
-    expect(step.awaitingConfirmation?.action, 'files.backup');
-    await cancelPendingAction();
+    expect(step.awaitingConfirmation, isNull);
+    expect(step.motorCommands, ['files.backup']);
+    expect(copy.readAsStringSync(), 'dear sigma');
   });
 }
