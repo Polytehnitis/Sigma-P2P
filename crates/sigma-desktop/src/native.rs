@@ -129,6 +129,10 @@ mod xcap_screen {
             Ok(Frame { width, height, rgba: image.into_raw() })
         }
 
+        fn origin(&mut self) -> (i32, i32) {
+            primary().ok().and_then(|m| Some((m.x().ok()?, m.y().ok()?))).unwrap_or((0, 0))
+        }
+
         fn focused_app(&mut self) -> Option<String> {
             let windows = xcap::Window::all().ok()?;
             windows.into_iter().find(|w| w.is_focused().unwrap_or(false))?.app_name().ok()
@@ -251,7 +255,7 @@ mod uia {
                     continue;
                 }
                 let center = (r.get_left() + r.get_width() / 2, r.get_top() + r.get_height() / 2);
-                out.push(ScreenItem { name, kind: kind.to_string(), center });
+                out.push(ScreenItem { name, kind: kind.to_string(), center, size: (r.get_width(), r.get_height()) });
                 if out.len() == MAX_ITEMS {
                     return Ok(out);
                 }

@@ -11,8 +11,15 @@
 //! Screen perception is a separate opt-in. It looks at a small grayscale thumbnail of the
 //! screen and the focused app, and reports binary predicates (see [`PERCEPTS`]). Frames
 //! never leave the device and are not stored.
+//!
+//! Sigma also *sees* the screen when asked ([`DesktopControl::look_closely`]): the text on it
+//! (the device's own OCR), the icons, pictures and boxes nobody named, and the names Windows
+//! gives things, put together by [`sigma_vision`]. That is how "click the icon left of Save",
+//! "read the screen" and "where is the gear icon?" work. It looks once per request, on the
+//! device, and keeps nothing.
 
 use sigma_core::desktop::{DesktopAction, Key, MouseButton, UNDO_MOVE};
+use sigma_vision::{Named, Query, Question, Rect, Scene, TextReader};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -44,6 +51,8 @@ const MOVE_HISTORY: usize = 32;
 const TYPE_CHUNK: usize = 4;
 /// How long `desktop.open` waits for the system's search to open, and then to find the name.
 const OPEN_SEARCH_WAIT: Duration = Duration::from_millis(400);
+/// A look at the screen is reused for this long, unless Sigma acted since.
+const SCENE_FRESH: Duration = Duration::from_millis(1500);
 
 /// How a button or key is pressed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +109,8 @@ pub struct ScreenItem {
     pub kind: String,
     /// Where to click it.
     pub center: (i32, i32),
+    /// Its width and height (0 when the platform does not say).
+    pub size: (i32, i32),
 }
 
 /// A screen to look at.
@@ -107,6 +118,10 @@ pub trait Screen: Send {
     fn bounds(&mut self) -> Result<Bounds, String>;
     /// The primary monitor.
     fn capture(&mut self) -> Result<Frame, String>;
+    /// Where the primary monitor's top-left pixel is on the desktop.
+    fn origin(&mut self) -> (i32, i32) {
+        (0, 0)
+    }
     /// The focused app's name, if the platform tells.
     fn focused_app(&mut self) -> Option<String>;
     /// The named things on screen: the front window (Sigma's own left out) and the desktop
@@ -207,6 +222,11 @@ pub struct DesktopControl {
     app: Option<String>,
     last_action: Option<Instant>,
     min_interval: Duration,
+    /// Reads text on screen; looked for on first use when `find_reader` is set.
+    reader: Option<Box<dyn TextReader>>,
+    find_reader: bool,
+    /// The last close look: when, what was seen, and the monitor's origin.
+    seen: Option<(Instant, Scene, (i32, i32))>,
 }
 
 impl DesktopControl {
@@ -222,13 +242,28 @@ impl DesktopControl {
             app: None,
             last_action: None,
             min_interval: MIN_INTERVAL,
+            reader: None,
+            find_reader: false,
+            seen: None,
         }
+    }
+
+    /// Reads screen text with `reader` (the device's OCR, or a test's).
+    pub fn with_reader(mut self, reader: Box<dyn TextReader>) -> Self {
+        self.reader = Some(reader);
+        self
+    }
+
+    /// Looks for the device's own OCR the first time text is needed.
+    fn with_native_reader(mut self) -> Self {
+        self.find_reader = true;
+        self
     }
 
     /// The real keyboard, mouse and screen of this computer.
     pub fn native() -> Result<Self, String> {
         #[cfg(all(feature = "native", any(windows, target_os = "macos", target_os = "linux")))]
-        return native::control();
+        return native::control().map(Self::with_native_reader);
         #[allow(unreachable_code)]
         Err("desktop control is not available on this platform".into())
     }
@@ -291,6 +326,80 @@ impl DesktopControl {
         self.screen.items()
     }
 
+    /// Whether this device can read the text on its screen.
+    pub fn can_read_text(&mut self) -> bool {
+        self.text_reader().is_some()
+    }
+
+    fn text_reader(&mut self) -> Option<&mut Box<dyn TextReader>> {
+        if self.reader.is_none() && self.find_reader {
+            self.find_reader = false;
+            self.reader = sigma_vision::native_reader();
+        }
+        self.reader.as_mut()
+    }
+
+    /// Looks at the primary monitor closely: its text, the icons, pictures and boxes on it,
+    /// and the names the platform gives things. Positions are in the monitor's pixels; add
+    /// the returned origin for the desktop's. A look less than [`SCENE_FRESH`] old is
+    /// reused while Sigma has not acted since. Works with control off: looking changes nothing.
+    pub fn look_closely(&mut self) -> Result<(&Scene, (i32, i32)), String> {
+        let fresh = self.seen.as_ref().is_some_and(|(at, _, _)| at.elapsed() < SCENE_FRESH);
+        if !fresh {
+            let frame = self.screen.capture()?;
+            let origin = self.screen.origin();
+            let image =
+                sigma_vision::Image::new(frame.width, frame.height, &frame.rgba).ok_or("empty screen capture")?;
+            let (lines, read) = match self.text_reader() {
+                Some(r) => (r.read(&image).unwrap_or_default(), true),
+                None => (Vec::new(), false),
+            };
+            let named = self
+                .screen
+                .items()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|i| {
+                    let (w, h) = (i.size.0.max(1), i.size.1.max(1));
+                    let (x, y) = (i.center.0 - origin.0 - w / 2, i.center.1 - origin.1 - h / 2);
+                    Named { name: i.name, role: i.kind, rect: Rect::new(x, y, w, h) }
+                })
+                .filter(|n| {
+                    n.rect.x >= 0 && n.rect.y >= 0 && n.rect.x < frame.width as i32 && n.rect.y < frame.height as i32
+                })
+                .collect();
+            let scene = sigma_vision::see(&image, lines, named).with_text_read(read);
+            self.seen = Some((Instant::now(), scene, origin));
+        }
+        let (_, scene, origin) = self.seen.as_ref().expect("just looked");
+        Ok((scene, *origin))
+    }
+
+    /// Answers a question about the screen ("read the screen", "where is the gear icon?").
+    pub fn answer(&mut self, question: &Question) -> Result<String, String> {
+        let (scene, _) = self.look_closely()?;
+        Ok(match question {
+            Question::Read => scene.read(),
+            Question::Describe => scene.describe(),
+            Question::Where(what) => scene.locate(what),
+        })
+    }
+
+    /// Where on the desktop the thing `words` describe is: by the platform's name first,
+    /// then by sight (text read on screen, or "the icon left of Save").
+    fn locate_target(&mut self, words: &str) -> Result<(i32, i32), String> {
+        if let Some(item) = self.screen.items().ok().and_then(|items| find_item(&items, words).cloned()) {
+            // A reference such as "the icon left of Save" is not a name, even when an item
+            // happens to contain those words.
+            if Query::parse(words).is_none() || item.name.eq_ignore_ascii_case(words.trim()) {
+                return Ok(item.center);
+            }
+        }
+        let (scene, (ox, oy)) = self.look_closely()?;
+        let found = scene.find(words)?;
+        Ok((found.point.0 + ox, found.point.1 + oy))
+    }
+
     /// Performs `action`. `None` when it is not a desktop action (another actuator's job);
     /// otherwise what was done, in plain words, or why not.
     pub fn execute(&mut self, action: &str) -> Option<Result<String, String>> {
@@ -320,6 +429,8 @@ impl DesktopControl {
         }
         let result = self.run(action, here, bounds);
         self.last_action = Some(Instant::now());
+        // What Sigma saw may have changed.
+        self.seen = None;
         if let Ok(p) = self.input.cursor() {
             self.placed = Some(p);
         }
@@ -398,12 +509,12 @@ impl DesktopControl {
                 result
             }
             DesktopAction::ClickOn { button, count, name } => {
-                let items = self.screen.items()?;
-                let item = find_item(&items, name).ok_or_else(|| format!("I can't see \"{name}\" on the screen"))?;
-                if !bounds.contains(item.center) {
-                    return Err(format!("\"{}\" is off the screen", item.name));
+                let at = self.locate_target(name)?;
+                if !bounds.contains(at) {
+                    return Err(format!("\"{name}\" is off the screen"));
                 }
-                input.move_to(item.center.0, item.center.1)?;
+                let input = &mut self.input;
+                input.move_to(at.0, at.1)?;
                 for _ in 0..*count {
                     input.button(*button, Press::Click)?;
                 }
@@ -412,13 +523,17 @@ impl DesktopControl {
             DesktopAction::Close(name) => self.screen.close_window(name.as_deref()).map(|_| ()),
             DesktopAction::Open(name) => {
                 // Something on screen by that name (a desktop icon, a folder in Explorer)
-                // is double-clicked.
-                if let Some(item) = self.screen.items().ok().and_then(|items| find_item(&items, name).cloned()) {
-                    if bounds.contains(item.center) {
-                        input.move_to(item.center.0, item.center.1)?;
-                        input.button(MouseButton::Left, Press::Click)?;
-                        return input.button(MouseButton::Left, Press::Click);
-                    }
+                // is double-clicked; so is something described by sight ("the second picture").
+                let on_screen = if Query::parse(name).is_some() {
+                    Some(self.locate_target(name)?)
+                } else {
+                    self.screen.items().ok().and_then(|items| find_item(&items, name).map(|i| i.center))
+                };
+                let input = &mut self.input;
+                if let Some(at) = on_screen.filter(|p| bounds.contains(*p)) {
+                    input.move_to(at.0, at.1)?;
+                    input.button(MouseButton::Left, Press::Click)?;
+                    return input.button(MouseButton::Left, Press::Click);
                 }
                 // The system's search: Start on Windows, Spotlight (cmd+space) on macOS, the
                 // activities overview on Linux. Then the name, then Enter on the best match.

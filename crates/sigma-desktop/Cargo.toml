@@ -7,6 +7,8 @@ license.workspace = true
 
 [dependencies]
 sigma-core.workspace = true
+# Reading text on screen (local OCR) and finding unlabelled icons and pictures.
+sigma-vision.workspace = true
 
 # The real keyboard, mouse and screen. Without it (and on mobile) only the test devices exist.
 [target.'cfg(any(windows, target_os = "macos", target_os = "linux"))'.dependencies]
@@ -25,4 +27,4 @@ x11rb = { version = "0.13", optional = true }
 
 [features]
 default = ["native"]
-native = ["dep:enigo", "dep:xcap", "dep:x11rb", "dep:uiautomation"]
+native = ["dep:enigo", "dep:xcap", "dep:x11rb", "dep:uiautomation", "sigma-vision/native"]

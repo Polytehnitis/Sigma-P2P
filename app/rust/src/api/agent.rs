@@ -951,6 +951,16 @@ pub fn interpret_utterance(text: String, recognition_confidence: f32) -> Result<
 /// mug?"), animals and other concepts ("what is a dog?"), the faculty directory ("where
 /// is Brenna Argall's office?") and imported OWL ontologies. None when the knowledge has no answer.
 pub fn answer_question(text: String) -> Result<Option<String>> {
+    // "Read the screen", "what does the screen look like?", "where is the gear icon?": Sigma
+    // looks at the screen (its text by the device's own OCR, icons and pictures from the
+    // pixels, the names Windows gives things). On the device, kept nowhere.
+    if let Some(q) = sigma_vision::Question::parse(&text) {
+        // Reading needs an OCR; where there is none, the names on screen still answer.
+        let names_only = q == sigma_vision::Question::Read && !with_screen(|d| Ok(d.can_read_text())).unwrap_or(false);
+        if !names_only {
+            return Ok(Some(with_screen(|d| d.answer(&q)).unwrap_or_else(|e| e)));
+        }
+    }
     // "What is on the screen?": the names of what the user is looking at (Windows).
     if folders::screen_request(&text) {
         return Ok(Some(match screen_items() {
@@ -1090,6 +1100,12 @@ fn open_in_browser(url: &str) -> std::io::Result<()> {
 /// The named things on screen, `(name, kind)`. Reading changes nothing, so it does not need
 /// desktop control switched on: the user asked.
 fn screen_items() -> Result<Vec<(String, String)>, String> {
+    let items = with_screen(DesktopControl::screen_items)?;
+    Ok(items.into_iter().map(|i| (i.name, i.kind)).collect())
+}
+
+/// Runs `f` on this device's screen (set up on first use; control stays as it was).
+fn with_screen<T>(f: impl FnOnce(&mut DesktopControl) -> Result<T, String>) -> Result<T, String> {
     let a = AGENT.get().ok_or("Sigma is not started yet")?;
     let mut desktop = a.desktop.lock().unwrap();
     if desktop.is_none() {
@@ -1097,8 +1113,7 @@ fn screen_items() -> Result<Vec<(String, String)>, String> {
         *a.desktop_stop.lock().unwrap() = Some(d.stop_switch());
         *desktop = Some(d);
     }
-    let items = desktop.as_mut().expect("just created").screen_items()?;
-    Ok(items.into_iter().map(|i| (i.name, i.kind)).collect())
+    f(desktop.as_mut().expect("just created"))
 }
 
 /// Lists the folder a request names, in words; a folder that cannot be found or opened is

@@ -241,6 +241,7 @@ const _questionWords = {
   'is', 'are', 'was', 'were', 'can', 'could', 'does', 'do', 'did', 'will', //
   'add', 'subtract', 'calculate', 'compute', 'tell', //
   'list', 'show', 'read', // "list my Documents folder", "read the folder names"
+  'describe', // "describe the screen"
   'google', 'search', 'look', 'define', // "google Marie Curie", "look up Ada Lovelace"
 };
 
