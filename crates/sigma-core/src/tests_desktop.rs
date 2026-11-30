@@ -158,3 +158,16 @@ fn a_requested_desktop_action_runs_at_once() {
     assert!(engine.propose_action("desktop.open(notepad)").is_some());
     assert!(engine.take_motor_commands().is_empty());
 }
+
+/// A goal the user just asked for: the action its cycle chose is released without a token.
+#[test]
+fn a_requested_goal_releases_its_action() {
+    let id = NodeIdentity::generate();
+    let mut engine = desk_engine(&id, "desktop.click(5,5)", vec![]);
+    let out = engine.cognitive_cycle();
+    assert!(out.awaiting_confirmation.is_some());
+    assert_eq!(engine.release_for_request(), Some("desktop.click(5,5)".to_string()));
+    assert_eq!(engine.pending_action(), None);
+    assert_eq!(engine.take_motor_commands(), vec!["desktop.click(5,5)".to_string()]);
+    assert_eq!(engine.release_for_request(), None);
+}

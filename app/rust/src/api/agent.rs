@@ -362,6 +362,7 @@ pub fn run_cognitive_step(evidence: Vec<Evidence>, active_goals: Vec<String>) ->
         // confirmation (the user chose that). One a routine names still asks first.
         let (requested, mut active_goals): (Vec<String>, Vec<String>) =
             active_goals.into_iter().partition(|g| desktop::is_desktop_action(g.trim()));
+        let user_goals = active_goals.iter().any(|g| !g.trim().is_empty());
         let mut proposed = Vec::new();
         for goal in fired.into_iter().flat_map(|r| r.then) {
             if desktop::is_desktop_action(goal.trim()) {
@@ -380,6 +381,12 @@ pub fn run_cognitive_step(evidence: Vec<Evidence>, active_goals: Vec<String>) ->
         let out = engine.cognitive_cycle();
         for action in &proposed {
             engine.propose_action(action.trim());
+        }
+        // The user asked for a goal just now ("back up my files"): what this cycle chose for
+        // it runs at once, without the Confirm tap (the user chose that). A goal a routine
+        // pushed, or a cycle with no request, still asks first.
+        if user_goals {
+            engine.release_for_request();
         }
         for action in &requested {
             engine.take_requested_action(action.trim()).map_err(err)?;

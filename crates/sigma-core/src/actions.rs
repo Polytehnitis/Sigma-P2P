@@ -244,6 +244,15 @@ impl SigmaEngine {
         Ok(())
     }
 
+    /// Releases the action awaiting confirmation into the motor buffer because the user
+    /// asked for its goal in so many words ("back up my files") in the cycle that chose it:
+    /// the request is the approval (the user's choice). Only the host calls this, right after
+    /// that cycle; an action chosen on Sigma's own initiative still waits for the Confirm tap.
+    pub fn release_for_request(&mut self) -> Option<String> {
+        let id = self.safety.pending.as_ref()?.id;
+        self.release_pending(id).ok()
+    }
+
     /// Proposes an action the engine did not select itself (a routine's "then double
     /// click"): routed like a selected one, so it waits for confirmation when its rules say
     /// so. Returns the action awaiting confirmation, if any.
