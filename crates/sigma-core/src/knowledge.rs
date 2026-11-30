@@ -854,7 +854,11 @@ impl SigmaEngine {
         if let Some(crate::told::Reply::Answer(a)) = &told {
             return Some(a.clone());
         }
-        self.answer_builtin(text).or_else(|| told.map(|r| r.text()))
+        // What Sigma once looked up on the web comes after its own knowledge, so a question
+        // asked again is answered without the network (see [`crate::web`]).
+        self.answer_builtin(text)
+            .or_else(|| self.learned.answer(text).map(String::from))
+            .or_else(|| told.map(|r| r.text()))
     }
 
     /// [`answer_text`](Self::answer_text) from the built-in and imported knowledge only.

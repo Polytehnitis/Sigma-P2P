@@ -324,6 +324,44 @@ impl FactorStore {
         self.load_sentences(keys::ROUTINE, crate::routines::MAX_ROUTINE, crate::routines::MAX_ROUTINES)
     }
 
+    /// Keeps an answer Sigma looked up on the web (see [`crate::web`]). It is a register, so
+    /// it reaches the user's paired devices and nowhere else.
+    pub fn save_learned(&self, question: &str, answer: &str) -> StoreResult<()> {
+        let (question, answer) = (question.trim(), answer.trim());
+        if crate::web::key(question).is_empty()
+            || answer.is_empty()
+            || answer.chars().count() > crate::web::MAX_ANSWER + 40
+        {
+            return Err("question or answer is empty or too long".into());
+        }
+        let value = postcard::to_allocvec(&(question.to_string(), answer.to_string()))?;
+        self.write(|tx| stamp(tx, &keys::learned(question), Some(value)))
+    }
+
+    /// Forgets a learned answer, on all of the user's paired devices. Returns whether it was
+    /// kept.
+    pub fn delete_learned(&self, question: &str) -> StoreResult<bool> {
+        self.delete_sentence(&keys::learned(question))
+    }
+
+    /// Every learned `(question, answer)`, this device's and those synced, oldest first.
+    pub fn load_learned(&self) -> StoreResult<Vec<(String, String)>> {
+        let state = self.export_sync_state()?;
+        let mut out: Vec<(u64, (String, String))> = Vec::new();
+        for (key, register) in state.registers.range(keys::LEARNED.to_string()..) {
+            let Some(k) = key.strip_prefix(keys::LEARNED) else { break };
+            let pair = register.value.as_deref().and_then(|v| postcard::from_bytes::<(String, String)>(v).ok());
+            if let Some((q, a)) = pair {
+                if crate::web::key(&q) == k && a.chars().count() <= crate::web::MAX_ANSWER + 40 {
+                    out.push((register.stamp.clock, (q, a)));
+                }
+            }
+        }
+        out.sort();
+        out.truncate(crate::web::MAX_LEARNED);
+        Ok(out.into_iter().map(|(_, p)| p).collect())
+    }
+
     fn save_sentence(&self, key: &str, sentence: &str, max: usize) -> StoreResult<()> {
         let sentence = sentence.trim();
         if sentence.is_empty() || sentence.chars().count() > max {
@@ -474,6 +512,7 @@ impl FactorStore {
         let mut compiled = Vec::new();
         // A paired device told (or forgot) something: everything told is read again, in order.
         let mut told = false;
+        let mut learned = false;
         let mut routines = false;
         for key in &report.changed {
             if let Some(name) = key.strip_prefix(keys::SKILL) {
@@ -509,6 +548,8 @@ impl FactorStore {
                 told = true;
             } else if key.starts_with(keys::ROUTINE) {
                 routines = true;
+            } else if key.starts_with(keys::LEARNED) {
+                learned = true;
             } else if key == keys::GOALS {
                 engine.goal_stack = self.load_goal_stack()?;
             } else if key == keys::PREFERENCES {
@@ -547,6 +588,9 @@ impl FactorStore {
         }
         if told {
             engine.load_told(&self.load_told()?);
+        }
+        if learned {
+            engine.load_learned(&self.load_learned()?);
         }
         if routines {
             engine.load_routines(&self.load_routines()?, &self.load_phrases()?);

@@ -62,6 +62,7 @@ pub mod substate;
 pub mod svs;
 pub mod sync;
 pub mod told;
+pub mod web;
 pub mod wordnet;
 
 use ndarray::{ArrayD, Dimension, IxDyn};
@@ -490,6 +491,8 @@ pub struct SigmaEngine {
     ontologies: Vec<Arc<owl::InstalledOntology>>,
     /// What the user told Sigma in plain English, and what follows from it (see [`told`]).
     told: told::ToldKb,
+    /// Answers Sigma looked up on the web, by question (see [`web`]).
+    learned: web::Learned,
     /// "When X, do Y" routines (see [`routines`]).
     routines: routines::Routines,
     /// While a retrieval runs, the factors connected to its knowledge base: the others cannot
@@ -1994,5 +1997,7 @@ mod tests_told;
 mod tests_tooling;
 #[cfg(test)]
 mod tests_v2;
+#[cfg(test)]
+mod tests_web;
 #[cfg(test)]
 mod tests_wordnet;

@@ -371,6 +371,9 @@ void main() {
         'list my Documents folder',
         'read the folder names',
         'a dog?',
+        'google the speed of light',
+        'look up Ada Lovelace',
+        'search Google for Marie Curie',
       ]) {
         expect(looksLikeQuestion(q), isTrue, reason: q);
       }
