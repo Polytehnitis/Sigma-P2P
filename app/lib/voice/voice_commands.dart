@@ -88,10 +88,17 @@ class VoiceCommands {
             i.route == InterpretationRoute.fastPath);
     if (!direct) {
       final question = (said ?? i.normalized).trim();
+      // "When the NAS is mounted, back up." or "Obama became president in 2009." is a
+      // statement to remember, even though it starts like (or has a number like) a question.
+      final statement = looksLikeStatement(question);
+      if (statement) {
+        final told = await actions.tell(question);
+        if (told != null && told.isNotEmpty) return VoiceReply(told);
+      }
       if (looksLikeQuestion(question)) {
         final answer = await actions.answer(question);
         if (answer != null && answer.isNotEmpty) return VoiceReply(answer);
-      } else if (question.isNotEmpty) {
+      } else if (!statement && question.isNotEmpty) {
         final told = await actions.tell(question);
         if (told != null && told.isNotEmpty) return VoiceReply(told);
       }
@@ -214,6 +221,15 @@ const _questionWords = {
 /// Whether `text` asks something (rather than tells Sigma to do something or that something
 /// is so): it ends with a question mark, starts with a question word, or has a number in it
 /// ("47 plus 38").
+/// Whether an utterance reads as a statement to remember first: it ends with a full stop or
+/// an exclamation mark, or it is a conditional ("when …, …", "if …, …").
+bool looksLikeStatement(String text) {
+  final t = text.trim().toLowerCase();
+  if (t.isEmpty || t.endsWith('?')) return false;
+  if (t.endsWith('.') || t.endsWith('!')) return true;
+  return RegExp(r'^(when|whenever|if|once)\b').hasMatch(t) && t.contains(',');
+}
+
 bool looksLikeQuestion(String text) {
   final t = text.trim().toLowerCase();
   if (t.isEmpty) return false;

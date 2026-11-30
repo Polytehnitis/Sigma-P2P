@@ -5,7 +5,7 @@ use anyhow::{anyhow, Context, Result};
 use sigma_backup::BackupPlan;
 use sigma_core::substate::offered_to_peers;
 use sigma_core::{
-    crypto, desktop, files, language, ActionManifest, ActionSpec, ConfirmationGate, DesktopAction,
+    crypto, desktop, files, language, routines, ActionManifest, ActionSpec, ConfirmationGate, DesktopAction,
     Emotion as CoreEmotion, FactorStore, ImpasseKind, NodeIdentity, PredicateRole, PredicateSchema, SigmaEngine,
     SkillPackage, QUARANTINE,
 };
@@ -164,6 +164,9 @@ pub struct CognitiveStep {
     pub desktop_events: Vec<DesktopEvent>,
     /// Desktop control after this step (the failsafe may have stopped it).
     pub desktop: DesktopStatus,
+    /// Routines ("when X, do Y") that fired on this step's observations, as they were said.
+    /// Their goals were pushed.
+    pub routines_fired: Vec<String>,
 }
 
 /// One desktop or file action the actuator performed or refused.
@@ -272,6 +275,8 @@ pub fn init_agent(storage_dir: String, swarm_passphrase: String, bootstrap_peers
     });
     // Changes synced from the user's other devices go straight into the live engine.
     let phrases = Arc::new(Mutex::new(store.load_phrases().map_err(err)?));
+    // "When X, do Y" routines, read against the predicates the restored skills brought.
+    let _ = engine.lock().unwrap().load_routines(&store.load_routines().map_err(err)?, &phrases.lock().unwrap());
     let (e, n, s, p) = (engine.clone(), node.clone(), store.clone(), phrases.clone());
     rt.spawn(async move {
         while let Some(report) = synced.recv().await {
@@ -330,8 +335,11 @@ pub fn run_cognitive_step(evidence: Vec<Evidence>, active_goals: Vec<String>) ->
         }
         None => Vec::new(),
     };
+    let mut routines_fired = Vec::new();
     let out = {
         let mut engine = a.engine.lock().unwrap();
+        let mut observed: Vec<(String, usize)> = seen.iter().map(|(p, v)| (p.clone(), *v)).collect();
+        observed.extend(evidence.iter().map(|e| (e.predicate.clone(), e.value as usize)));
         for (predicate, value) in seen {
             let p = PredicateSchema::binary(&predicate, PredicateRole::Context);
             if engine.register_predicate(&p).is_ok() {
@@ -346,6 +354,11 @@ pub fn run_cognitive_step(evidence: Vec<Evidence>, active_goals: Vec<String>) ->
             }
             engine.set_evidence(&ev.predicate, ev.value as usize).map_err(err)?;
         }
+        // Routines whose condition just became true push their goals.
+        let fired = engine.fire_routines(&observed);
+        routines_fired.extend(fired.iter().map(|r| r.sentence.clone()));
+        let mut active_goals = active_goals;
+        active_goals.extend(fired.into_iter().flat_map(|r| r.then));
         for goal in active_goals.iter().filter(|g| !g.trim().is_empty()) {
             // Asked again for a goal Sigma achieved itself (another backup): it is open again.
             if a.achieved.lock().unwrap().remove(goal.trim()) {
@@ -410,6 +423,7 @@ pub fn run_cognitive_step(evidence: Vec<Evidence>, active_goals: Vec<String>) ->
         undo_stack,
         desktop_events,
         desktop: status(a),
+        routines_fired,
     })
 }
 
@@ -929,18 +943,36 @@ pub fn tell_sigma(text: String) -> Result<Option<String>> {
     let forget = trimmed.get(..12).filter(|p| p.eq_ignore_ascii_case("forget that "));
     if forget.is_some() {
         let original = &trimmed[12..];
-        let stored = a.store.delete_told(original).map_err(err)?;
-        let known = a.engine.lock().unwrap().forget_told(original);
+        let stored = a.store.delete_told(original).map_err(err)? | a.store.delete_routine(original).map_err(err)?;
+        let known = {
+            let mut engine = a.engine.lock().unwrap();
+            engine.forget_told(original) | engine.remove_routine(original)
+        };
         return Ok(Some(if stored || known {
             "OK, I forgot that.".to_string()
         } else {
             "You never told me that.".to_string()
         }));
     }
+    // "When the NAS is mounted, back up my files": a routine, if its parts are the agent's
+    // own predicates and goals (sigma_core::routines); otherwise maybe a rule to remember.
+    let routine = {
+        let engine = a.engine.lock().unwrap();
+        let predicates: Vec<PredicateSchema> =
+            engine.variables().iter().map(|v| v.schema.clone()).filter(|p| !p.name.starts_with('@')).collect();
+        routines::parse_routine(&text, &predicates, &a.phrases.lock().unwrap())
+    };
+    if let Ok(r) = routine {
+        a.store.save_routine(&r.sentence).map_err(err)?;
+        let reply = routines::describe(&r);
+        a.engine.lock().unwrap().add_routine(r).map_err(err)?;
+        return Ok(Some(reply));
+    }
     let mut engine = a.engine.lock().unwrap();
     let reply = match engine.tell(&text) {
         Ok(reply) => reply,
-        Err(_) => return Ok(None),
+        // Said like a routine, but a part of it is not understood: say which.
+        Err(_) => return Ok(routine.err().filter(|e| e.starts_with("I don't know"))),
     };
     let sentence = engine.told().entries().last().map(|e| e.sentence.clone()).unwrap_or_default();
     drop(engine);
@@ -949,6 +981,21 @@ pub fn tell_sigma(text: String) -> Result<Option<String>> {
         return Err(err(e));
     }
     Ok(Some(reply))
+}
+
+/// The "when X, do Y" routines, as they were said, oldest first.
+pub fn routine_sentences() -> Result<Vec<String>> {
+    let a = agent()?;
+    let engine = a.engine.lock().unwrap();
+    Ok(engine.routines().iter().map(|r| r.sentence.clone()).collect())
+}
+
+/// Forgets a routine, on all of the user's paired devices. False if there was none.
+pub fn forget_routine(sentence: String) -> Result<bool> {
+    let a = agent()?;
+    let stored = a.store.delete_routine(&sentence).map_err(err)?;
+    let known = a.engine.lock().unwrap().remove_routine(&sentence);
+    Ok(stored || known)
 }
 
 /// Everything the user told Sigma, oldest first.

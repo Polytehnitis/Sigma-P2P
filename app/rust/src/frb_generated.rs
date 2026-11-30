@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1488925508;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 1465568300;
 
 // Section: executor
 
@@ -337,6 +337,34 @@ fn wire__crate__api__agent__forget_phrase_impl(
             move |context| {
                 transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>((move || {
                     let output_ok = crate::api::agent::forget_phrase(api_phrase)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__agent__forget_routine_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "forget_routine",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(ptr_, rust_vec_len_, data_len_)
+            };
+            let mut deserializer = flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_sentence = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>((move || {
+                    let output_ok = crate::api::agent::forget_routine(api_sentence)?;
                     std::result::Result::Ok(output_ok)
                 })())
             }
@@ -651,6 +679,33 @@ fn wire__crate__api__agent__provide_feedback_impl(
             move |context| {
                 transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>((move || {
                     let output_ok = crate::api::agent::provide_feedback(api_reward)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__agent__routine_sentences_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "routine_sentences",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(ptr_, rust_vec_len_, data_len_)
+            };
+            let mut deserializer = flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, flutter_rust_bridge::for_generated::anyhow::Error>((move || {
+                    let output_ok = crate::api::agent::routine_sentences()?;
                     std::result::Result::Ok(output_ok)
                 })())
             }
@@ -1238,6 +1293,7 @@ impl SseDecode for crate::api::agent::CognitiveStep {
         let mut var_undoStack = <Vec<String>>::sse_decode(deserializer);
         let mut var_desktopEvents = <Vec<crate::api::agent::DesktopEvent>>::sse_decode(deserializer);
         let mut var_desktop = <crate::api::agent::DesktopStatus>::sse_decode(deserializer);
+        let mut var_routinesFired = <Vec<String>>::sse_decode(deserializer);
         return crate::api::agent::CognitiveStep {
             goal_stack: var_goalStack,
             selected_action: var_selectedAction,
@@ -1252,6 +1308,7 @@ impl SseDecode for crate::api::agent::CognitiveStep {
             undo_stack: var_undoStack,
             desktop_events: var_desktopEvents,
             desktop: var_desktop,
+            routines_fired: var_routinesFired,
         };
     }
 }
@@ -1782,34 +1839,36 @@ fn pde_ffi_dispatcher_primary_impl(
         9 => wire__crate__api__agent__desktop_status_impl(port, ptr, rust_vec_len, data_len),
         10 => wire__crate__api__agent__forget_ontology_impl(port, ptr, rust_vec_len, data_len),
         11 => wire__crate__api__agent__forget_phrase_impl(port, ptr, rust_vec_len, data_len),
-        12 => wire__crate__api__agent__forget_told_impl(port, ptr, rust_vec_len, data_len),
-        13 => wire__crate__api__agent__import_ontology_impl(port, ptr, rust_vec_len, data_len),
-        14 => wire__crate__api__agent__imported_ontologies_impl(port, ptr, rust_vec_len, data_len),
-        15 => wire__crate__api__agent__init_agent_impl(port, ptr, rust_vec_len, data_len),
-        16 => wire__crate__api__agent__init_app_impl(port, ptr, rust_vec_len, data_len),
-        17 => wire__crate__api__agent__interpret_utterance_impl(port, ptr, rust_vec_len, data_len),
-        18 => wire__crate__api__speech__load_speech_model_impl(port, ptr, rust_vec_len, data_len),
-        19 => wire__crate__api__agent__pair_device_impl(port, ptr, rust_vec_len, data_len),
-        20 => wire__crate__api__agent__paired_devices_impl(port, ptr, rust_vec_len, data_len),
-        21 => wire__crate__api__agent__perceive_impl(port, ptr, rust_vec_len, data_len),
-        22 => wire__crate__api__agent__provide_feedback_impl(port, ptr, rust_vec_len, data_len),
-        23 => wire__crate__api__agent__run_cognitive_step_impl(port, ptr, rust_vec_len, data_len),
-        24 => wire__crate__api__agent__set_action_rules_impl(port, ptr, rust_vec_len, data_len),
-        25 => wire__crate__api__agent__set_backup_plan_impl(port, ptr, rust_vec_len, data_len),
-        26 => wire__crate__api__agent__set_desktop_control_impl(port, ptr, rust_vec_len, data_len),
-        27 => wire__crate__api__agent__set_screen_perception_impl(port, ptr, rust_vec_len, data_len),
-        28 => wire__crate__api__agent__stop_desktop_control_impl(port, ptr, rust_vec_len, data_len),
-        29 => wire__crate__api__agent__sync_now_impl(port, ptr, rust_vec_len, data_len),
-        30 => wire__crate__api__agent__taught_phrases_impl(port, ptr, rust_vec_len, data_len),
-        31 => wire__crate__api__agent__teach_and_share_skill_impl(port, ptr, rust_vec_len, data_len),
-        32 => wire__crate__api__agent__teach_phrase_impl(port, ptr, rust_vec_len, data_len),
-        33 => wire__crate__api__agent__tell_sigma_impl(port, ptr, rust_vec_len, data_len),
-        34 => wire__crate__api__agent__told_sentences_impl(port, ptr, rust_vec_len, data_len),
-        35 => wire__crate__api__speech__transcribe_partial_speech_impl(port, ptr, rust_vec_len, data_len),
-        36 => wire__crate__api__speech__transcribe_speech_impl(port, ptr, rust_vec_len, data_len),
-        37 => wire__crate__api__agent__trust_peer_author_impl(port, ptr, rust_vec_len, data_len),
-        38 => wire__crate__api__agent__undo_last_action_impl(port, ptr, rust_vec_len, data_len),
-        39 => wire__crate__api__agent__unpair_device_impl(port, ptr, rust_vec_len, data_len),
+        12 => wire__crate__api__agent__forget_routine_impl(port, ptr, rust_vec_len, data_len),
+        13 => wire__crate__api__agent__forget_told_impl(port, ptr, rust_vec_len, data_len),
+        14 => wire__crate__api__agent__import_ontology_impl(port, ptr, rust_vec_len, data_len),
+        15 => wire__crate__api__agent__imported_ontologies_impl(port, ptr, rust_vec_len, data_len),
+        16 => wire__crate__api__agent__init_agent_impl(port, ptr, rust_vec_len, data_len),
+        17 => wire__crate__api__agent__init_app_impl(port, ptr, rust_vec_len, data_len),
+        18 => wire__crate__api__agent__interpret_utterance_impl(port, ptr, rust_vec_len, data_len),
+        19 => wire__crate__api__speech__load_speech_model_impl(port, ptr, rust_vec_len, data_len),
+        20 => wire__crate__api__agent__pair_device_impl(port, ptr, rust_vec_len, data_len),
+        21 => wire__crate__api__agent__paired_devices_impl(port, ptr, rust_vec_len, data_len),
+        22 => wire__crate__api__agent__perceive_impl(port, ptr, rust_vec_len, data_len),
+        23 => wire__crate__api__agent__provide_feedback_impl(port, ptr, rust_vec_len, data_len),
+        24 => wire__crate__api__agent__routine_sentences_impl(port, ptr, rust_vec_len, data_len),
+        25 => wire__crate__api__agent__run_cognitive_step_impl(port, ptr, rust_vec_len, data_len),
+        26 => wire__crate__api__agent__set_action_rules_impl(port, ptr, rust_vec_len, data_len),
+        27 => wire__crate__api__agent__set_backup_plan_impl(port, ptr, rust_vec_len, data_len),
+        28 => wire__crate__api__agent__set_desktop_control_impl(port, ptr, rust_vec_len, data_len),
+        29 => wire__crate__api__agent__set_screen_perception_impl(port, ptr, rust_vec_len, data_len),
+        30 => wire__crate__api__agent__stop_desktop_control_impl(port, ptr, rust_vec_len, data_len),
+        31 => wire__crate__api__agent__sync_now_impl(port, ptr, rust_vec_len, data_len),
+        32 => wire__crate__api__agent__taught_phrases_impl(port, ptr, rust_vec_len, data_len),
+        33 => wire__crate__api__agent__teach_and_share_skill_impl(port, ptr, rust_vec_len, data_len),
+        34 => wire__crate__api__agent__teach_phrase_impl(port, ptr, rust_vec_len, data_len),
+        35 => wire__crate__api__agent__tell_sigma_impl(port, ptr, rust_vec_len, data_len),
+        36 => wire__crate__api__agent__told_sentences_impl(port, ptr, rust_vec_len, data_len),
+        37 => wire__crate__api__speech__transcribe_partial_speech_impl(port, ptr, rust_vec_len, data_len),
+        38 => wire__crate__api__speech__transcribe_speech_impl(port, ptr, rust_vec_len, data_len),
+        39 => wire__crate__api__agent__trust_peer_author_impl(port, ptr, rust_vec_len, data_len),
+        40 => wire__crate__api__agent__undo_last_action_impl(port, ptr, rust_vec_len, data_len),
+        41 => wire__crate__api__agent__unpair_device_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -1924,6 +1983,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::agent::CognitiveStep {
             self.undo_stack.into_into_dart().into_dart(),
             self.desktop_events.into_into_dart().into_dart(),
             self.desktop.into_into_dart().into_dart(),
+            self.routines_fired.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -2386,6 +2446,7 @@ impl SseEncode for crate::api::agent::CognitiveStep {
         <Vec<String>>::sse_encode(self.undo_stack, serializer);
         <Vec<crate::api::agent::DesktopEvent>>::sse_encode(self.desktop_events, serializer);
         <crate::api::agent::DesktopStatus>::sse_encode(self.desktop, serializer);
+        <Vec<String>>::sse_encode(self.routines_fired, serializer);
     }
 }
 
