@@ -428,8 +428,8 @@ mod x11_screen {
             let active = self.active_window();
             let mut out = Vec::new();
             // Bottom to top in the list: reversed, so the front window comes first.
-            for chunk in list.chunks_exact(4).rev() {
-                let window = u32::from_ne_bytes(chunk.try_into().expect("four bytes"));
+            for chunk in list.as_chunks::<4>().0.iter().rev() {
+                let window = u32::from_ne_bytes(*chunk);
                 let pid = pid_atom
                     .and_then(|a| self.property(window, a, AtomEnum::CARDINAL.into()))
                     .and_then(|p| Some(u32::from_ne_bytes(p.get(..4)?.try_into().ok()?)));
