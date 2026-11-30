@@ -50,13 +50,18 @@ pub fn detect(image: &Image, read: &[Rect]) -> Vec<Element> {
         }
         let fill = s.count as f32 / r.area().max(1) as f32;
         let hollow = !s.merged && r.w >= 16 && r.h >= 12 && fill < 0.45 && middle_is_empty(&labels, w, &s);
-        let kind = if hollow {
+        // A dark or soft video or photo has edges mostly at its border, so it looks like a
+        // frame; its many colours inside say it is a picture.
+        let colourful = r.w >= 48 && r.h >= 40 && colours(image, r.grown(-2)) >= 40;
+        let kind = if hollow && colourful {
+            Kind::Picture
+        } else if hollow {
             if r.h <= 80 && r.w <= 640 {
                 Kind::Box
             } else {
                 continue; // a panel: its contents are shapes of their own
             }
-        } else if r.w >= 48 && r.h >= 40 && colours(image, r) >= 40 {
+        } else if colourful {
             Kind::Picture
         } else if (MIN_ICON..=MAX_ICON).contains(&r.w)
             && (MIN_ICON..=MAX_ICON).contains(&r.h)

@@ -173,9 +173,14 @@ impl Scene {
                     return Err("that description is too deeply nested for me".into());
                 }
                 let a = self.find_nested(anchor, depth + 1)?;
-                candidates.retain(|e| e.rect != a.element.rect && related(*rel, &a.element.rect, &e.rect));
+                // A named link often spans its icon and its words ("Saved" in a side menu):
+                // the words themselves are the anchor, so the icon is left of it.
+                let at = self.words_within(&a.element).unwrap_or(a.element.rect);
+                candidates.retain(|e| {
+                    e.rect != a.element.rect && at.covered_by(&e.rect) < 0.5 && related(*rel, &at, &e.rect)
+                });
                 // Nearest first.
-                candidates.sort_by_key(|e| gap(*rel, &a.element.rect, &e.rect));
+                candidates.sort_by_key(|e| gap(*rel, &at, &e.rect));
                 Some(*rel)
             }
             None => None,
@@ -215,6 +220,22 @@ impl Scene {
         };
         let e = pick.ok_or_else(|| format!("I only see {of} that fit \"{said}\""))?;
         Ok(Found { element: (*e).clone(), point: e.center(), of: if q.ordinal.is_some() { 1 } else { of } })
+    }
+
+    /// Where the words a named element says were read inside it, if they were.
+    fn words_within(&self, e: &Element) -> Option<Rect> {
+        if !matches!(e.kind, Kind::Named(_)) {
+            return None;
+        }
+        let said = norm_words(e.text.as_deref()?);
+        let mut rects = self
+            .lines
+            .iter()
+            .flat_map(|l| &l.words)
+            .filter(|w| w.rect.covered_by(&e.rect) > 0.8 && said.contains(&norm(&w.text)))
+            .map(|w| w.rect);
+        let first = rects.next()?;
+        Some(rects.fold(first, |r, w| r.union(&w)))
     }
 
     /// The text on the screen in reading order, one line each, cut short when long.

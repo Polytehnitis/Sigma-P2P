@@ -286,3 +286,30 @@ fn full_hd_timing() {
     let s = see(&c.image(), Vec::new(), Vec::new());
     eprintln!("{} elements in {:?}", s.elements.len(), t.elapsed());
 }
+
+#[test]
+fn a_named_link_spanning_its_icon_anchors_at_its_words() {
+    // A side-menu link "Saved": the platform's box spans its icon and its word.
+    let mut c = Canvas::new(400, 200, WHITE);
+    c.ring(30, 50, 10, RED);
+    let saved = line(&[("Saved", 60)], 42);
+    c.word(saved.words[0].rect, DARK);
+    let named = vec![Named { name: "Saved".into(), role: "link".into(), rect: Rect::new(10, 30, 120, 40) }];
+    let s = see(&c.image(), vec![saved], named);
+    let f = s.find("the icon left of Saved").unwrap();
+    assert!(f.element.rect.contains_point((30, 50)), "{f:?}");
+}
+
+#[test]
+fn a_dark_video_with_soft_edges_is_a_picture() {
+    let mut c = Canvas::new(800, 500, WHITE);
+    // A dark frame whose inside changes gently: few edges, many colours.
+    for y in 100..400 {
+        for x in 100..700 {
+            c.set(x, y, [(x / 8) as u8, (y / 6) as u8, ((x + y) / 10) as u8]);
+        }
+    }
+    let s = see(&c.image(), Vec::new(), Vec::new());
+    let f = s.find("the picture").unwrap();
+    assert!(f.element.rect.covered_by(&Rect::new(100, 100, 600, 300)) > 0.9, "{f:?}");
+}
