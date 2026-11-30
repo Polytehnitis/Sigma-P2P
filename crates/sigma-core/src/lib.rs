@@ -42,6 +42,7 @@ pub mod memory;
 pub mod mind;
 pub mod neural;
 pub mod opencyc;
+pub mod operators;
 pub mod parametric;
 pub mod parse;
 pub mod particles;
@@ -308,6 +309,12 @@ pub struct CycleOutcome {
     /// Working memory that action patterns replaced at the end of the cycle (predicates with
     /// Sigma's `replace` option), as `(atom, value)`.
     pub replaced: Vec<(String, usize)>,
+    /// Decomposed operators being carried out in substates, outermost first (see
+    /// [`operators`]). A selected decomposed operator opens one instead of entering the motor
+    /// buffer.
+    pub operator_stack: Vec<operators::OperatorFrame>,
+    /// Decomposed operators applied at the start of this cycle (their goal was achieved).
+    pub completed_operators: Vec<String>,
 }
 
 /// A particle message over a continuous predicate: weighted samples of its value.
@@ -444,6 +451,10 @@ pub struct SigmaEngine {
     /// Factors of installed knowledge that no stacked goal reaches, left out of message passing
     /// during a decision cycle (see [`SigmaEngine::idle_knowledge_mask`]).
     idle: Option<Vec<bool>>,
+    /// Actions carried out by substates: action -> completion goal (see [`operators`]).
+    decompositions: HashMap<String, String>,
+    /// Decomposed operators being carried out, outermost first.
+    operator_stack: Vec<operators::OperatorFrame>,
 }
 
 impl SigmaEngine {
@@ -959,6 +970,7 @@ impl SigmaEngine {
         // Appraise what changed since the last cycle, before elaborating on it.
         let open = self.goal_stack.len();
         let progress = self.pop_satisfied_goals().len() as f32 / open.max(1) as f32;
+        let completed_operators = self.settle_operators();
         let surprise = self.surprise();
         let mut appraisal = Appraisal {
             desirability: (progress + std::mem::take(&mut self.last_reward)).clamp(-1.0, 1.0),
@@ -975,7 +987,13 @@ impl SigmaEngine {
             self.idle = None;
             self.appraisal = self.appraise(appraisal, false);
             let replaced = self.replace_working_memory();
-            return CycleOutcome { appraisal: self.appraisal.clone(), replaced, ..CycleOutcome::default() };
+            self.operator_stack.clear();
+            return CycleOutcome {
+                appraisal: self.appraisal.clone(),
+                replaced,
+                completed_operators,
+                ..CycleOutcome::default()
+            };
         };
         // Appraisals of the situation enter the graph before elaboration, so skills can
         // condition on them this cycle (control and being stuck come from the last decision).
@@ -1077,6 +1095,8 @@ impl SigmaEngine {
             chunk,
             operators: operators.into_iter().map(|(v, p)| (self.vars[v].schema.name.clone(), p)).collect(),
             replaced: Vec::new(),
+            operator_stack: Vec::new(),
+            completed_operators,
         };
         outcome.replaced = self.replace_working_memory();
         self.trace = Some(Trace { factors: active, marginals });
@@ -1085,8 +1105,12 @@ impl SigmaEngine {
         self.idle = None;
         self.episodic.record(self.goal_stack.clone(), self.working_memory(), outcome.selected_action.clone());
         if let Some(action) = outcome.selected_action.clone() {
-            outcome.awaiting_confirmation = self.dispatch(action);
+            // A decomposed operator opens a substate instead of entering the motor buffer.
+            if !self.begin_operator(&action) {
+                outcome.awaiting_confirmation = self.dispatch(action);
+            }
         }
+        outcome.operator_stack = self.operator_stack.clone();
         self.percepts.clear();
         self.particle_percepts.clear();
         self.forget_transient();
@@ -1841,6 +1865,8 @@ mod tests_models;
 mod tests_neural;
 #[cfg(test)]
 mod tests_opencyc;
+#[cfg(test)]
+mod tests_operators;
 #[cfg(test)]
 mod tests_options;
 #[cfg(test)]
