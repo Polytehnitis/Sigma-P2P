@@ -66,7 +66,7 @@ pub use desktop::DesktopAction;
 pub use graph_memory::{ActionModel, LearnedModels};
 pub use language::{Intent, Interpretation, PhraseBook, Route};
 pub use map::MapEstimate;
-pub use memory::{Episode, EpisodicMemory, SemanticMemory, SemanticRecall};
+pub use memory::{Episode, EpisodeQuery, EpisodeRecall, EpisodicMemory, SemanticMemory, SemanticRecall};
 pub use mind::{Appraisal, Emotion, MindModel, OtherAgent};
 pub use plm::Plm;
 pub use program::{
