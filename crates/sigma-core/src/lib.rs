@@ -54,6 +54,7 @@ pub mod soar_rules;
 pub mod storage;
 pub mod substate;
 pub mod sync;
+pub mod told;
 pub mod wordnet;
 
 use ndarray::{ArrayD, Dimension, IxDyn};
@@ -452,6 +453,8 @@ pub struct SigmaEngine {
     pub activation: activation::Activation,
     /// Imported OWL ontologies (see [`owl`]), whose knowledge bases are in `knowledge`.
     ontologies: Vec<Arc<owl::InstalledOntology>>,
+    /// What the user told Sigma in plain English, and what follows from it (see [`told`]).
+    told: told::ToldKb,
     /// While a retrieval runs, the factors connected to its knowledge base: the others cannot
     /// change its result, so they sit out message passing (see [`SigmaEngine::ask`]).
     scope: std::sync::RwLock<Option<Vec<bool>>>,
@@ -1912,6 +1915,8 @@ mod tests_soar_rules;
 mod tests_substates;
 #[cfg(test)]
 mod tests_sync;
+#[cfg(test)]
+mod tests_told;
 #[cfg(test)]
 mod tests_tooling;
 #[cfg(test)]

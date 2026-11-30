@@ -58,6 +58,9 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
   AgentInfo? _info;
   List<String> _devices = const [];
   List<OntologyInfo> _ontologies = const [];
+
+  /// What the user told Sigma in plain English, oldest first.
+  List<String> _told = const [];
   CognitiveStep? _step;
   ConfirmationRequest? _pending;
   List<String> _undoStack = const [];
@@ -185,6 +188,7 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
     );
     final devices = await pairedDevices();
     final ontologies = await importedOntologies();
+    final told = await toldSentences();
     final plan = await backupPlan();
     _backupSources.text = plan.sources.join('\n');
     _backupDestination.text = plan.destination;
@@ -192,6 +196,7 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
       _info = info;
       _devices = devices;
       _ontologies = ontologies;
+      _told = told;
       _speechModel = SpeechModelStore(Directory('${dir.path}/sigma/speech'));
     });
     // The spoken-replies choice is kept with Sigma's other data.
@@ -287,9 +292,11 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
     final reached = await syncNow();
     final devices = await pairedDevices();
     final ontologies = await importedOntologies();
+    final told = await toldSentences();
     setState(() {
       _devices = devices;
       _ontologies = ontologies;
+      _told = told;
     });
     _toast('Synced with $reached of ${devices.length} device(s)');
   });
@@ -705,6 +712,22 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
   Future<String?> answer(String question) => answerQuestion(text: question);
 
   @override
+  Future<String?> tell(String sentence) async {
+    final reply = await tellSigma(text: sentence);
+    if (reply != null) {
+      final told = await toldSentences();
+      setState(() => _told = told);
+    }
+    return reply;
+  }
+
+  Future<void> _forgetTold(String sentence) => _guard(() async {
+    await forgetTold(sentence: sentence);
+    final told = await toldSentences();
+    setState(() => _told = told);
+  });
+
+  @override
   Future<void> feedback(double reward) => provideFeedback(reward: reward);
 
   @override
@@ -1042,6 +1065,33 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
                     onPressed: _busy ? null : () => _forgetOntology(o),
                     icon: const Icon(Icons.delete_outline),
                   ),
+                ),
+              const Text(
+                'You can also tell Sigma facts and rules in plain English, '
+                'typed or spoken: "Cuba is a hostile nation.", "When an '
+                'American sells weapons to a hostile nation, that American is '
+                'a criminal." Then ask "Who is a criminal?". Say "forget '
+                'that …" to take one back.',
+              ),
+              if (_told.isNotEmpty)
+                ExpansionTile(
+                  key: const Key('told'),
+                  tilePadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.record_voice_over),
+                  title: Text('What you told me (${_told.length})'),
+                  children: [
+                    for (final t in _told)
+                      ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(t),
+                        trailing: IconButton(
+                          tooltip: 'Forget',
+                          onPressed: _busy ? null : () => _forgetTold(t),
+                          icon: const Icon(Icons.delete_outline),
+                        ),
+                      ),
+                  ],
                 ),
               Wrap(
                 spacing: 8,

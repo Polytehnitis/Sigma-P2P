@@ -240,6 +240,8 @@ pub fn init_agent(storage_dir: String, swarm_passphrase: String, bootstrap_peers
     // OWL ontologies the user imported here or on a paired device; one that no longer
     // installs is skipped rather than stopping the agent.
     let _ = store.install_ontologies(&mut engine).map_err(err)?;
+    // What the user told Sigma in plain English, here or on a paired device (sigma_core::told).
+    let _ = engine.load_told(&store.load_told().map_err(err)?);
     // Sigma's first skill: back up the user's files to reach GoalBackup (see sigma_core::files).
     // Saved like a taught skill, so what it learns persists and follows the user's devices.
     if engine.export_skill(files::BACKUP_SKILL).is_none() {
@@ -914,6 +916,54 @@ pub fn answer_question(text: String) -> Result<Option<String>> {
     let a = agent()?;
     let answer = a.engine.lock().unwrap().answer_text(&text);
     Ok(answer)
+}
+
+/// Reads what the user said as a fact or a rule to remember ("Cuba is a hostile nation.",
+/// "When an American sells weapons to a hostile nation, that American is a criminal."), or
+/// as a request to forget one ("forget that Cuba is a hostile nation"). Returns Sigma's reply,
+/// or None when it is not a statement (a command or a request is left to the caller). What
+/// is remembered is kept, and reaches the user's paired devices.
+pub fn tell_sigma(text: String) -> Result<Option<String>> {
+    let a = agent()?;
+    let trimmed = text.trim();
+    let forget = trimmed.get(..12).filter(|p| p.eq_ignore_ascii_case("forget that "));
+    if forget.is_some() {
+        let original = &trimmed[12..];
+        let stored = a.store.delete_told(original).map_err(err)?;
+        let known = a.engine.lock().unwrap().forget_told(original);
+        return Ok(Some(if stored || known {
+            "OK, I forgot that.".to_string()
+        } else {
+            "You never told me that.".to_string()
+        }));
+    }
+    let mut engine = a.engine.lock().unwrap();
+    let reply = match engine.tell(&text) {
+        Ok(reply) => reply,
+        Err(_) => return Ok(None),
+    };
+    let sentence = engine.told().entries().last().map(|e| e.sentence.clone()).unwrap_or_default();
+    drop(engine);
+    if let Err(e) = a.store.save_told(&sentence) {
+        a.engine.lock().unwrap().forget_told(&sentence);
+        return Err(err(e));
+    }
+    Ok(Some(reply))
+}
+
+/// Everything the user told Sigma, oldest first.
+pub fn told_sentences() -> Result<Vec<String>> {
+    let a = agent()?;
+    let engine = a.engine.lock().unwrap();
+    Ok(engine.told().entries().iter().map(|e| e.sentence.clone()).collect())
+}
+
+/// Forgets a told sentence, on all of the user's paired devices. False if it was not told.
+pub fn forget_told(sentence: String) -> Result<bool> {
+    let a = agent()?;
+    let stored = a.store.delete_told(&sentence).map_err(err)?;
+    let known = a.engine.lock().unwrap().forget_told(&sentence);
+    Ok(stored || known)
 }
 
 /// An imported OWL ontology.
