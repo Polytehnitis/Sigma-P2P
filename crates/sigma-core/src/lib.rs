@@ -52,6 +52,7 @@ pub mod rosie;
 pub mod storage;
 pub mod substate;
 pub mod sync;
+pub mod wordnet;
 
 use ndarray::{ArrayD, Dimension, IxDyn};
 use serde::{Deserialize, Serialize};
@@ -1907,3 +1908,5 @@ mod tests_sync;
 mod tests_tooling;
 #[cfg(test)]
 mod tests_v2;
+#[cfg(test)]
+mod tests_wordnet;
