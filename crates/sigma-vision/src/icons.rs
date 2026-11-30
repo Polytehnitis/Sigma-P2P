@@ -249,8 +249,7 @@ fn load(bytes: &[u8]) -> Option<Vec<Layer>> {
         s
     };
     let u32le = |b: &[u8]| u32::from_le_bytes(b.try_into().expect("4 bytes")) as usize;
-    let f32s =
-        |b: &[u8]| b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().expect("4 bytes"))).collect::<Vec<_>>();
+    let f32s = |b: &[u8]| b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect::<Vec<_>>();
     let mut layers = Vec::new();
     for _ in 0..5 {
         let out = u32le(take(4)?);
@@ -346,7 +345,7 @@ mod tests {
     #[test]
     fn matches_the_trained_network() {
         let bytes = include_bytes!("icons_fixture.bin");
-        let floats: Vec<f32> = bytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        let floats: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
         let (inputs, expected) = floats.split_at(3 * N * N);
         for k in 0..3 {
             let got = logits(&inputs[k * N * N..(k + 1) * N * N]);
