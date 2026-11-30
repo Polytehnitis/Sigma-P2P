@@ -93,3 +93,13 @@ fn routines_are_stored_and_synced() {
     let failed = SigmaEngine::new().load_routines(&a.load_routines().unwrap(), &PhraseBook::default());
     assert_eq!(failed.len(), 1);
 }
+
+/// "When …, open notepad": a routine may name a desktop command; it still asks first.
+#[test]
+fn a_routine_can_open_an_app() {
+    let preds = vec![PredicateSchema::binary("LightsOn", PredicateRole::Context)];
+    let r =
+        crate::routines::parse_routine("When the lights are on, open notepad", &preds, &Default::default()).unwrap();
+    assert_eq!(r.then, vec!["desktop.open(notepad)".to_string()]);
+    assert!(crate::routines::describe(&r).contains("I will open \"notepad\""));
+}

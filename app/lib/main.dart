@@ -771,8 +771,15 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
   bool get canUndo => _undoStack.isNotEmpty;
 
   @override
+  bool get desktopControl => _desktop?.control ?? false;
+
+  @override
+  String actionWords(String action) => _actionWords(action);
+
+  @override
   Future<void> setGoal(String goal) async {
-    _goal.text = goal;
+    // A desktop command is done once, not kept as the goal to run again.
+    if (!goal.startsWith('desktop.')) _goal.text = goal;
     await _cycle(const [], [goal]);
   }
 

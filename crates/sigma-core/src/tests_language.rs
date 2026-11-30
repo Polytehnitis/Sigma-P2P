@@ -283,3 +283,17 @@ fn now_is_a_request_not_a_report() {
     }
     assert_eq!(intent("the backup is done now"), observe("GoalBackup", 1));
 }
+
+/// "Double click" and "open notepad" are desktop commands, taken as said.
+#[test]
+fn desktop_commands_are_understood() {
+    let goal = |a: &str| Some(Intent::SetGoal(a.into()));
+    assert_eq!(intent("double click"), goal("desktop.double_click"));
+    assert_eq!(intent("open notepad"), goal("desktop.open(notepad)"));
+    assert_eq!(intent("Type yes"), goal("desktop.type(yes)"));
+    assert_eq!(intent("press ctrl s"), goal("desktop.key(ctrl+s)"));
+    // The user's own predicates still come first, and other commands are untouched.
+    assert_eq!(intent("back up my files"), goal("GoalBackup"));
+    assert_eq!(intent("yes"), Some(Intent::ConfirmRequested));
+    assert_eq!(intent("undo that"), Some(Intent::Undo));
+}

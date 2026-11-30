@@ -357,8 +357,19 @@ pub fn run_cognitive_step(evidence: Vec<Evidence>, active_goals: Vec<String>) ->
         // Routines whose condition just became true push their goals.
         let fired = engine.fire_routines(&observed);
         routines_fired.extend(fired.iter().map(|r| r.sentence.clone()));
-        let mut active_goals = active_goals;
-        active_goals.extend(fired.into_iter().flat_map(|r| r.then));
+        // A desktop action among the goals is a command the user gave in so many words
+        // ("double click", "open notepad"): taken once this cycle is over, without
+        // confirmation (the user chose that). One a routine names still asks first.
+        let (requested, mut active_goals): (Vec<String>, Vec<String>) =
+            active_goals.into_iter().partition(|g| desktop::is_desktop_action(g.trim()));
+        let mut proposed = Vec::new();
+        for goal in fired.into_iter().flat_map(|r| r.then) {
+            if desktop::is_desktop_action(goal.trim()) {
+                proposed.push(goal);
+            } else {
+                active_goals.push(goal);
+            }
+        }
         for goal in active_goals.iter().filter(|g| !g.trim().is_empty()) {
             // Asked again for a goal Sigma achieved itself (another backup): it is open again.
             if a.achieved.lock().unwrap().remove(goal.trim()) {
@@ -367,6 +378,12 @@ pub fn run_cognitive_step(evidence: Vec<Evidence>, active_goals: Vec<String>) ->
             engine.push_goal(goal.trim());
         }
         let out = engine.cognitive_cycle();
+        for action in &proposed {
+            engine.propose_action(action.trim());
+        }
+        for action in &requested {
+            engine.take_requested_action(action.trim()).map_err(err)?;
+        }
         // A learned chunk is kept and follows the user to their paired devices. A variablized
         // one names none of the user's own things, so it is offered to the swarm too; a ground
         // one describes the user's own situations and is not.

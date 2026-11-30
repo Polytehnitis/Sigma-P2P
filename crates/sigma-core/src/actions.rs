@@ -226,6 +226,31 @@ impl SigmaEngine {
         None
     }
 
+    /// Takes a desktop action the user asked for in so many words ("double click", "open
+    /// notepad"): it goes straight into the motor buffer, without confirmation, because the
+    /// user's own request is the approval. Only the host calls this, with what the user said;
+    /// actions the engine selects itself always go through [`Self::dispatch`]. An action
+    /// awaiting confirmation is dropped, as when the agent moves on. Anything that is not a
+    /// well-formed desktop action is refused.
+    pub fn take_requested_action(&mut self, action: &str) -> Result<(), &'static str> {
+        match desktop::DesktopAction::parse(action) {
+            Some(Ok(_)) => {}
+            Some(Err(e)) => return Err(e),
+            None => return Err("only desktop actions can be requested directly"),
+        }
+        self.safety.pending = None;
+        self.push_undo(action);
+        self.motor.push(action.to_string());
+        Ok(())
+    }
+
+    /// Proposes an action the engine did not select itself (a routine's "then double
+    /// click"): routed like a selected one, so it waits for confirmation when its rules say
+    /// so. Returns the action awaiting confirmation, if any.
+    pub fn propose_action(&mut self, action: &str) -> Option<PendingAction> {
+        self.dispatch(action.to_string())
+    }
+
     /// The action that reverses `action`: a built-in one, else the one its spec names.
     fn reverse_of(&self, action: &str) -> Option<String> {
         desktop::reverse_of(action)

@@ -42,6 +42,8 @@ pub const MIN_INTERVAL: Duration = Duration::from_millis(100);
 const MOVE_HISTORY: usize = 32;
 /// Characters typed between two checks of the stop switch.
 const TYPE_CHUNK: usize = 4;
+/// How long `desktop.open` waits for the system's search to open, and then to find the name.
+const OPEN_SEARCH_WAIT: Duration = Duration::from_millis(400);
 
 /// How a button or key is pressed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -324,6 +326,28 @@ impl DesktopControl {
                     result = result.and(up);
                 }
                 result
+            }
+            DesktopAction::Open(name) => {
+                // The system's search: Start on Windows, Spotlight (cmd+space) on macOS, the
+                // activities overview on Linux. Then the name, then Enter on the best match.
+                if cfg!(target_os = "macos") {
+                    input.key(Key::Meta, Press::Down)?;
+                    let space = input.key(Key::Space, Press::Click);
+                    input.key(Key::Meta, Press::Up)?;
+                    space?;
+                } else {
+                    input.key(Key::Meta, Press::Click)?;
+                }
+                std::thread::sleep(OPEN_SEARCH_WAIT);
+                if !self.control.is_on() {
+                    return Err("stopped while opening".into());
+                }
+                input.text(name)?;
+                std::thread::sleep(OPEN_SEARCH_WAIT);
+                if !self.control.is_on() {
+                    return Err("stopped while opening".into());
+                }
+                input.key(Key::Enter, Press::Click)
             }
         }
     }

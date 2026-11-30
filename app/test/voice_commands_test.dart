@@ -16,6 +16,11 @@ class FakeActions implements VoiceActions {
   String? pendingAction;
   @override
   bool canUndo = false;
+  @override
+  bool desktopControl = true;
+  @override
+  String actionWords(String action) =>
+      action.replaceFirst('desktop.', '').replaceAll('_', '-');
 
   @override
   Future<void> setGoal(String goal) async => calls.add('goal $goal');
@@ -182,6 +187,33 @@ void main() {
     // A partial download is not a model.
     File('${store.file.path}.part').writeAsStringSync('half');
     expect(store.installed, isFalse);
+  });
+
+  group('desktop commands', () {
+    test('run at once, with no Confirm tap', () async {
+      final r = await voice.handle(
+        heard(
+          intent(IntentKind.setGoal, predicate: 'desktop.double_click'),
+          text: 'double click',
+        ),
+        said: 'double click',
+      );
+      expect(r.text, 'OK, I will double-click where the mouse pointer is.');
+      expect(actions.calls, ['goal desktop.double_click']);
+    });
+
+    test('ask for desktop control when it is off', () async {
+      actions.desktopControl = false;
+      final r = await voice.handle(
+        heard(
+          intent(IntentKind.setGoal, predicate: 'desktop.open(notepad)'),
+          text: 'open notepad',
+        ),
+        said: 'open notepad',
+      );
+      expect(r.text, contains('Let Sigma use my mouse and keyboard'));
+      expect(actions.calls, isEmpty);
+    });
   });
 
   group('general questions', () {

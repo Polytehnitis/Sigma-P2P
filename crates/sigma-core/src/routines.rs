@@ -114,7 +114,11 @@ pub fn parse_routine(text: &str, predicates: &[PredicateSchema], phrases: &Phras
                 when.push((predicate, value))
             }
             // "when I want a backup": a goal's predicate becoming true is observable too.
-            Some(Intent::SetGoal(goal)) if confident(i.route, i.confidence) => when.push((goal, 1)),
+            Some(Intent::SetGoal(goal))
+                if confident(i.route, i.confidence) && !crate::desktop::is_desktop_action(&goal) =>
+            {
+                when.push((goal, 1))
+            }
             _ => return Err(format!("I don't know when \"{c}\" happens.")),
         }
     }
@@ -122,6 +126,8 @@ pub fn parse_routine(text: &str, predicates: &[PredicateSchema], phrases: &Phras
     for c in parts(&consequence) {
         let i = interpret(&c, 1.0, predicates, phrases);
         match i.intent {
+            // A desktop command ("then open notepad") is read from its own words.
+            Some(Intent::SetGoal(goal)) if crate::desktop::is_desktop_action(&goal) => then.push(goal),
             Some(Intent::SetGoal(goal)) if confident(i.route, i.confidence) && !other_verb(&c, &goal) => {
                 then.push(goal)
             }
@@ -152,7 +158,10 @@ pub fn describe(r: &Routine) -> String {
     let goals: Vec<String> = r
         .then
         .iter()
-        .map(|g| crate::language::name_words(g).into_iter().filter(|w| w != "goal").collect::<Vec<_>>().join(" "))
+        .map(|g| match crate::desktop::DesktopAction::parse(g) {
+            Some(Ok(a)) => a.describe(),
+            _ => crate::language::name_words(g).into_iter().filter(|w| w != "goal").collect::<Vec<_>>().join(" "),
+        })
         .collect();
     format!("OK. {}: I will {}.", capitalize(&r.sentence), goals.join(" and "))
 }

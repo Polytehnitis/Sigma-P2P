@@ -13,9 +13,15 @@
 //!    the best one is used only if it is confident enough. Otherwise the alternatives are
 //!    returned so the UI can ask "did you mean…?", and the answer can be taught.
 //!
-//! Safety. Language never selects an action and never confirms one. Action predicates are
+//! Safety. Language never confirms an action the engine selected. Action predicates are
 //! never a target, and [`Intent::ConfirmRequested`] carries nothing: the UI answers it by
 //! pointing at its own Confirm button, which alone holds the confirmation token.
+//!
+//! Desktop commands are the one exception, by the user's choice: "double click", "open
+//! notepad", "type hello", "press ctrl s" ([`crate::desktop::from_words`]) become
+//! [`Intent::SetGoal`] with the desktop action as the goal, and the host takes that action
+//! at once ([`crate::SigmaEngine::take_requested_action`]): saying it is the approval. They
+//! still need desktop control switched on, and Stop still takes it back.
 
 use crate::{PredicateRole, PredicateSchema};
 use serde::{Deserialize, Serialize};
@@ -41,7 +47,8 @@ const WORD_MATCH: f32 = 0.75;
 /// What the user wants done.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Intent {
-    /// Push a top-level goal.
+    /// Push a top-level goal. A desktop action (`desktop.double_click`) is a command the
+    /// user gave in so many words, to take now.
     SetGoal(String),
     /// The user reports that a predicate holds (`value` 1) or not (0).
     Observe { predicate: String, value: usize },
@@ -603,6 +610,9 @@ fn targets(predicates: &[PredicateSchema]) -> impl Iterator<Item = &PredicateSch
 fn allowed(intent: &Intent, predicates: &[PredicateSchema]) -> bool {
     let known = |name: &str| targets(predicates).any(|p| p.name == name);
     match intent {
+        Intent::SetGoal(g) if crate::desktop::is_desktop_action(g) => {
+            crate::desktop::DesktopAction::parse(g).is_some_and(|a| a.is_ok())
+        }
         Intent::SetGoal(g) => known(g),
         Intent::Observe { predicate, value } => *value < 2 && known(predicate),
         _ => true,
@@ -676,6 +686,18 @@ pub fn interpret(
     }
     let mut ranked: Vec<(Intent, f32)> = scored.into_iter().collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    // A desktop command ("double click", "type yes") comes before the fixed command phrases,
+    // but a goal or report the user's own predicates name confidently comes first.
+    if let Some(action) = crate::desktop::from_words(text) {
+        let named = ranked
+            .iter()
+            .filter(|(i, _)| matches!(i, Intent::SetGoal(_) | Intent::Observe { .. }))
+            .map(|r| r.1)
+            .fold(0.0, f32::max);
+        if named < FAST_PATH_SCORE {
+            return done(Intent::SetGoal(action.to_string()), 1.0, Route::FastPath, vec![]);
+        }
+    }
     if let Some((best, score)) = ranked.first().cloned() {
         let runner_up = ranked.get(1).map_or(0.0, |r| r.1);
         if score >= FAST_PATH_SCORE && score - runner_up >= FAST_PATH_MARGIN {

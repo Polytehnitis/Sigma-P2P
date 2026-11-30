@@ -36,6 +36,12 @@ abstract class VoiceActions {
 
   /// Whether there is an action to undo.
   bool get canUndo;
+
+  /// Whether Sigma may use the mouse and keyboard (the user's switch).
+  bool get desktopControl;
+
+  /// Plain words for a desktop action (`desktop.double_click` -> "double-click").
+  String actionWords(String action);
 }
 
 /// The answer to one utterance: what Sigma says, and readings to offer when it is unsure.
@@ -127,6 +133,21 @@ class VoiceCommands {
   Future<VoiceReply> run(SpokenIntent intent, {double confidence = 1}) async {
     final p = intent.predicate ?? '';
     switch (intent.kind) {
+      case IntentKind.setGoal when p.startsWith('desktop.'):
+        // A desktop command the user gave in so many words: done at once, no Confirm tap.
+        final words = actions.actionWords(p);
+        if (!actions.desktopControl) {
+          return VoiceReply(
+            'To $words, first turn on "Let Sigma use my mouse and keyboard", '
+            'then ask me again.',
+          );
+        }
+        await actions.setGoal(p);
+        // Sigma cannot find things on the screen by name yet: a click is where the pointer is.
+        final here = p.contains('click') && !p.contains('(')
+            ? ' where the mouse pointer is'
+            : '';
+        return VoiceReply('OK, I will $words$here.');
       case IntentKind.setGoal:
         await actions.setGoal(p);
         return VoiceReply('OK, I will ${humanize(p)}.');
