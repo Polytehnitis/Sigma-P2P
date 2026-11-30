@@ -23,6 +23,9 @@ class FakeActions implements VoiceActions {
       action.replaceFirst('desktop.', '').replaceAll('_', '-');
 
   @override
+  ActionOutcome? lastActionOutcome;
+
+  @override
   Future<void> setGoal(String goal) async => calls.add('goal $goal');
   @override
   Future<void> observe(
@@ -246,6 +249,41 @@ void main() {
       );
       expect(r.text, 'OK, I will double-click where the mouse pointer is.');
       expect(actions.calls, ['goal desktop.double_click']);
+    });
+
+    test('say honestly when the action did not work', () async {
+      actions.lastActionOutcome = const ActionOutcome(
+        ok: false,
+        message:
+            'I tried to open "notepad" through the system\'s search, but no window for it appeared',
+      );
+      final r = await voice.handle(
+        heard(
+          intent(IntentKind.setGoal, predicate: 'desktop.open(notepad)'),
+          text: 'open notepad',
+        ),
+        said: 'open notepad',
+      );
+      expect(r.text, startsWith('Sorry, I tried to open "notepad"'));
+      expect(r.text, isNot(contains('OK')));
+    });
+
+    test('say what was seen when it worked', () async {
+      actions.lastActionOutcome = const ActionOutcome(
+        ok: true,
+        message: 'opened "notepad": I can see "Untitled - Notepad" open',
+      );
+      final r = await voice.handle(
+        heard(
+          intent(IntentKind.setGoal, predicate: 'desktop.open(notepad)'),
+          text: 'open notepad',
+        ),
+        said: 'open notepad',
+      );
+      expect(
+        r.text,
+        'Done: opened "notepad": I can see "Untitled - Notepad" open.',
+      );
     });
 
     test('ask for desktop control when it is off', () async {

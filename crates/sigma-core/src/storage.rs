@@ -185,6 +185,8 @@ impl FactorStore {
             tx.open_table(MEMORIES)?.insert("models", models.as_slice())?;
             // Activation of knowledge identifiers stays on this device.
             tx.open_table(MEMORIES)?.insert("activation", postcard::to_allocvec(&engine.activation)?.as_slice())?;
+            // So do the action schemas planning learned (see [`crate::planner`]).
+            tx.open_table(MEMORIES)?.insert("schemas", postcard::to_allocvec(&engine.schemas)?.as_slice())?;
             for action in engine.models.actions() {
                 let bytes = postcard::to_allocvec(&engine.models.action_model(&action))?;
                 stamp(tx, &keys::model(&action), Some(bytes))?;
@@ -396,6 +398,37 @@ impl FactorStore {
         out.sort();
         out.truncate(max);
         Ok(out.into_iter().map(|(_, s)| s).collect())
+    }
+
+    /// Keeps a skill Sigma learned (see [`crate::procedures`]), replacing one of the same
+    /// name. It is a register, so it reaches the user's paired devices and nowhere else.
+    pub fn save_procedure(&self, procedure: &crate::procedures::Procedure) -> StoreResult<()> {
+        procedure.validate()?;
+        let value = postcard::to_allocvec(procedure)?;
+        self.write(|tx| stamp(tx, &keys::procedure(&procedure.name), Some(value)))
+    }
+
+    /// Forgets a learned skill, on all of the user's paired devices. Returns whether it was kept.
+    pub fn delete_procedure(&self, name: &str) -> StoreResult<bool> {
+        self.delete_sentence(&keys::procedure(name))
+    }
+
+    /// Every learned skill, this device's and those synced from paired devices, oldest first.
+    /// Skills that do not validate (or are kept under another name's key) are left out.
+    pub fn load_procedures(&self) -> StoreResult<Vec<crate::procedures::Procedure>> {
+        use crate::procedures::{Procedure, MAX_PROCEDURES};
+        let state = self.export_sync_state()?;
+        let mut out: Vec<(u64, Procedure)> = Vec::new();
+        for (key, register) in state.registers.range(keys::PROCEDURE.to_string()..) {
+            let Some(name) = key.strip_prefix(keys::PROCEDURE) else { break };
+            let p = register.value.as_deref().and_then(|v| postcard::from_bytes::<Procedure>(v).ok());
+            if let Some(p) = p.filter(|p| p.validate().is_ok() && p.key() == name) {
+                out.push((register.stamp.clock, p));
+            }
+        }
+        out.sort_by_key(|(clock, _)| *clock);
+        out.truncate(MAX_PROCEDURES);
+        Ok(out.into_iter().map(|(_, p)| p).collect())
     }
 
     /// Keeps an imported ontology (see [`crate::owl`]), replacing one of the same name. It is a
@@ -618,6 +651,9 @@ impl FactorStore {
         }
         if let Some(a) = memories.get("activation")?.and_then(|g| postcard::from_bytes(g.value()).ok()) {
             engine.activation = a;
+        }
+        if let Some(g) = memories.get("schemas")? {
+            engine.schemas = crate::planner::ActionSchemas::decode(g.value());
         }
         if let Some(g) = memories.get("models")? {
             engine.models = LearnedModels::decode(g.value())?;
