@@ -10,6 +10,7 @@
 //! (closed world) when choosing an action.
 
 pub mod actions;
+pub mod activation;
 pub mod appraisal;
 pub mod crypto;
 pub mod decision;
@@ -50,6 +51,7 @@ pub mod particles;
 pub mod plm;
 pub mod program;
 pub mod rosie;
+pub mod soar_rules;
 pub mod storage;
 pub mod substate;
 pub mod sync;
@@ -66,7 +68,7 @@ pub use desktop::DesktopAction;
 pub use graph_memory::{ActionModel, LearnedModels};
 pub use language::{Intent, Interpretation, PhraseBook, Route};
 pub use map::MapEstimate;
-pub use memory::{Episode, EpisodicMemory, SemanticMemory, SemanticRecall};
+pub use memory::{Episode, EpisodeQuery, EpisodeRecall, EpisodicMemory, SemanticMemory, SemanticRecall};
 pub use mind::{Appraisal, Emotion, MindModel, OtherAgent};
 pub use plm::Plm;
 pub use program::{
@@ -456,6 +458,8 @@ pub struct SigmaEngine {
     decompositions: HashMap<String, String>,
     /// Decomposed operators being carried out, outermost first.
     operator_stack: Vec<operators::OperatorFrame>,
+    /// Activation of knowledge identifiers, which orders retrievals (see [`activation`]).
+    pub activation: activation::Activation,
     /// Imported OWL ontologies (see [`owl`]), whose knowledge bases are in `knowledge`.
     ontologies: Vec<Arc<owl::InstalledOntology>>,
     /// While a retrieval runs, the factors connected to its knowledge base: the others cannot
@@ -1872,6 +1876,8 @@ mod tests;
 #[cfg(test)]
 mod tests_actions;
 #[cfg(test)]
+mod tests_activation;
+#[cfg(test)]
 mod tests_affine;
 #[cfg(test)]
 mod tests_continuous;
@@ -1925,6 +1931,8 @@ mod tests_particles;
 mod tests_rosie;
 #[cfg(test)]
 mod tests_smaller;
+#[cfg(test)]
+mod tests_soar_rules;
 #[cfg(test)]
 mod tests_substates;
 #[cfg(test)]
