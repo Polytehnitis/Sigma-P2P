@@ -231,3 +231,46 @@ fn recognition_hint_stays_short() {
     assert!(hint.len() <= crate::language::MAX_HINT, "{}", hint.len());
     assert!(hint.contains("stop"));
 }
+
+/// Ground atoms with arguments, as v2 skills have them.
+fn atoms() -> Vec<PredicateSchema> {
+    vec![
+        PredicateSchema::binary("Backup(usb)", Goal),
+        PredicateSchema::binary("Backup(nas)", Goal),
+        PredicateSchema::binary("TurnOff(light,kitchen)", Goal),
+        PredicateSchema::binary("TurnOff(light,bedroom)", Goal),
+        PredicateSchema::binary("Move(box,kitchen)", Goal),
+        PredicateSchema::binary("Move(kitchen,box)", Goal),
+        PredicateSchema::binary("Mounted(usb)", Context),
+        PredicateSchema::binary("Mount(usb)", Action),
+    ]
+}
+
+fn read_atoms(text: &str) -> Interpretation {
+    interpret(text, 1.0, &atoms(), &PhraseBook::default())
+}
+
+#[test]
+fn commands_carry_their_arguments() {
+    let goal = |g: &str| Some(Intent::SetGoal(g.into()));
+    assert_eq!(read_atoms("back up the usb stick").intent, goal("Backup(usb)"));
+    assert_eq!(read_atoms("please back up to the nas").intent, goal("Backup(nas)"));
+    assert_eq!(read_atoms("turn off the light in the kitchen").intent, goal("TurnOff(light,kitchen)"));
+    // Another phrase for the same verb (WordNet).
+    assert_eq!(read_atoms("switch off the light in the bedroom").intent, goal("TurnOff(light,bedroom)"));
+    // The order of the arguments decides between atoms with the same words.
+    assert_eq!(read_atoms("move the box to the kitchen").intent, goal("Move(box,kitchen)"));
+    assert_eq!(
+        read_atoms("the usb is mounted").intent,
+        Some(Intent::Observe { predicate: "Mounted(usb)".into(), value: 1 })
+    );
+}
+
+#[test]
+fn a_missing_argument_asks_which() {
+    let i = read_atoms("back up my files");
+    assert_eq!(i.intent, None, "{i:?}");
+    let offered: Vec<Intent> = i.alternatives.iter().map(|a| a.0.clone()).collect();
+    assert!(offered.contains(&Intent::SetGoal("Backup(usb)".into())), "{offered:?}");
+    assert!(offered.contains(&Intent::SetGoal("Backup(nas)".into())), "{offered:?}");
+}
