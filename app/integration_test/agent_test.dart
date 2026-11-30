@@ -158,5 +158,36 @@ void main() {
     // Errors come back as exceptions and the app keeps running.
     await expectLater(trustPeerAuthor(hexPubkey: 'zz'), throwsA(anything));
     expect(await pairedDevices(), isEmpty);
+
+    // An imported OWL ontology expands what it knows, until it is forgotten.
+    const turtle = '''
+@prefix : <http://example.org/geo#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+<http://example.org/geo> a owl:Ontology .
+:Country a owl:Class .
+:France a :Country ; :hasCapital :Paris .
+''';
+    final imported = await importOntology(
+      fileName: 'geo.ttl',
+      contents: turtle.codeUnits,
+    );
+    expect(imported.name, 'geo');
+    expect(imported.format, 'Turtle');
+    expect((imported.classes, imported.individuals), (1, 2));
+    expect((await importedOntologies()).map((o) => o.name), ['geo']);
+    expect(
+      await answerQuestion(text: 'What is the capital of France?'),
+      'The capital of France is Paris.',
+    );
+    await expectLater(
+      importOntology(fileName: 'bad.owl', contents: '<rdf:RDF>'.codeUnits),
+      throwsA(anything),
+    );
+    expect(await forgetOntology(name: 'geo'), isTrue);
+    expect(await importedOntologies(), isEmpty);
+    expect(
+      await answerQuestion(text: 'What is the capital of France?'),
+      isNull,
+    );
   });
 }
