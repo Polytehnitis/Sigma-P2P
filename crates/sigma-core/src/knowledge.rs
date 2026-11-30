@@ -724,7 +724,7 @@ impl SigmaEngine {
         let mut matches: Vec<(usize, f32, f32)> = ranked
             .iter()
             .filter(|&&(n, p)| p >= top_p * 0.5 && full(n))
-            .map(|&(n, p)| (n, p, p * self.activation.of(&kb, &kb.nodes[n]).clamp(-30.0, 30.0).exp()))
+            .map(|&(n, p)| (n, p, p * self.activation.of(kb, &kb.nodes[n]).clamp(-30.0, 30.0).exp()))
             .collect();
         matches.sort_by(|a, b| b.2.total_cmp(&a.2).then(b.1.total_cmp(&a.1)).then(a.0.cmp(&b.0)));
         let (best, confidence) = (matches[0].0, matches[0].1);
