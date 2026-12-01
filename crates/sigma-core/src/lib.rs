@@ -19,6 +19,7 @@ pub mod crypto;
 pub mod decision;
 pub mod demos;
 pub mod desktop;
+pub mod docs;
 mod exact;
 pub mod explain;
 pub mod failures;
@@ -521,6 +522,8 @@ pub struct SigmaEngine {
     learned: web::Learned,
     /// Common-sense knowledge on disk, when the user downloaded it (see [`commonsense`]).
     commonsense: Option<Arc<commonsense::Store>>,
+    /// Programming documentation on disk, when the user built a pack (see [`docs`]).
+    docs: Option<Arc<docs::Store>>,
     /// "When X, do Y" routines (see [`routines`]).
     routines: routines::Routines,
     /// While a retrieval runs, the factors connected to its knowledge base: the others cannot
@@ -2175,6 +2178,8 @@ mod tests_continuous_args;
 mod tests_decision;
 #[cfg(test)]
 mod tests_desktop;
+#[cfg(test)]
+mod tests_docs;
 #[cfg(test)]
 mod tests_exact;
 #[cfg(test)]

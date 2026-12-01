@@ -271,6 +271,15 @@ pub fn init_agent(storage_dir: String, swarm_passphrase: String, bootstrap_peers
             Err(e) => eprintln!("sigma: common-sense knowledge not loaded: {e}"),
         }
     }
+    // Programming documentation, when the user built a pack into this folder (see the
+    // `docs` example of sigma-core).
+    let docs_path = std::path::Path::new(&storage_dir).join(sigma_core::docs::FILE_NAME);
+    if docs_path.exists() {
+        match sigma_core::docs::Store::open(&docs_path) {
+            Ok(d) => engine.set_docs(Some(Arc::new(d))),
+            Err(e) => eprintln!("sigma: documentation pack not loaded: {e}"),
+        }
+    }
     engine.goal_stack = store.load_goal_stack().map_err(err)?;
     engine.preferences = store.load_preferences().map_err(err)?;
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;

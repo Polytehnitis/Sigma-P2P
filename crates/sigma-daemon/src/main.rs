@@ -325,6 +325,12 @@ async fn main() -> Result<()> {
         println!("Common sense:        {} concepts, {} assertions ({})", cs.concepts(), cs.edges(), cs.source());
         engine.set_commonsense(Some(Arc::new(cs)));
     }
+    let docs_path = args.data_dir.join(sigma_core::docs::FILE_NAME);
+    if docs_path.exists() {
+        let d = sigma_core::docs::Store::open(&docs_path).map_err(|e| anyhow!(e))?;
+        println!("Documentation:       {} topics ({})", d.topics(), d.langs().join(", "));
+        engine.set_docs(Some(Arc::new(d)));
+    }
     if let Some(n) = args.episodic_capacity {
         engine.episodic.set_capacity(n);
         store.save_memories(&engine).map_err(|e| anyhow!(e))?;
