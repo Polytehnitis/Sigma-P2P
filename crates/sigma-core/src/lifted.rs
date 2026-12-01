@@ -208,9 +208,10 @@ pub fn generalize<'a>(schemas: impl IntoIterator<Item = &'a ActionSchema>) -> Ve
                 g.preconditions.retain(|f| only_variables(&f.0) || shared.is_some_and(|w| w.contains(f)));
                 // Only worth keeping when the kind needs something done that not every case
                 // needs (a lamp plugged in), not just more facts about what it is.
-                let needs_more = g.preconditions.iter().any(|f| {
-                    changing.contains(functor(&f.0)) && shared.is_none_or(|w| !w.contains(f))
-                });
+                let needs_more = g
+                    .preconditions
+                    .iter()
+                    .any(|f| changing.contains(functor(&f.0)) && shared.is_none_or(|w| !w.contains(f)));
                 if needs_more {
                     variants.push(g);
                 }
