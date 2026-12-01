@@ -1,0 +1,23 @@
+[package]
+name = "sigma-vision"
+description = "Sigma's eyes: reads text on screen (local OCR), finds icons, pictures and boxes nobody labelled, and resolves \"the icon left of Save\""
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+
+# Windows: the system's own OCR (Windows.Media.Ocr), on the device, no model to download.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", optional = true, features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
+] }
+
+[features]
+default = ["native"]
+native = ["dep:windows"]

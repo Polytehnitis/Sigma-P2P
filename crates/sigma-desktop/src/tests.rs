@@ -29,6 +29,8 @@ struct Log {
     /// A close request opens this question instead of closing.
     close_asks: Option<String>,
     next_id: u64,
+    /// What the screen shows, when a test draws it.
+    frame: Option<(u32, u32, Vec<u8>)>,
 }
 
 impl Log {
@@ -138,7 +140,21 @@ impl Screen for Fake {
         Ok(Bounds { x: 0, y: 0, width: 1920, height: 1080 })
     }
     fn capture(&mut self) -> Result<Frame, String> {
-        let g = self.0.lock().unwrap().frame_gray;
+        let (drawn, g) = {
+            let l = self.0.lock().unwrap();
+            (l.frame.clone(), l.frame_gray)
+        };
+        if let Some((width, height, mut rgba)) = drawn {
+            // A click that changes the screen shows in a strip at the bottom right.
+            if g != 0 {
+                for y in height - 10..height {
+                    for x in width - 40..width {
+                        rgba[((y * width + x) * 4) as usize..][..3].fill(g);
+                    }
+                }
+            }
+            return Ok(Frame { width, height, rgba });
+        }
         let (width, height) = (64, 36);
         let mut rgba = vec![g; (width * height * 4) as usize];
         // The right half stays black, so a gray change moves half the cells.
@@ -401,7 +417,7 @@ fn without_a_window_list_an_open_says_it_was_not_checked() {
 }
 
 fn item(name: &str, center: (i32, i32)) -> ScreenItem {
-    ScreenItem { name: name.into(), kind: "item".into(), center }
+    ScreenItem { name: name.into(), kind: "item".into(), center, size: (40, 40) }
 }
 
 #[test]
@@ -473,6 +489,87 @@ fn windows_are_closed_by_name_or_the_front_one_and_checked_gone() {
     c.execute("desktop.close").unwrap().unwrap();
     assert_eq!(events(&f), ["close Projects"]);
     assert!(c.execute("desktop.close").unwrap().is_err());
+}
+
+/// Reads the same words every time, as an OCR of the drawn screen would.
+struct FakeOcr(Vec<sigma_vision::TextLine>);
+
+impl TextReader for FakeOcr {
+    fn read(&mut self, _: &sigma_vision::Image) -> Result<Vec<sigma_vision::TextLine>, String> {
+        Ok(self.0.clone())
+    }
+}
+
+/// A 400x200 white screen: two dark square icons at the top left, then the word "Save"
+/// (drawn as bars, and read by the fake OCR), and a framed field at the bottom.
+fn drawn_screen() -> (Vec<u8>, Vec<sigma_vision::TextLine>) {
+    let (w, h) = (400usize, 200usize);
+    let mut px = vec![250u8; w * h * 4];
+    let mut fill = |x0: usize, y0: usize, x1: usize, y1: usize| {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                px[(y * w + x) * 4..][..3].fill(30);
+            }
+        }
+    };
+    // Plus signs: a bar each way.
+    for cx in [30, 70] {
+        fill(cx - 1, 10, cx + 2, 30);
+        fill(cx - 10, 19, cx + 10, 22);
+    }
+    for k in 0..4 {
+        fill(110 + 6 * k, 14, 113 + 6 * k, 26);
+    }
+    // A field: a frame 200x30.
+    fill(100, 150, 300, 151);
+    fill(100, 179, 300, 180);
+    fill(100, 150, 101, 180);
+    fill(299, 150, 300, 180);
+    let save = sigma_vision::Word { text: "Save".into(), rect: sigma_vision::Rect::new(108, 12, 26, 16) };
+    (px, vec![sigma_vision::TextLine { words: vec![save] }])
+}
+
+#[test]
+fn things_nobody_named_are_found_by_sight() {
+    let (px, lines) = drawn_screen();
+    let (c, f) = control();
+    let mut c = c.with_reader(Box::new(FakeOcr(lines)));
+    f.0.lock().unwrap().frame = Some((400, 200, px));
+    f.0.lock().unwrap().clicks_change_screen = true;
+    c.set_control(true);
+    // Text read on screen is clicked where it is.
+    assert_eq!(c.execute("desktop.click_on(Save)").unwrap().unwrap(), "click \"Save\"");
+    assert_eq!(events(&f), ["move 121,20", "Left Click"]);
+    // An unnamed icon, by where it is.
+    let near = |f: &Fake, x: i32, y: i32, clicks: usize| {
+        let e = events(f);
+        let (px, py) = e[0].strip_prefix("move ").unwrap().split_once(',').unwrap();
+        let (px, py): (i32, i32) = (px.parse().unwrap(), py.parse().unwrap());
+        assert!((px - x).abs() <= 2 && (py - y).abs() <= 2, "{e:?}");
+        assert_eq!(e.len(), 1 + clicks, "{e:?}");
+    };
+    c.execute("desktop.click_on(the icon left of Save)").unwrap().unwrap();
+    near(&f, 70, 20, 1);
+    c.execute("desktop.double_click_on(the first icon)").unwrap().unwrap();
+    near(&f, 30, 20, 2);
+    // By what it looks like, and what it is for.
+    c.execute("desktop.click_on(the second plus icon)").unwrap().unwrap();
+    near(&f, 70, 20, 1);
+    c.execute("desktop.click_on(add)").unwrap().unwrap();
+    near(&f, 30, 20, 1);
+    c.execute("desktop.click_on(the box below Save)").unwrap().unwrap();
+    near(&f, 200, 165, 1);
+    let missing = c.execute("desktop.click_on(the picture)").unwrap().unwrap_err();
+    assert!(missing.contains("can't see"), "{missing}");
+    assert!(events(&f).is_empty());
+    // Questions need no control (the clicks' mark on the screen wiped first).
+    c.set_control(false);
+    f.0.lock().unwrap().frame_gray = 0;
+    assert_eq!(c.answer(&Question::Read).unwrap(), "On the screen it says:\nSave");
+    let where_ = c.answer(&Question::Where("the icon left of Save".into())).unwrap();
+    assert_eq!(where_, "The black plus icon is at the top left of the screen, next to \"Save\".");
+    let d = c.answer(&Question::Describe).unwrap();
+    assert!(d.starts_with("I see 1 word, 2 icons and 1 empty box."), "{d}");
 }
 
 #[test]

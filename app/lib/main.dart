@@ -734,7 +734,10 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
         'desktop.click(640,360), desktop.type(hello), desktop.key(ctrl+s), '
         'desktop.scroll(3) or desktop.move(100,200). It sees the screen as '
         'desktop.screen_changed, desktop.user_moved_mouse and '
-        'desktop.app.<name>.',
+        'desktop.app.<name>. Ask it to "read the screen", "describe the '
+        'screen" or "where is the gear icon?", or say "click the icon left '
+        'of Save": it reads the text and finds unlabelled icons and pictures '
+        'on this device.',
         style: TextStyle(fontSize: 12),
       ),
       for (final e in _desktopLog)

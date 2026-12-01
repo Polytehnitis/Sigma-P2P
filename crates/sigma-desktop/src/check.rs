@@ -19,7 +19,7 @@
 //! tell apart from the user's own. What could not be checked says so ([`Outcome::Unchecked`]),
 //! and a failure is reported as a failure, in plain words.
 
-use crate::{changed_share, find_item, thumbnail_sized, Bounds, DesktopControl, MouseButton, Press, WindowInfo};
+use crate::{changed_share, thumbnail_sized, Bounds, DesktopControl, MouseButton, Press, WindowInfo};
 use sigma_core::desktop::{DesktopAction, Key};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -361,17 +361,16 @@ impl DesktopControl {
 
     fn click_on_checked(&mut self, button: MouseButton, count: u8, name: &str, bounds: Bounds) -> ActionReport {
         let what = DesktopAction::ClickOn { button, count, name: name.to_string() }.describe();
-        let items = match self.screen.items() {
-            Ok(i) => i,
+        // By name, else by sight (text read on screen, "the icon left of Save").
+        let at = match self.locate_target(name) {
+            Ok(p) => p,
             Err(e) => return ActionReport::failed(e),
         };
-        let Some(item) = find_item(&items, name).cloned() else {
-            return ActionReport::failed(format!("I can't see \"{name}\" on the screen"));
-        };
-        if !bounds.contains(item.center) {
-            return ActionReport::failed(format!("\"{}\" is off the screen", item.name));
+        if !bounds.contains(at) {
+            return ActionReport::failed(format!("\"{name}\" is off the screen"));
         }
-        if let Err(e) = self.input.move_to(item.center.0, item.center.1) {
+        let items = self.screen.items().unwrap_or_default();
+        if let Err(e) = self.input.move_to(at.0, at.1) {
             return ActionReport::failed(e);
         }
         // Looked at after the pointer is over it, so a hover highlight is not taken for the

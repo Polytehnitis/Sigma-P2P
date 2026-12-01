@@ -3964,6 +3964,7 @@ dependencies = [
  "sigma-core",
  "sigma-desktop",
  "sigma-net",
+ "sigma-vision",
  "sigma-voice",
  "tokio",
 ]
@@ -4354,7 +4355,9 @@ version = "0.1.0"
 dependencies = [
  "enigo",
  "sigma-core",
+ "sigma-vision",
  "uiautomation",
+ "windows 0.62.2",
  "windows-sys 0.61.2",
  "x11rb",
  "xcap",
@@ -4373,6 +4376,13 @@ dependencies = [
  "serde",
  "sigma-core",
  "tokio",
+]
+
+[[package]]
+name = "sigma-vision"
+version = "0.1.0"
+dependencies = [
+ "windows 0.62.2",
 ]
 
 [[package]]

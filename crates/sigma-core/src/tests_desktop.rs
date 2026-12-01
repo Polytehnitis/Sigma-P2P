@@ -125,6 +125,17 @@ fn spoken_desktop_commands_read_into_actions() {
     let on = |button, count, name: &str| Some(D::ClickOn { button, count, name: name.into() });
     assert_eq!(from_words("double click the Projects folder"), on(MouseButton::Left, 2, "Projects"));
     assert_eq!(from_words("click on Save"), on(MouseButton::Left, 1, "Save"));
+    // Described by sight: kept as said, for the actuator to find on the screen.
+    assert_eq!(from_words("click the icon left of Save"), on(MouseButton::Left, 1, "the icon left of Save"));
+    assert_eq!(
+        from_words("Please double click on the second picture."),
+        on(MouseButton::Left, 2, "the second picture")
+    );
+    assert_eq!(
+        from_words("right click the red button at the top right"),
+        on(MouseButton::Right, 1, "the red button at the top right")
+    );
+    assert_eq!(from_words("click the gear icon"), on(MouseButton::Left, 1, "gear"));
     assert_eq!(from_words("right click My Documents"), on(MouseButton::Right, 1, "Documents"));
     assert_eq!(from_words("right click"), click(MouseButton::Right, 1, None));
     assert_eq!(from_words("click at 300 200"), click(MouseButton::Left, 1, Some((300, 200))));

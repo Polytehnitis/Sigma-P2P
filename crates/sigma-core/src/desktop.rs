@@ -395,13 +395,22 @@ pub(crate) fn reverse_of(action: &str) -> Option<String> {
     DesktopAction::parse(action)?.ok()?.reverse()
 }
 
+/// Words that describe something by sight rather than name it: where it is, which one,
+/// its colour, or a kind that has no name ("the second picture").
+const VISUAL_WORDS: [&str; 34] = [
+    "left", "right", "above", "below", "under", "beneath", "next", "beside", "near", "first", "second", "third",
+    "fourth", "fifth", "last", "top", "bottom", "middle", "corner", "red", "green", "blue", "yellow", "orange",
+    "purple", "pink", "black", "white", "gray", "grey", "picture", "image", "photo", "number",
+];
+
 /// A spoken or typed desktop command, read into the action it asks for: "double click",
 /// "right click", "click at 300 200", "press control s", "type hello world", "scroll down",
 /// "open notepad". `None` when the words are not one. `text` is as said, so typed text keeps
 /// its case.
 ///
-/// A click with a target ("double click the folder") is a click where the pointer is: Sigma
-/// cannot find things on the screen by name yet. Every command but scrolling still waits for
+/// A click with a target is a click on that thing: by name ("double click the Projects
+/// folder") or by sight ("click the icon left of Save", "click the second picture"), which the
+/// actuator resolves on the screen. Every command but scrolling still waits for
 /// the user's confirmation (see [`DesktopAction::needs_confirmation`]), which shows what
 /// will be done.
 pub fn from_words(text: &str) -> Option<DesktopAction> {
@@ -445,6 +454,20 @@ pub fn from_words(text: &str) -> Option<DesktopAction> {
     let click = |button, count, args: &[&str]| {
         if let Some(at) = point(args) {
             return Some(DesktopAction::Click { button, count, at: Some(at) });
+        }
+        // "the icon left of Save", "the second picture", "the red button at the top right":
+        // a description by sight, kept as said for the actuator to resolve.
+        if args.iter().any(|w| VISUAL_WORDS.contains(w)) {
+            let said: Vec<&str> = rest.split_whitespace().skip(rest.split_whitespace().count() - args.len()).collect();
+            let mut said = said.join(" ");
+            for lead in ["on ", "at "] {
+                if said.to_lowercase().starts_with(lead) {
+                    said = said[lead.len()..].to_string();
+                }
+            }
+            let said = said.replace(['(', ')'], "");
+            let n = said.chars().count();
+            return (n > 0 && n <= MAX_APP_NAME).then_some(DesktopAction::ClickOn { button, count, name: said });
         }
         let filler = ["on", "the", "my", "a", "an", "at", "of", "here", "it", "this", "that", "there", "please"];
         let kinds = ["folder", "icon", "button", "file", "item", "link", "tab", "shortcut", "app"];
