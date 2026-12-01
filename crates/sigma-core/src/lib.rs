@@ -41,6 +41,7 @@ pub mod gpu {
     }
 }
 pub mod graph_memory;
+pub mod hierarchy;
 pub mod inspect;
 pub mod knowledge;
 pub mod language;
@@ -347,6 +348,8 @@ pub struct CycleOutcome {
     /// Actions that failed often enough for a goal this cycle that they are no longer tried
     /// for it in such a situation (see [`failures`]).
     pub ruled_out: Vec<failures::FailureContext>,
+    /// Skills learned (or improved) this cycle from a solved plan (see [`hierarchy`]).
+    pub learned_skills: Vec<String>,
 }
 
 /// A particle message over a continuous predicate: weighted samples of its value.
@@ -535,6 +538,10 @@ pub struct SigmaEngine {
     pub failures: failures::FailureMemory,
     /// Failure contexts that ruled an action out this cycle.
     ruled_out: Vec<failures::FailureContext>,
+    /// Plans of goals lower on the stack, set aside while a step's own goal is planned for.
+    suspended_plans: Vec<planner::ActivePlan>,
+    /// Skills learned from solved plans (see [`hierarchy`]).
+    hierarchy: hierarchy::SkillHierarchy,
 }
 
 impl SigmaEngine {
@@ -1069,7 +1076,7 @@ impl SigmaEngine {
         let open = self.goal_stack.len();
         let progress = self.pop_satisfied_goals().len() as f32 / open.max(1) as f32;
         self.failures.forget_goals(&self.goal_stack);
-        let plan_chunks = self.settle_plan();
+        let (plan_chunks, learned_skills) = self.settle_plan();
         let completed_operators = self.settle_operators();
         let surprise = self.surprise();
         let mut appraisal = Appraisal {
@@ -1095,6 +1102,7 @@ impl SigmaEngine {
                 forgotten,
                 plan_chunks,
                 ruled_out: std::mem::take(&mut self.ruled_out),
+                learned_skills,
                 ..CycleOutcome::default()
             };
         };
@@ -1205,6 +1213,7 @@ impl SigmaEngine {
             plan: self.plan_report.take(),
             plan_chunks,
             ruled_out: std::mem::take(&mut self.ruled_out),
+            learned_skills,
         };
         outcome.replaced = self.replace_working_memory();
         self.touch_tested(&active);
@@ -2006,6 +2015,8 @@ mod tests_generalize;
 mod tests_gpu;
 #[cfg(test)]
 mod tests_graph_memory;
+#[cfg(test)]
+mod tests_hierarchy;
 #[cfg(test)]
 mod tests_knowledge;
 #[cfg(test)]
