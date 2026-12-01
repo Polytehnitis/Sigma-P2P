@@ -545,6 +545,11 @@ pub struct SigmaEngine {
     remembered: HashMap<usize, (usize, u64)>,
     /// Decision cycles run, the clock of `remembered`.
     belief_clock: u64,
+    /// Whether Sigma tries actions it never took when no plan reaches its goal (see
+    /// [`planner`]). On by default.
+    pub explore: bool,
+    /// Actions tried that way, and what held of their arguments then.
+    explored: HashSet<(String, planner::State)>,
     /// The plan being carried out.
     plan: Option<planner::ActivePlan>,
     /// What planning did in this cycle's decision.
@@ -567,7 +572,7 @@ pub struct SigmaEngine {
 
 impl SigmaEngine {
     pub fn new() -> Self {
-        Self::default()
+        Self { explore: true, ..Self::default() }
     }
 
     /// The factors compiled from skills.
@@ -2223,6 +2228,8 @@ mod tests_files;
 mod tests_folders;
 #[cfg(test)]
 mod tests_forgetting;
+#[cfg(test)]
+mod tests_gaps;
 #[cfg(test)]
 mod tests_generalize;
 #[cfg(test)]

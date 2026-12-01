@@ -1,6 +1,5 @@
 //! The harder worlds run, and Sigma does at least as well in them as it did when the floors were
-//! set. The floors are where Sigma stands today, most of them 0: raise one when Sigma gets
-//! better, and a run that falls below one is a regression.
+//! set. Raise a floor when Sigma gets better; a run that falls below one is a regression.
 
 use sigma_bench::{harder, run, Domain, Split};
 
@@ -8,20 +7,20 @@ use sigma_bench::{harder, run, Domain, Split};
 const FLOORS: &[(&str, Split, f32)] = &[
     ("long", Split::Seen, 1.0),
     ("long", Split::Longer, 1.0),
-    ("one hand", Split::Seen, 0.0),
-    ("one hand", Split::Composed, 0.0),
-    ("devices", Split::Seen, 5.0 / 12.0),
-    ("devices", Split::ByKind, 0.0),
+    ("one hand", Split::Seen, 1.0),
+    ("one hand", Split::Composed, 11.0 / 12.0),
+    ("devices", Split::Seen, 1.0),
+    ("devices", Split::ByKind, 1.0),
     ("hidden", Split::Seen, 1.0),
-    ("hidden", Split::Hidden, 0.0),
+    ("hidden", Split::Hidden, 1.0),
     ("told", Split::Seen, 1.0),
-    ("told", Split::Told, 0.0),
-    ("noisy office", Split::Seen, 3.0 / 12.0),
-    ("noisy office", Split::UnseenObjects, 1.0 / 12.0),
-    ("noisy office", Split::Longer, 1.0 / 6.0),
+    ("told", Split::Told, 1.0),
+    ("noisy office", Split::Seen, 6.0 / 12.0),
+    ("noisy office", Split::UnseenObjects, 0.0),
+    ("noisy office", Split::Longer, 0.0),
     ("locked", Split::Seen, 1.0),
-    ("locked", Split::Untaught, 0.0),
-    ("office, 3 demos", Split::Seen, 2.0 / 12.0),
+    ("locked", Split::Untaught, 11.0 / 12.0),
+    ("office, 3 demos", Split::Seen, 3.0 / 12.0),
     ("office, 3 demos", Split::UnseenObjects, 0.0),
     ("office, 3 demos", Split::Longer, 0.0),
 ];

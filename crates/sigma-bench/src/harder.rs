@@ -353,24 +353,26 @@ pub fn hidden() -> Domain {
     }
 }
 
-/// The office world, where which app a new document opens in is not shown but told: "The
-/// budget opens in sheets." Seen documents' apps are shown as before ([`Split::Seen`]); the
-/// unseen documents' are only told ([`Split::Told`]). The invoice's is told through a rule and a
-/// fact ("Every bill opens in sheets." and "The invoice is a bill."), so it also needs a step of
-/// deduction.
+/// The office world, where which app a new document opens in is not shown but told. Sigma is
+/// told it for every document ("The memo opens in editor."): for the seen documents it also
+/// sees it (`fits(memo,editor)`), which is how it can learn what the words stand for; for the
+/// unseen ones it is only told ([`Split::Told`]). The invoice's app is told through a rule and
+/// a fact ("Every bill opens in sheets." and "The invoice is a bill."), so it also needs a step
+/// of deduction.
 pub fn told() -> Domain {
     let mut d = office();
     d.name = "told";
     let unseen = ["essay", "sketch", "budget", "invoice"];
-    let app_of = |doc: &str| -> String {
-        d.statics
-            .keys()
-            .find_map(|k| k.strip_prefix(&format!("fits({doc},")).map(|a| a.trim_end_matches(')').to_string()))
-            .expect("every document has its app")
-    };
-    let apps: Vec<(String, String)> = unseen.iter().map(|doc| (doc.to_string(), app_of(doc))).collect();
-    for (doc, app) in &apps {
-        d.withheld.insert(format!("fits({doc},{app})"));
+    let fits: Vec<(String, String)> = d
+        .statics
+        .keys()
+        .filter_map(|k| k.strip_prefix("fits(")?.strip_suffix(')')?.split_once(','))
+        .map(|(doc, app)| (doc.to_string(), app.to_string()))
+        .collect();
+    for (doc, app) in &fits {
+        if unseen.contains(&doc.as_str()) {
+            d.withheld.insert(format!("fits({doc},{app})"));
+        }
         if doc == "invoice" {
             d.told.push(format!("Every bill opens in {app}."));
             d.told.push("The invoice is a bill.".into());

@@ -32,6 +32,17 @@
 //!   the action. The next time, the decision cycle takes each step at once, with no impasse
 //!   and no search.
 //!
+//! * **Out of view.** An atom the host reports out of view (`out_of_view`) keeps what it last
+//!   held for [`BELIEF_CYCLES`] cycles. When nothing known reaches the goal, the search may
+//!   assume what a step needs of atoms out of view (at a cost per fact, never the goal), so
+//!   Sigma goes to look where it has not looked lately, and plans again every cycle as it
+//!   sees more. Told knowledge fills in atoms nothing is known of (see [`crate::told_plans`]).
+//! * **Trying something new.** When no plan is found even so, a step toward the goal is
+//!   blocked by a fact no known action achieves: Sigma gets to where the step's other needs
+//!   hold and tries an action it never took about the same things, once per state of those
+//!   things, and learns from what it did (`explore`, on by default; never an action that needs
+//!   the user's confirmation).
+//!
 //! Planning only ever *selects* one of the node's own actions, so a planned action goes
 //! through the same confirmations and undo as any other.
 
@@ -452,6 +463,37 @@ pub fn plan_assuming(
     None
 }
 
+/// Why `goal` cannot be reached from `state`: a fact some step toward it needs that no
+/// schema achieves, and the step's other needs. Regresses through the achievers that miss the
+/// fewest facts, as means-ends analysis does. `None` when the goal is reachable, or nothing
+/// is known to lead toward it at all.
+fn blocked_fact(schemas: &[&ActionSchema], state: &State, goal: &Fact) -> Option<(Fact, Vec<Fact>)> {
+    let cost = relaxed_costs(schemas, state);
+    let reachable = |f: &Fact| holds(state, f) || cost.contains_key(f);
+    let mut wanted = goal.clone();
+    let mut seen: BTreeSet<Fact> = BTreeSet::new();
+    let mut found = None;
+    for _ in 0..MAX_PLAN_LENGTH {
+        if reachable(&wanted) || !seen.insert(wanted.clone()) {
+            return found;
+        }
+        // The step toward `wanted` that misses the fewest facts.
+        let step = schemas
+            .iter()
+            .filter(|s| s.effects.contains(&wanted))
+            .min_by_key(|s| s.preconditions.iter().filter(|f| !reachable(f)).count())?;
+        let missing: Vec<&Fact> = step.preconditions.iter().filter(|f| !reachable(f)).collect();
+        let first = (*missing.first()?).clone();
+        let context: Vec<Fact> = step.preconditions.iter().filter(|f| reachable(f)).cloned().collect();
+        if !schemas.iter().any(|s| s.effects.contains(&first)) {
+            return Some((first, context));
+        }
+        found = Some((first.clone(), context));
+        wanted = first;
+    }
+    found
+}
+
 /// Whether the engine plans on a none impasse.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Planning {
@@ -809,6 +851,57 @@ impl SigmaEngine {
             planned,
         });
         Some(action)
+    }
+
+    /// Trying something new, when no plan reaches `top` even assuming what is out of view: a
+    /// step toward it is blocked by a fact no known action achieves (the door to the garage is
+    /// not unlocked), so Sigma gets to where that step's other needs hold (the hall) and tries
+    /// an action it has never taken that is about the same things (`unlock(hall,garage)`).
+    /// Each untried action is tried once in a given state; what it did is learned as any
+    /// action is, and the next cycle plans with it. An action that needs the user's
+    /// confirmation is never tried this way. `None` when there is nothing to try.
+    pub(crate) fn explore_step(&mut self, top: usize) -> Option<usize> {
+        if self.planning == Planning::Off || !self.explore {
+            return None;
+        }
+        let name = self.vars[top].schema.name.clone();
+        let state = self.planning_state();
+        let schemas = self.usable_schemas();
+        let refs: Vec<&ActionSchema> = schemas.iter().collect();
+        let (blocked, context) = blocked_fact(&refs, &state, &(name, 1))?;
+        let (_, wanted) = crate::lifted::split_call(&blocked.0)?;
+        if !context.iter().all(|f| holds(&state, f)) {
+            // First get to where the blocked step's other needs hold.
+            let p = plan_where(&refs, &state, &context, |s, at| self.step_allowed(&s.action, at))?;
+            return p.steps.first().and_then(|s| self.index.get(&s.action)).copied();
+        }
+        let known: BTreeSet<&str> = schemas.iter().map(|s| s.action.as_str()).collect();
+        // What holds about an action's own arguments: trying it again is only worth it once
+        // that has changed (the keys are in hand now), not when a clock ticked.
+        let about = |action: &str| -> State {
+            let args = crate::lifted::split_call(action).map(|c| c.1).unwrap_or_default();
+            state
+                .iter()
+                .filter(|(atom, _)| {
+                    crate::lifted::split_call(atom).is_some_and(|(_, own)| own.iter().any(|a| args.contains(a)))
+                        || crate::lifted::split_call(atom).is_none_or(|(_, own)| own.len() == 1)
+                })
+                .map(|(a, x)| (a.clone(), *x))
+                .collect()
+        };
+        let fresh = self.vars.iter().enumerate().find(|(_, n)| {
+            let a = n.schema.name.as_str();
+            n.schema.role == PredicateRole::Action
+                && !known.contains(a)
+                && !self.needs_confirmation(a)
+                && !self.operator_blocked(a)
+                && crate::lifted::split_call(a).is_some_and(|(_, args)| wanted.iter().all(|w| args.contains(w)))
+                && !self.explored.contains(&(a.to_string(), about(a)))
+        });
+        let (v, n) = fresh?;
+        let tried = (n.schema.name.clone(), about(&n.schema.name));
+        self.explored.insert(tried);
+        Some(v)
     }
 
     /// Planning for `top`: sets the plan of another goal aside while that goal is still
