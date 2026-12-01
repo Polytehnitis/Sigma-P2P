@@ -386,7 +386,7 @@ pub fn plan_where(
 }
 
 /// [`plan_where`], where the atoms of `unknown` (absent from `start`) are not known to hold
-/// any value: a step may assume what it needs of them, at [`ASSUME_COST`] more per fact, and
+/// any value: a step may assume what it needs of them, at a cost per fact, and
 /// the plan then goes and finds out. A goal is never assumed.
 pub fn plan_assuming(
     schemas: &[&ActionSchema],
