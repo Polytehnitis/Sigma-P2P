@@ -233,8 +233,15 @@ pub fn engine_for(domain: &Domain) -> SigmaEngine {
 
 /// Shows Sigma the demonstrations, then gives it the tasks.
 pub fn run(domain: &Domain) -> Report {
+    run_with(domain, false)
+}
+
+/// [`run`], with Sigma planning only with each action's own schema when `ground_only` (as it
+/// did before general action models, see [`sigma_core::lifted`]), for comparison.
+pub fn run_with(domain: &Domain, ground_only: bool) -> Report {
     let t0 = Instant::now();
     let mut e = engine_for(domain);
+    e.ground_schemas_only = ground_only;
     let truth: Vec<&ActionSchema> = domain.actions.iter().collect();
     let mut world = World::new(domain);
 
