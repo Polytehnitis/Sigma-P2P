@@ -161,6 +161,17 @@ cargo test -p sigma-net --test public_relay -- --ignored   # needs internet: rea
 
 CI (`.github/workflows/ci.yml`) runs the Rust tests on Linux, macOS and Windows, runs the public-relay test, and builds the app for Linux (plus the FFI integration test), Android, Windows, macOS and iOS.
 
+## Benchmark: tasks Sigma has never seen
+
+`crates/sigma-bench` measures whether what Sigma learns carries over to new tasks, with no language model. In each small simulated world (office work with apps and documents; moving about a house and carrying things) a teacher demonstrates a few tasks, and Sigma learns action schemas by watching what changed. Then Sigma gets goals and solves them with its own decision cycle, in three splits: new tasks over the objects it was shown, tasks about objects it was never shown, and longer tasks with several goals at once.
+
+```sh
+cargo run -p sigma-bench --release              # the report
+cargo run -p sigma-bench --release -- --failures  # also lists the tasks Sigma did not solve
+```
+
+Its test (`cargo test -p sigma-bench`) fails if Sigma solves fewer tasks than a recorded floor. Raise the floors when Sigma gets better.
+
 ## Run the daemon (PC, home server, NAS)
 
 ```sh
