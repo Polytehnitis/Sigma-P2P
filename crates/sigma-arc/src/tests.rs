@@ -1,0 +1,209 @@
+use super::*;
+
+fn blank(color: u8) -> Frame {
+    Frame::new(64, 64, vec![color; 64 * 64])
+}
+
+fn paint(f: &mut Frame, x0: usize, y0: usize, x1: usize, y1: usize, color: u8) {
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            f.cells[y * 64 + x] = color;
+        }
+    }
+}
+
+#[test]
+fn segments_are_one_color_regions_clicked_near_their_center() {
+    let mut f = blank(0);
+    paint(&mut f, 10, 10, 14, 12, 3);
+    paint(&mut f, 40, 40, 40, 40, 5);
+    let segs = f.segments();
+    assert_eq!(segs.len(), 3);
+    assert_eq!(segs[0].color, 0);
+    let rect = segs.iter().find(|s| s.color == 3).unwrap();
+    assert_eq!(rect.size, 15);
+    assert_eq!(rect.bbox, (10, 10, 14, 12));
+    assert_eq!(rect.click, (12, 11));
+    assert!(rect.is_rect());
+    let dot = segs.iter().find(|s| s.color == 5).unwrap();
+    assert_eq!(dot.click, (40, 40));
+}
+
+#[test]
+fn a_step_counter_is_masked_and_a_moving_sprite_is_not() {
+    let mut mask = Mask::default();
+    let mut prev = blank(0);
+    paint(&mut prev, 0, 63, 63, 63, 2);
+    let mut x = 5;
+    for step in 0..20 {
+        let mut next = prev.clone();
+        // The bar on the bottom row loses a cell every step.
+        next.cells[63 * 64 + (63 - step)] = 0;
+        // A 3×3 sprite moves right every other step.
+        if step % 2 == 0 {
+            paint(&mut next, x, 20, x + 2, 22, 0);
+            x += 3;
+            paint(&mut next, x, 20, x + 2, 22, 7);
+        }
+        mask.observe(&next.diff(&prev));
+        prev = next;
+    }
+    assert!(mask.rows().contains(&63));
+    assert!(!mask.rows().iter().any(|r| (20..=22).contains(r)));
+    assert!(mask.cols().is_empty());
+    // Frames that differ only in the counter are one state.
+    let mut a = blank(0);
+    let mut b = blank(0);
+    a.cells[63 * 64 + 3] = 2;
+    b.cells[63 * 64 + 9] = 2;
+    assert_eq!(a.key(&mask), b.key(&mask));
+    b.cells[0] = 1;
+    assert_ne!(a.key(&mask), b.key(&mask));
+}
+
+/// A small game Sigma has never seen: move a dot through a maze to a door. A bar counts down
+/// the steps; when it runs out the game is lost. The second level has the door elsewhere.
+struct Maze {
+    pos: (usize, usize),
+    door: (usize, usize),
+    level: u32,
+    steps: usize,
+    lost: bool,
+}
+
+const MAZE: [&str; 8] =
+    ["........", ".######.", ".#....#.", ".#.##.#.", ".#.#..#.", ".#.####.", ".#......", ".########"];
+const LIFE: usize = 40;
+
+impl Maze {
+    fn new() -> Maze {
+        Maze { pos: (0, 0), door: (2, 4), level: 0, steps: 0, lost: false }
+    }
+
+    fn wall(&self, x: usize, y: usize) -> bool {
+        MAZE[y].as_bytes().get(x).is_none_or(|&c| c == b'#')
+    }
+
+    fn frame(&self) -> Frame {
+        let mut f = blank(0);
+        for y in 0..8 {
+            for x in 0..8 {
+                if self.wall(x, y) {
+                    paint(&mut f, x * 4, y * 4, x * 4 + 3, y * 4 + 3, 5);
+                }
+            }
+        }
+        paint(&mut f, self.door.0 * 4, self.door.1 * 4, self.door.0 * 4 + 3, self.door.1 * 4 + 3, 9);
+        paint(&mut f, self.pos.0 * 4, self.pos.1 * 4, self.pos.0 * 4 + 3, self.pos.1 * 4 + 3, 12);
+        for i in 0..LIFE - self.steps {
+            f.cells[63 * 64 + i] = 3;
+        }
+        f
+    }
+
+    fn observe(&self) -> Observation {
+        let state = if self.level == 2 {
+            GameState::Win
+        } else if self.lost {
+            GameState::GameOver
+        } else {
+            GameState::NotFinished
+        };
+        Observation {
+            frame: self.frame(),
+            state,
+            levels_completed: self.level,
+            win_levels: 2,
+            available: vec![1, 2, 3, 4],
+        }
+    }
+
+    fn step(&mut self, a: Act) {
+        if a == Act::Reset {
+            self.pos = (0, 0);
+            self.steps = 0;
+            self.lost = false;
+            return;
+        }
+        let (x, y) = (self.pos.0 as i64, self.pos.1 as i64);
+        let (nx, ny) = match a {
+            Act::Key(1) => (x, y - 1),
+            Act::Key(2) => (x, y + 1),
+            Act::Key(3) => (x - 1, y),
+            Act::Key(4) => (x + 1, y),
+            _ => (x, y),
+        };
+        if (0..8).contains(&nx) && (0..8).contains(&ny) && !self.wall(nx as usize, ny as usize) {
+            self.pos = (nx as usize, ny as usize);
+        }
+        self.steps += 1;
+        if self.pos == self.door {
+            self.level += 1;
+            self.pos = (0, 0);
+            self.door = (5, 4);
+            self.steps = 0;
+        } else if self.steps >= LIFE {
+            self.lost = true;
+        }
+    }
+}
+
+#[test]
+fn sigma_explores_an_unseen_maze_to_both_doors() {
+    let mut game = Maze::new();
+    let mut player = Player::new();
+    let mut actions = 0;
+    while game.level < 2 && actions < 2000 {
+        let a = player.act(&game.observe());
+        game.step(a);
+        actions += 1;
+    }
+    assert_eq!(game.level, 2, "{}", player.summary());
+    assert!(actions < 600, "took {actions} actions");
+}
+
+#[test]
+fn clicks_on_objects_that_never_change_anything_are_left_for_last() {
+    // Twelve gray squares do nothing; one red square, once clicked, wins.
+    let mut f = blank(0);
+    for i in 0..12 {
+        paint(&mut f, 2 + i * 5, 2, 4 + i * 5, 4, 5);
+    }
+    paint(&mut f, 30, 40, 32, 42, 2);
+    let obs = |level| Observation {
+        frame: f.clone(),
+        state: GameState::NotFinished,
+        levels_completed: level,
+        win_levels: 2,
+        available: vec![6],
+    };
+    let mut player = Player::new();
+    let mut clicks = Vec::new();
+    for _ in 0..13 {
+        match player.act(&obs(0)) {
+            Act::Click(x, y) => clicks.push((x, y)),
+            other => panic!("expected a click, got {other:?}"),
+        }
+    }
+    // Every object was tried once on the first level, background last.
+    assert!(clicks.contains(&(31, 41)));
+    // On the next level, gray squares have shown they do nothing: red comes before them.
+    let first = player.act(&obs(1));
+    let gray_first = matches!(first, Act::Click(_, 3));
+    assert!(!gray_first, "clicked {first:?} first");
+}
+
+#[test]
+fn protocol_round_trips() {
+    let line = format!(
+        r#"{{"game":"x","state":"NOT_FINISHED","levels_completed":0,"win_levels":3,"available_actions":[1,6],"width":64,"height":64,"frame":[{}]}}"#,
+        vec!["0"; 4096].join(",")
+    );
+    let input: protocol::Input = serde_json::from_str(&line).unwrap();
+    let obs = input.observation().unwrap();
+    assert_eq!(obs.available, vec![1, 6]);
+    let out: protocol::Output = Act::Click(3, 4).into();
+    assert_eq!(serde_json::to_string(&out).unwrap(), r#"{"action":6,"x":3,"y":4}"#);
+    let out: protocol::Output = Act::Reset.into();
+    assert_eq!(serde_json::to_string(&out).unwrap(), r#"{"action":0}"#);
+}
