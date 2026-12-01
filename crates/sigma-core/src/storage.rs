@@ -190,6 +190,8 @@ impl FactorStore {
             // And the skills learned from solved plans (see [`crate::hierarchy`]).
             let hierarchy = postcard::to_allocvec(engine.learned_skills())?;
             tx.open_table(MEMORIES)?.insert("hierarchy", hierarchy.as_slice())?;
+            // And explanation patterns and learned precursors (see [`crate::autonomy`]).
+            tx.open_table(MEMORIES)?.insert("autonomy", postcard::to_allocvec(&engine.autonomy)?.as_slice())?;
             for action in engine.models.actions() {
                 let bytes = postcard::to_allocvec(&engine.models.action_model(&action))?;
                 stamp(tx, &keys::model(&action), Some(bytes))?;
@@ -659,6 +661,9 @@ impl FactorStore {
             engine.schemas = crate::planner::ActionSchemas::decode(g.value());
         }
         let hierarchy = memories.get("hierarchy")?.map(|g| crate::hierarchy::SkillHierarchy::decode(g.value()));
+        if let Some(g) = memories.get("autonomy")? {
+            engine.autonomy = crate::autonomy::Autonomy::decode(g.value());
+        }
         if let Some(g) = memories.get("models")? {
             engine.models = LearnedModels::decode(g.value())?;
             // Skills compiled before the restore get their learned functions too.

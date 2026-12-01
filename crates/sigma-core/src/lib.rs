@@ -12,6 +12,7 @@
 pub mod actions;
 pub mod activation;
 pub mod appraisal;
+pub mod autonomy;
 pub mod commonsense;
 pub mod console;
 pub mod crypto;
@@ -350,6 +351,9 @@ pub struct CycleOutcome {
     pub ruled_out: Vec<failures::FailureContext>,
     /// Skills learned (or improved) this cycle from a solved plan (see [`hierarchy`]).
     pub learned_skills: Vec<String>,
+    /// What changed unexpectedly since the last cycle, why, and the goals it made (see
+    /// [`autonomy`]).
+    pub discrepancies: Vec<autonomy::Discrepancy>,
 }
 
 /// A particle message over a continuous predicate: weighted samples of its value.
@@ -542,6 +546,8 @@ pub struct SigmaEngine {
     suspended_plans: Vec<planner::ActivePlan>,
     /// Skills learned from solved plans (see [`hierarchy`]).
     hierarchy: hierarchy::SkillHierarchy,
+    /// Discrepancies, their explanations and the goals made from them (see [`autonomy`]).
+    pub autonomy: autonomy::Autonomy,
 }
 
 impl SigmaEngine {
@@ -1067,6 +1073,9 @@ impl SigmaEngine {
                 self.learn_schema(&name, &before);
             }
         }
+        // Actions whose known effects are expected this cycle: the last one, and the user's.
+        let mut expected: Vec<String> = self.requested.iter().map(|r| r.0.clone()).collect();
+        expected.extend(self.last.as_ref().and_then(|l| l.action).map(|a| self.vars[a].schema.name.clone()));
         self.learn_requested();
         self.learn_perception_models();
         if self.discover_categories {
@@ -1074,11 +1083,14 @@ impl SigmaEngine {
         }
         // Appraise what changed since the last cycle, before elaborating on it.
         let open = self.goal_stack.len();
-        let progress = self.pop_satisfied_goals().len() as f32 / open.max(1) as f32;
+        let achieved = self.pop_satisfied_goals();
+        let progress = achieved.len() as f32 / open.max(1) as f32;
         self.failures.forget_goals(&self.goal_stack);
         let (plan_chunks, learned_skills) = self.settle_plan();
         let completed_operators = self.settle_operators();
         let surprise = self.surprise();
+        // Unexpected changes are explained, and may call for goals of Sigma's own.
+        let discrepancies = self.notice_discrepancies(&surprise, &achieved, &expected);
         let mut appraisal = Appraisal {
             desirability: (progress + std::mem::take(&mut self.last_reward)).clamp(-1.0, 1.0),
             surprise: surprise.iter().copied().fold(0.0, f32::max),
@@ -1103,6 +1115,7 @@ impl SigmaEngine {
                 plan_chunks,
                 ruled_out: std::mem::take(&mut self.ruled_out),
                 learned_skills,
+                discrepancies,
                 ..CycleOutcome::default()
             };
         };
@@ -1214,6 +1227,7 @@ impl SigmaEngine {
             plan_chunks,
             ruled_out: std::mem::take(&mut self.ruled_out),
             learned_skills,
+            discrepancies,
         };
         outcome.replaced = self.replace_working_memory();
         self.touch_tested(&active);
@@ -1987,6 +2001,8 @@ mod tests_actions;
 mod tests_activation;
 #[cfg(test)]
 mod tests_affine;
+#[cfg(test)]
+mod tests_autonomy;
 #[cfg(test)]
 mod tests_commonsense;
 #[cfg(test)]
