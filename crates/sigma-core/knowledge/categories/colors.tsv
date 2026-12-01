@@ -1,0 +1,28 @@
+# color word	L*	a*	b* (CIELAB, D65, from the sRGB value in the last column)	sRGB
+black	0	0	0	#000000
+white	100	0	0	#ffffff
+grey	54	0	0	#808080
+gray	54	0	0	#808080
+silver	78	0	0	#c0c0c0
+red	45	65	41	#d0202a
+dark red	28	51	41	#8b0000
+pink	81	28	5	#ffb6c1
+orange	69	37	75	#ff8c00
+dark orange	56	37	57	#d2691e
+yellow	87	-2	87	#ffd700
+gold	73	1	63	#d4af37
+beige	81	3	26	#e1c699
+tan	75	5	24	#d2b48c
+brown	37	18	28	#7b4a2a
+dark brown	21	11	19	#4a2c17
+green	51	-45	35	#2e8b3a
+dark green	33	-35	27	#145a20
+light green	87	-46	37	#90ee90
+blue	43	23	-64	#1f5fd0
+dark blue	16	25	-46	#0a1f6b
+light blue	80	-6	-23	#9ecbf0
+purple	35	52	-47	#7a2c9e
+cream	95	-2	12	#f5f0d8
+golden	71	9	69	#daa520
+tawny	55	21	48	#b8732e
+sandy	76	3	37	#d8b878

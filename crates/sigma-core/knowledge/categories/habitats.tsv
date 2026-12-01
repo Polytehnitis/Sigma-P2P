@@ -1,0 +1,25 @@
+# habitat	humidity (%)	temperature (°C, typical)	altitude (m)	vegetation (%)
+# Rough typical values, written for Sigma: where on each scale a place usually lies.
+forest	75	15	500	90
+jungle	90	27	300	100
+rainforest	95	27	300	100
+savanna	45	27	800	40
+grassland	50	15	500	60
+desert	5	35	500	3
+farm	55	15	200	60
+field	55	15	200	70
+mountain	55	5	2500	40
+arctic	70	-20	50	2
+antarctica	70	-30	2000	0
+ice	70	-20	50	0
+sea	100	15	0	5
+ocean	100	12	0	5
+river	100	15	300	30
+lake	100	15	300	30
+pond	100	15	200	50
+swamp	95	22	50	80
+city	50	15	100	20
+house	45	20	100	5
+garden	60	15	100	80
+cave	90	12	300	0
+coast	85	15	0	30

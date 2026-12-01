@@ -1,0 +1,58 @@
+# Typical things (prototypes) and remembered unusual ones (exemplars), written for Sigma.
+# name	exemplar of	OpenCyc concept	size (cm, longest side)	colors	habitats	diet	moves	parts	traits
+# parts: part[:count][:color], comma separated. Blank = not known.
+dog		dog	70	brown, black, white	house, city, farm	carnivore	walk, run, swim	leg:4, tail, fur	domestic, furry, barks, loyal
+cat		cat	45	black, white, grey, orange	house, city	carnivore	walk, run, jump, climb	leg:4, tail, fur, whisker	domestic, furry, small
+horse		horse	240	brown, black, white	farm, grassland	herbivore	walk, run, jump	leg:4, tail, mane, hoof:4	domestic, fast, ridden, strong
+cow		cow	250	black, white, brown	farm, field	herbivore	walk	leg:4, tail, horn:2, udder, hoof:4	domestic, milk, big
+pig		pig	150	pink	farm	omnivore	walk	leg:4, tail, snout	domestic, fat
+sheep		sheep	130	white	farm, field, mountain	herbivore	walk	leg:4, wool, hoof:4	domestic, woolly
+chicken		chicken	50	white, brown, red	farm	omnivore	walk	leg:2, wing:2, beak:yellow, feather, comb:red	domestic, feathered, eggs
+duck		duck	55	brown, green, white	lake, river, pond	omnivore	walk, swim, fly	leg:2, wing:2, beak:orange, feather, webbed foot:2	feathered, quacks
+mouse		mouse	8	grey, brown	house, field	omnivore	walk, run, climb	leg:4, tail, whisker, fur	small, tiny, furry
+rat		rat	25	grey, brown	city, house	omnivore	walk, run, swim	leg:4, tail, whisker, fur	small, furry
+lion		lion	250	tawny, golden	savanna, grassland	carnivore	walk, run	leg:4, tail, mane, claw, fur:tawny	wild, dangerous, big, strong, roars
+tiger		tiger	300	orange, black, white	forest, jungle	carnivore	walk, run, swim	leg:4, tail, claw, fur:orange, stripe:black	wild, dangerous, big, striped, strong
+bear		bear	220	brown, black	forest, mountain	omnivore	walk, run, swim, climb	leg:4, claw, fur:brown	wild, dangerous, big, strong, furry, thick fur
+wolf		wolf	150	grey	forest, mountain	carnivore	walk, run	leg:4, tail, fur:grey	wild, dangerous, howls, pack
+fox		fox	90	orange, red, white	forest, field	carnivore	walk, run	leg:4, tail, fur:orange	wild, cunning, bushy tail
+rabbit		rabbit	40	brown, white, grey	field, grassland, farm	herbivore	jump, run	leg:4, ear:2, tail, fur	small, furry, long ears
+deer		deer	180	brown	forest, field	herbivore	walk, run, jump	leg:4, antler:2, hoof:4, tail	wild, shy
+elephant		elephant	600	grey	savanna, jungle	herbivore	walk	leg:4, trunk, tusk:2, ear:2	wild, huge, big, strong
+monkey		monkey	60	brown	jungle, forest	omnivore	climb, walk, jump	leg:2, arm:2, tail, hand:2	wild, clever, playful
+giraffe		mammal	550	yellow, brown	savanna	herbivore	walk, run	leg:4, neck, horn:2, spot:brown	wild, tall, long neck, spotted
+zebra		mammal	250	black, white	savanna, grassland	herbivore	walk, run	leg:4, tail, mane, stripe:black, hoof:4	wild, striped
+camel		mammal	300	beige, sandy	desert	herbivore	walk	leg:4, hump:2, hoof:4	big, ridden, humps
+whale		whale	1500	grey, blue	sea, ocean	carnivore	swim	fin:2, tail, blowhole	huge, big, plankton, breathes air
+dolphin		dolphin	250	grey	sea, ocean	carnivore	swim, jump	fin:2, tail, blowhole	clever, playful, fish
+bat		bat	15	black, brown	cave, forest	insectivore	fly	wing:2, leg:2, fur	nocturnal, small, night
+snake		snake	150	green, brown, black	forest, grassland, desert	carnivore	slither, swim	scale, tongue	scaly, venomous, long, legless
+lizard		lizard	25	green, brown	desert, forest	insectivore	walk, run, climb	leg:4, tail, scale	small, scaly
+crocodile		reptile	450	green, dark green	river, lake, swamp	carnivore	swim, walk	leg:4, tail, scale, tooth, mouth	dangerous, big, scaly, long mouth, sharp teeth
+turtle		turtle	40	green, brown	sea, lake, river	omnivore	swim, walk	leg:4, shell	slow, shell
+frog		frog	8	green	pond, lake, swamp	insectivore	jump, swim	leg:4, webbed foot:4	small, slimy, croaks
+shark		shark	400	grey	sea, ocean	carnivore	swim	fin, tail, tooth	dangerous, big, sharp teeth
+salmon		salmon	75	silver, pink	river, sea	carnivore	swim	fin, tail, scale	fish, upstream
+goldfish		fish	10	orange, gold	house, pond	omnivore	swim	fin, tail, scale	small, pet
+eagle		eagle	90	brown, white	mountain, forest	carnivore	fly	wing:2, leg:2, beak:yellow, claw, feather	wild, feathered, hunts, sharp eyes
+owl		owl	45	brown, grey, white	forest	carnivore	fly	wing:2, leg:2, beak, eye:2:yellow, feather	nocturnal, night, feathered, big eyes, hunts
+penguin		penguin	100	black, white	antarctica, ice, sea	carnivore	swim, walk	wing:2, leg:2, beak:black, feather	flightless, feathered, cold
+parrot		bird	40	green, red, blue, yellow	jungle, rainforest	herbivore	fly, climb	wing:2, leg:2, beak, feather	colorful, talks, feathered
+swan		bird	140	white	lake, river	herbivore	swim, fly	wing:2, leg:2, beak:orange, neck, feather	graceful, feathered, long neck
+blackbird		bird	25	black	garden, forest	omnivore	fly	wing:2, leg:2, beak:yellow, feather	sings, feathered, small
+crow		bird	45	black	city, field	omnivore	fly, walk	wing:2, leg:2, beak:black, feather	clever, feathered
+bee		bee	1.5	yellow, black	garden, field	herbivore	fly	wing:4, leg:6, stinger, stripe:black	small, tiny, honey, buzzes, striped
+ant		ant	0.5	black, red	garden, forest	omnivore	walk	leg:6	tiny, small, colony
+butterfly		butterfly	6	orange, yellow, blue, white	garden, field	herbivore	fly	wing:4, leg:6, antenna:2	colorful, small
+spider		spider	3	black, brown	house, garden, forest	carnivore	walk, climb	leg:8, web	small, web, venomous
+snail		animal	4	brown, grey	garden	herbivore	crawl	shell, feeler:4	slow, slimy, small
+white tiger	tiger	tiger	300	white, black	forest, jungle	carnivore	walk, run, swim	leg:4, tail, claw, fur:white, stripe:black	wild, dangerous, big, striped, rare
+black panther	lion	mammal	200	black	jungle, forest	carnivore	walk, run, climb	leg:4, tail, claw, fur:black	wild, dangerous, big, feline
+polar bear	bear	bear	250	white	arctic, ice, sea	carnivore	walk, swim	leg:4, claw, fur:white	wild, dangerous, big, thick fur, cold
+black swan	swan	bird	140	black	lake, river	herbivore	swim, fly	wing:2, leg:2, beak:red, neck, feather:black	graceful, feathered, long neck
+arctic fox	fox	fox	70	white	arctic	carnivore	walk, run	leg:4, tail, fur:white	wild, thick fur, cold
+fennec fox	fox	fox	40	sandy, beige	desert	omnivore	walk, run	leg:4, tail, ear:2	wild, big ears, small
+albino rabbit	rabbit	rabbit	40	white	farm, house	herbivore	jump, run	leg:4, ear:2, eye:2:red, fur:white	small, furry, red eyes
+ostrich	penguin	bird	250	black, white	savanna, desert	omnivore	run, walk	wing:2, leg:2, neck, feather	flightless, fast, big, long neck
+killer whale	dolphin	dolphin	800	black, white	sea, ocean	carnivore	swim	fin:2, tail, tooth	dangerous, big, hunts
+flying fish	salmon	fish	30	blue, silver	sea, ocean	omnivore	swim, fly	fin:2, tail, scale	glides

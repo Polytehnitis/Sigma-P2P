@@ -99,6 +99,63 @@ fn disjoint_pairs() -> &'static HashSet<(String, String)> {
     PAIRS.get_or_init(|| parse_disjoint(DISJOINT_SOURCE).expect("bundled knowledge is valid"))
 }
 
+/// The bundled taxonomy, read once, for checks that run many times per question (see
+/// [`crate::categorize`]). It holds what the knowledge base starts with.
+fn bundled_taxonomy() -> &'static SmemGraph {
+    static GRAPH: OnceLock<SmemGraph> = OnceLock::new();
+    GRAPH.get_or_init(|| parse_taxonomy(TAXONOMY_SOURCE).expect("bundled knowledge is valid"))
+}
+
+/// The chain of parents from `concept` up to `ancestor` in the bundled taxonomy (`[concept]`
+/// when they are the same), or `None`. The nearest route is taken.
+pub fn bundled_is_a(concept: &str, ancestor: &str) -> Option<Vec<String>> {
+    let graph = bundled_taxonomy();
+    graph.get(concept)?;
+    let mut from: HashMap<String, String> = HashMap::new();
+    let mut queue = VecDeque::from([concept.to_string()]);
+    let mut found = concept == ancestor;
+    while let Some(c) = queue.pop_front().filter(|_| !found) {
+        for p in graph.get(&c).and_then(|n| n.get(GENLS)).into_iter().flatten() {
+            if p != concept && !from.contains_key(p) {
+                from.insert(p.clone(), c.clone());
+                found |= p == ancestor;
+                queue.push_back(p.clone());
+            }
+        }
+    }
+    if !found {
+        return None;
+    }
+    let mut chain = vec![ancestor.to_string()];
+    while chain.last().is_some_and(|c| c != concept) {
+        chain.push(from[chain.last()?].clone());
+    }
+    chain.reverse();
+    Some(chain)
+}
+
+/// [`SigmaEngine::cyc_disjoint`] over the bundled taxonomy.
+pub fn bundled_disjoint(a: &str, b: &str) -> Option<(Vec<String>, Vec<String>)> {
+    if a == b || bundled_is_a(a, b).is_some() || bundled_is_a(b, a).is_some() {
+        return None;
+    }
+    let graph = bundled_taxonomy();
+    let up = |c: &str| -> Vec<String> {
+        let mut all: Vec<String> = graph.keys().filter(|x| bundled_is_a(c, x).is_some()).cloned().collect();
+        all.sort_by_key(|x| bundled_is_a(c, x).map_or(usize::MAX, |ch| ch.len()));
+        all
+    };
+    let pairs = disjoint_pairs();
+    for x in up(a) {
+        for y in up(b) {
+            if pairs.contains(&(x.clone(), y.clone())) {
+                return Some((bundled_is_a(a, &x)?, bundled_is_a(b, &y)?));
+            }
+        }
+    }
+    None
+}
+
 /// The OpenCyc knowledge base.
 pub fn opencyc_knowledge() -> KnowledgeBase {
     let bundled = "bundled knowledge is valid";
