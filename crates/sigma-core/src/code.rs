@@ -285,7 +285,7 @@ fn wait(
     c.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
     // SAFETY: a live process handle and a correctly sized struct.
     let ok = unsafe { K32GetProcessMemoryInfo(child.as_raw_handle() as *mut _, &mut c, c.cb) } != 0;
-    let peak = ok.then(|| c.PeakWorkingSetSize as u64 / 1024);
+    let peak = ok.then_some(c.PeakWorkingSetSize as u64 / 1024);
     Ok((status.code().filter(|_| !timed_out), timed_out, peak))
 }
 
