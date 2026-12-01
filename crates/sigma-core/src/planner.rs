@@ -521,17 +521,29 @@ impl SigmaEngine {
         if general.is_empty() {
             return;
         }
+        let state = self.planning_state();
         for var in &self.vars {
             let name = &var.schema.name;
             if var.schema.role != PredicateRole::Action || self.decompositions.contains_key(name) || !usable(name) {
                 continue;
             }
             let Some((call, args)) = crate::lifted::split_call(name) else { continue };
-            let Some(g) = general.iter().find(|g| g.name == call && g.arity == args.len()) else { continue };
-            let Some(instance) = g.instantiate(name) else { continue };
-            if !instance.preconditions.iter().chain(&instance.effects).all(|(a, _)| self.index.contains_key(a)) {
-                continue;
-            }
+            // Of the general schemas for this action, the most demanding one for this kind
+            // of argument (the one for every kind when its kind is not known).
+            let instance = general
+                .iter()
+                .filter(|g| g.name == call && g.arity == args.len())
+                .filter_map(|g| {
+                    let instance = g.instantiate(name)?;
+                    let known = instance.preconditions.iter().chain(&instance.effects).all(|(a, _)| self.index.contains_key(a));
+                    let of_kind = match &g.kind {
+                        None => true,
+                        Some(k) => crate::lifted::instantiate_fact(k, &args).is_some_and(|f| holds(&state, &f)),
+                    };
+                    (known && of_kind).then_some(instance)
+                })
+                .max_by_key(|i| i.preconditions.len());
+            let Some(instance) = instance else { continue };
             match out.iter_mut().find(|s| s.action == *name) {
                 Some(own) if own.declared => {}
                 Some(own) => own.preconditions = instance.preconditions,

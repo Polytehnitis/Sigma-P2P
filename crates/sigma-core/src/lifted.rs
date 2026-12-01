@@ -31,7 +31,7 @@
 //! derives the same general ones.
 
 use crate::planner::{ActionSchema, Fact};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Least number of different ground actions a general schema is learned from.
 pub const MIN_GROUNDINGS: usize = 2;
@@ -71,6 +71,16 @@ fn substitute(atom: &str, args: &[&str]) -> Option<String> {
     Some(format!("{functor}({})", own?.join(",")))
 }
 
+/// `fact` with `args` put in for its variables. `None` when it names a variable `args` lacks.
+pub fn instantiate_fact((atom, x): &Fact, args: &[&str]) -> Option<Fact> {
+    Some((substitute(atom, args)?, *x))
+}
+
+/// Whether every argument of `atom` is a variable (`plugged(?1)`, not `in(book,?2)`).
+fn only_variables(atom: &str) -> bool {
+    split_call(atom).is_some_and(|(_, args)| args.iter().all(|a| a.starts_with('?')))
+}
+
 fn mentions_variable(atom: &str) -> bool {
     split_call(atom).is_some_and(|(_, args)| args.iter().any(|a| a.starts_with('?')))
 }
@@ -86,6 +96,10 @@ pub struct GeneralSchema {
     pub effects: Vec<Fact>,
     /// The ground actions it was learned from.
     pub groundings: Vec<String>,
+    /// For a schema of one kind of argument: the static fact over the variables that every
+    /// grounding had and the others of its action did not (`lamp(?1)`). `None` for the schema
+    /// of every grounding.
+    pub kind: Option<Fact>,
     pub trials: u32,
     pub successes: u32,
 }
@@ -115,10 +129,18 @@ impl GeneralSchema {
     }
 }
 
+/// The functor of `atom` (`in` for `in(cup,hall)`), or the atom when it has no arguments.
+fn functor(atom: &str) -> &str {
+    split_call(atom).map_or(atom, |c| c.0)
+}
+
 /// The general schemas the learned ground `schemas` support (see the module docs).
 pub fn generalize<'a>(schemas: impl IntoIterator<Item = &'a ActionSchema>) -> Vec<GeneralSchema> {
+    let schemas: Vec<&ActionSchema> = schemas.into_iter().collect();
+    // What no action is ever seen to change is static: what kind of thing a thing is.
+    let changing: BTreeSet<&str> = schemas.iter().flat_map(|s| &s.effects).map(|(a, _)| functor(a)).collect();
     let mut groups: BTreeMap<(String, usize), Vec<&ActionSchema>> = BTreeMap::new();
-    for s in schemas.into_iter().filter(|s| !s.declared) {
+    for s in schemas.iter().filter(|s| !s.declared) {
         if let Some((name, args)) = split_call(&s.action) {
             groups.entry((name.to_string(), args.len())).or_default().push(s);
         }
@@ -135,25 +157,67 @@ pub fn generalize<'a>(schemas: impl IntoIterator<Item = &'a ActionSchema>) -> Ve
             v.dedup();
             v
         };
-        let mut preconditions = lift(group[0], &group[0].preconditions);
-        let mut effects = lift(group[0], &group[0].effects);
-        for s in &group[1..] {
-            let (pre, eff) = (lift(s, &s.preconditions), lift(s, &s.effects));
-            preconditions.retain(|f| pre.contains(f));
-            effects.retain(|f| eff.contains(f));
+        let lifted: Vec<(Vec<Fact>, Vec<Fact>)> =
+            group.iter().map(|s| (lift(s, &s.preconditions), lift(s, &s.effects))).collect();
+        let join = |members: &[usize], kind: Option<Fact>| -> Option<GeneralSchema> {
+            let (mut preconditions, mut effects) = lifted[members[0]].clone();
+            for &i in &members[1..] {
+                preconditions.retain(|f| lifted[i].0.contains(f));
+                effects.retain(|f| lifted[i].1.contains(f));
+            }
+            // At least one effect must be about the arguments. One about a fixed object that
+            // every case shares (a free hand taken) carries over with it.
+            if !effects.iter().any(|(a, _)| mentions_variable(a)) {
+                return None;
+            }
+            Some(GeneralSchema {
+                name: name.clone(),
+                arity,
+                preconditions,
+                effects,
+                groundings: members.iter().map(|&i| group[i].action.clone()).collect(),
+                kind,
+                trials: members.iter().map(|&i| group[i].trials).sum(),
+                successes: members.iter().map(|&i| group[i].successes).sum(),
+            })
+        };
+        let all: Vec<usize> = (0..group.len()).collect();
+        let whole = join(&all, None);
+        // One schema per kind of argument: a static property of one argument that some cases
+        // had and others not (a lamp's switch needs it plugged in, a torch's charged).
+        let mut kinds: BTreeSet<&Fact> = BTreeSet::new();
+        for (pre, _) in &lifted {
+            for f in pre {
+                let unary = split_call(&f.0).is_some_and(|(_, args)| args.len() == 1);
+                if unary && only_variables(&f.0) && !changing.contains(functor(&f.0)) {
+                    kinds.insert(f);
+                }
+            }
         }
-        if effects.is_empty() || !effects.iter().all(|(a, _)| mentions_variable(a)) {
-            continue;
+        let mut seen_members: BTreeSet<Vec<usize>> = BTreeSet::from([all.clone()]);
+        let mut variants = Vec::new();
+        for kind in kinds {
+            let members: Vec<usize> = all.iter().copied().filter(|&i| lifted[i].0.contains(kind)).collect();
+            if members.is_empty() || !seen_members.insert(members.clone()) {
+                continue;
+            }
+            if let Some(mut g) = join(&members, Some(kind.clone())) {
+                // What a kind needs is about the action's own arguments; what else held for
+                // these cases (where the book was) was chance, unless every case needs it.
+                let shared = whole.as_ref().map(|w| &w.preconditions);
+                g.preconditions.retain(|f| only_variables(&f.0) || shared.is_some_and(|w| w.contains(f)));
+                // Only worth keeping when the kind needs something done that not every case
+                // needs (a lamp plugged in), not just more facts about what it is.
+                let needs_more = g.preconditions.iter().any(|f| {
+                    changing.contains(functor(&f.0)) && shared.is_none_or(|w| !w.contains(f))
+                });
+                if needs_more {
+                    variants.push(g);
+                }
+            }
         }
-        out.push(GeneralSchema {
-            name,
-            arity,
-            preconditions,
-            effects,
-            groundings: group.iter().map(|s| s.action.clone()).collect(),
-            trials: group.iter().map(|s| s.trials).sum(),
-            successes: group.iter().map(|s| s.successes).sum(),
-        });
+        out.extend(whole);
+        out.extend(variants);
     }
     out
 }

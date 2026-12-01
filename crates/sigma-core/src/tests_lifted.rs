@@ -92,6 +92,7 @@ fn an_unbound_variable_has_no_instance() {
         preconditions: vec![fact("at(?2)", 1)],
         effects: vec![fact("at(?1)", 1)],
         groundings: vec![],
+        kind: None,
         trials: 0,
         successes: 0,
     };
