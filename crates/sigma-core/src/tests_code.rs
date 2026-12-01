@@ -388,3 +388,16 @@ fn doc_fragments_become_programs() {
         assert_eq!(ok, [false, false, false, true]);
     }
 }
+
+#[test]
+fn a_page_with_wide_characters_near_an_example_is_read() {
+    // A multi-byte character right where the reader looks for "Output" after an example.
+    let mut page = String::from("<html><head><title>x - cppreference.com</title></head><body><div class=\"cpp source-cpp\"><pre>int main() { return 0; }</pre>");
+    for pad in 790..800 {
+        let mut p = page.clone();
+        p.push_str(&"a".repeat(pad));
+        p.push_str("\u{2010}\u{2010} Output</body></html>");
+        assert_eq!(docs::cppreference_examples(&p).len(), 1);
+    }
+    page.clear();
+}
