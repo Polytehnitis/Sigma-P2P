@@ -5,7 +5,7 @@ use anyhow::{anyhow, Context, Result};
 use sigma_backup::BackupPlan;
 use sigma_core::substate::offered_to_peers;
 use sigma_core::{
-    commonsense, crypto, desktop, files, folders, language, routines, web, ActionManifest, ActionSpec,
+    code, commonsense, crypto, desktop, files, folders, language, routines, web, ActionManifest, ActionSpec,
     ConfirmationGate, DesktopAction, Emotion as CoreEmotion, FactorStore, ImpasseKind, NodeIdentity, PredicateRole,
     PredicateSchema, SigmaEngine, SkillPackage, QUARANTINE,
 };
@@ -1100,6 +1100,14 @@ pub fn answer_question(text: String) -> Result<Option<String>> {
         return Ok(Some(read_folder(&req)));
     }
     let a = agent()?;
+    // "Write a python function that reverses a string", "assess C:\\code\\app.py", "profile
+    // bench.c": code written from Sigma's recipes and the documentation pack, checked by the
+    // language's own compiler; assessed with its linters and compilers; built, run and timed. On
+    // this device, for its own user (see `sigma_core::code`). The engine is not held meanwhile.
+    if code::parse_request(&text).is_some() {
+        let docs = a.engine.lock().unwrap().docs().cloned();
+        return Ok(code::respond(&text, docs.as_deref()));
+    }
     // "Google the speed of light", "look up Ada Lovelace": straight to the web.
     if let Some(query) = web::lookup_request(&text) {
         return Ok(Some(look_up(a, &text, &query)));

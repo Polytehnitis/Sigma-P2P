@@ -24,5 +24,9 @@ rayon = "1.10"
 wgpu = { version = "30", optional = true }
 pollster = { version = "1", optional = true }
 
+[target.'cfg(unix)'.dependencies]
+# wait4: a child process's own peak memory, for profiling (see `code`).
+libc = "0.2"
+
 [features]
 gpu = ["dep:wgpu", "dep:pollster"]

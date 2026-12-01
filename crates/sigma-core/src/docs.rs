@@ -45,6 +45,9 @@ pub struct Topic {
     pub keys: Vec<String>,
     /// Its first paragraph.
     pub text: String,
+    /// What the documentation says about it being deprecated or removed, when it does
+    /// ("Deprecated since version 3.12", "(deprecated in C++17)").
+    pub deprecated: Option<String>,
 }
 
 /// One folder of documentation to read, and what to call it.
@@ -179,6 +182,15 @@ fn cut(text: &str) -> String {
     }
 }
 
+/// At most 200 bytes, at a character boundary.
+fn cut_short(text: &str) -> String {
+    let mut end = text.len().min(200);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
 /// A heading's lowercase names: as written, and without "What is", "Using", "The" in front.
 fn heading_keys(title: &str) -> Vec<String> {
     let t = title.trim().trim_end_matches(['?', ':', '.']).to_lowercase();
@@ -311,13 +323,13 @@ pub fn read_markdown(src: &str) -> Vec<Topic> {
                 let title = page_title.clone().or_else(|| heading.clone()).unwrap_or_default();
                 let text = text.or_else(|| description.clone().filter(|d| !d.is_empty()));
                 if let (false, Some(text)) = (title.is_empty(), text) {
-                    out.push(Topic { keys: heading_keys(&title), title, text: cut(&text) });
+                    out.push(Topic { keys: heading_keys(&title), title, text: cut(&text), deprecated: None });
                 }
                 first = false;
             }
             Some(h) if !GENERIC.contains(&h.to_lowercase().as_str()) && !h.is_empty() => {
                 if let Some(text) = text {
-                    out.push(Topic { keys: heading_keys(h), title: h.clone(), text: cut(&text) });
+                    out.push(Topic { keys: heading_keys(h), title: h.clone(), text: cut(&text), deprecated: None });
                 }
             }
             _ => {}
@@ -413,7 +425,7 @@ pub fn read_sphinx_text(src: &str) -> Vec<Topic> {
             // "7.2. Reading and Writing Files" -> Reading and Writing Files.
             let t = t.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.').trim_start();
             if !text.is_empty() && !t.is_empty() && !GENERIC.contains(&t.to_lowercase().as_str()) {
-                out.push(Topic { keys: heading_keys(t), title: t.to_string(), text: cut(&text) });
+                out.push(Topic { keys: heading_keys(t), title: t.to_string(), text: cut(&text), deprecated: None });
             }
             i += 2;
             continue;
@@ -437,7 +449,17 @@ pub fn read_sphinx_text(src: &str) -> Vec<Topic> {
                 if parts.len() > 1 {
                     keys.push(parts[parts.len() - 1].to_lowercase());
                 }
-                out.push(Topic { keys, title: t.to_string(), text: cut(&text) });
+                // "Deprecated since version 3.12: …" anywhere in the entry's body.
+                let mut j = i + 2;
+                let mut deprecated = None;
+                while j < lines.len() && (lines[j].trim().is_empty() || indent(lines[j]) > k) {
+                    let l = lines[j].trim();
+                    if deprecated.is_none() && l.starts_with("Deprecated since version") {
+                        deprecated = Some(cut_short(&paragraph(j, indent(lines[j]))));
+                    }
+                    j += 1;
+                }
+                out.push(Topic { keys, title: t.to_string(), text: cut(&text), deprecated });
             }
             stack.push((k, qualified));
         }
@@ -488,7 +510,333 @@ pub fn read_cppreference(html: &str) -> Option<Topic> {
     if title.contains(' ') && !title.contains("::") {
         keys.extend(heading_keys(&title));
     }
-    Some(Topic { title, keys, text: cut(&text) })
+    // "(deprecated in C++17)", "(removed in C++20)" beside its declarations.
+    let all = plain(content);
+    let mut marks: Vec<&str> = Vec::new();
+    for open in ["(deprecated in ", "(removed in "] {
+        for (at, _) in all.match_indices(open) {
+            if let Some(end) = all[at..].find(')') {
+                let mark = &all[at..=at + end];
+                if mark.len() < 40 && !marks.contains(&mark) {
+                    marks.push(mark);
+                }
+            }
+        }
+    }
+    let deprecated =
+        (!marks.is_empty()).then(|| format!("cppreference marks it, or some of its forms, {}", marks.join(" ")));
+    Some(Topic { title, keys, text: cut(&text), deprecated })
+}
+
+// ---------------------------------------------------------------------------------------
+// Code examples
+
+/// Longest example kept, in bytes.
+const MAX_EXAMPLE: usize = 6000;
+
+/// A code example as a documentation page shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RawExample {
+    /// The heading (or API entry, or page) it is under.
+    pub title: String,
+    /// The page's own title, when it differs.
+    pub page: String,
+    /// The language its fence names ("rust", "c++"), when it names one.
+    pub lang: Option<String>,
+    pub code: String,
+    /// What the documentation shows it printing, when it does (doctest output, "Output:").
+    pub output: String,
+}
+
+/// A fence's info string as a language: "rust,ignore" -> rust. `None` for a language Sigma does
+/// not know (`toml`, `console`, `text`); `Some("")` for no info at all.
+fn fence_lang(info: &str) -> Option<&'static str> {
+    let first = info.trim().trim_start_matches('{').trim_start_matches('.');
+    let first = first.split([',', ' ', '{', '}']).next().unwrap_or("").to_ascii_lowercase();
+    Some(match first.as_str() {
+        "" => "",
+        "rust" | "rs" => "rust",
+        "python" | "py" | "python3" | "pycon" => "python",
+        "c" => "c",
+        "cpp" | "c++" | "cxx" | "cc" => "c++",
+        "dart" => "dart",
+        _ => return None,
+    })
+}
+
+/// Fence attributes that mark an example as not meant to build.
+fn fence_broken(info: &str) -> bool {
+    ["ignore", "does_not_compile", "compile_fail", "noplayground,ignore"]
+        .iter()
+        .any(|a| info.split([',', ' ']).any(|x| x.trim() == *a))
+}
+
+/// mdBook's `{{#include path}}`, `{{#rustdoc_include path:anchor}}` and `path:3:9`, read relative
+/// to the page's folder. `rustdoc_include` keeps the whole file (it only hides the rest), so the
+/// example is the complete program.
+fn mdbook_include(line: &str, dir: &Path) -> Option<String> {
+    let t = line.trim();
+    let inner = t.strip_prefix("{{#")?.strip_suffix("}}")?;
+    let (cmd, arg) = inner.split_once(' ')?;
+    let mut parts = arg.trim().splitn(3, ':');
+    let path = dir.join(parts.next()?);
+    let text = std::fs::read_to_string(&path).ok()?;
+    let anchor = parts.next();
+    let lines: Vec<&str> = text.lines().collect();
+    let is_anchor = |l: &str| l.contains("ANCHOR:") || l.contains("ANCHOR_END:");
+    let picked: Vec<&str> = match (cmd, anchor) {
+        ("include", Some(a)) if a.chars().all(|c| c.is_ascii_digit()) && !a.is_empty() => {
+            let start = a.parse::<usize>().ok()?.max(1) - 1;
+            let end = parts.next().and_then(|e| e.parse::<usize>().ok()).unwrap_or(lines.len());
+            lines.get(start..end.min(lines.len()))?.to_vec()
+        }
+        ("include", Some(a)) => {
+            let begin = lines.iter().position(|l| l.contains(&format!("ANCHOR: {a}")))?;
+            let end = lines.iter().position(|l| l.contains(&format!("ANCHOR_END: {a}"))).unwrap_or(lines.len());
+            lines.get(begin + 1..end)?.to_vec()
+        }
+        ("include" | "rustdoc_include", _) => lines,
+        _ => return None,
+    };
+    Some(picked.into_iter().filter(|l| !is_anchor(l)).collect::<Vec<_>>().join("\n"))
+}
+
+/// The fenced code blocks of a Markdown page, each under its heading. `dir` is the page's
+/// folder, for mdBook includes.
+pub fn markdown_examples(src: &str, dir: Option<&Path>) -> Vec<RawExample> {
+    let mut out = Vec::new();
+    let mut page = String::new();
+    let mut heading = String::new();
+    let mut lines = src.lines().peekable();
+    if src.trim_start().starts_with("---") {
+        lines.next();
+        for l in lines.by_ref() {
+            if l.trim() == "---" {
+                break;
+            }
+            if let Some(v) = l.strip_prefix("title:") {
+                page = v.trim().trim_matches(['"', '\'']).to_string();
+            }
+        }
+    }
+    while let Some(line) = lines.next() {
+        let t = line.trim_start();
+        let hashes = t.chars().take_while(|c| *c == '#').count();
+        if (1..=6).contains(&hashes) && t[hashes..].starts_with(' ') {
+            heading = plain(t[hashes..].split(" {").next().unwrap_or(""));
+            if page.is_empty() {
+                page = heading.clone();
+            }
+            continue;
+        }
+        let fence = if t.starts_with("```") {
+            "```"
+        } else if t.starts_with("~~~") {
+            "~~~"
+        } else {
+            continue;
+        };
+        let info = t.trim_start_matches(fence.chars().next().unwrap_or('`'));
+        let mut body: Vec<String> = Vec::new();
+        for l in lines.by_ref() {
+            if l.trim_start().starts_with(fence) {
+                break;
+            }
+            body.push(l.to_string());
+        }
+        let Some(lang) = fence_lang(info) else { continue };
+        if fence_broken(info) {
+            continue;
+        }
+        // Common indentation (a fence inside a list) goes.
+        let indent =
+            body.iter().filter(|l| !l.trim().is_empty()).map(|l| l.len() - l.trim_start().len()).min().unwrap_or(0);
+        let mut code = Vec::new();
+        for l in &body {
+            let l = l.get(indent..).unwrap_or("");
+            if let (Some(dir), true) = (dir, l.trim_start().starts_with("{{#")) {
+                if let Some(inc) = mdbook_include(l, dir) {
+                    code.push(inc);
+                    continue;
+                }
+            }
+            // mdBook's hidden lines ("# fn main() {") are part of the program.
+            let l = if lang == "rust" && (l == "#" || l.starts_with("# ")) { l.get(2..).unwrap_or("") } else { l };
+            // dart.dev's highlights.
+            code.push(l.replace("[!", "").replace("!]", ""));
+        }
+        let code = code.join("\n").trim_matches('\n').to_string();
+        if code.trim().len() < 10 || code.len() > MAX_EXAMPLE || code.contains("{{#") {
+            continue;
+        }
+        let title = if heading.is_empty() { page.clone() } else { heading.clone() };
+        let lang = (!lang.is_empty()).then(|| lang.to_string());
+        out.push(RawExample { title, page: page.clone(), lang, code, output: String::new() });
+    }
+    out
+}
+
+/// The examples of a page of the Python docs' plain-text build: interactive sessions (`>>>`,
+/// with the output they show) and literal blocks after a paragraph ending in ':'.
+pub fn sphinx_examples(src: &str) -> Vec<RawExample> {
+    let lines: Vec<&str> = src.lines().collect();
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let underline = |l: &str| {
+        let t = l.trim_end();
+        t.len() >= 3
+            && t.chars().all(|c| c == t.chars().next().unwrap())
+            && "*=-~^\"#+".contains(t.chars().next().unwrap())
+    };
+    let mut out = Vec::new();
+    let (mut page, mut title) = (String::new(), String::new());
+    // Indent of the paragraph before, and whether it ended with ':'.
+    let mut before: Option<(usize, bool)> = None;
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let t = line.trim();
+        if t.is_empty() {
+            i += 1;
+            continue;
+        }
+        if i + 1 < lines.len() && underline(lines[i + 1]) && indent(line) == 0 && !underline(line) {
+            title = t.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.').trim_start().to_string();
+            if page.is_empty() {
+                page = title.clone();
+            }
+            before = None;
+            i += 2;
+            continue;
+        }
+        let k = indent(line);
+        if t.starts_with(">>> ") || t == ">>>" {
+            let (mut code, mut output) = (Vec::new(), Vec::new());
+            while i < lines.len() && !lines[i].trim().is_empty() {
+                let l = lines[i].get(k..).unwrap_or(lines[i].trim_start());
+                if let Some(c) = l.strip_prefix(">>> ").or_else(|| l.strip_prefix("... ")) {
+                    code.push(c.to_string());
+                } else if l == ">>>" || l == "..." {
+                    code.push(String::new());
+                } else {
+                    output.push(l.to_string());
+                }
+                i += 1;
+            }
+            let code = code.join("\n");
+            if code.trim().len() >= 10 && code.len() <= MAX_EXAMPLE {
+                let output = output.join("\n");
+                out.push(RawExample { title: title.clone(), page: page.clone(), lang: None, code, output });
+            }
+            before = None;
+            continue;
+        }
+        if let Some((_, true)) = before.filter(|(at, _)| k > *at) {
+            // A literal block: every line indented at least this much, blank lines included.
+            let start = i;
+            while i < lines.len() && (lines[i].trim().is_empty() || indent(lines[i]) >= k) {
+                i += 1;
+            }
+            let mut block: Vec<&str> = lines[start..i].iter().map(|l| l.get(k..).unwrap_or("")).collect();
+            while block.last().is_some_and(|l| l.trim().is_empty()) {
+                block.pop();
+            }
+            let code = block.join("\n");
+            let shell = ["$ ", "% ", "C:\\", "> "].iter().any(|p| code.starts_with(p));
+            let codey = ["(", "=", "import ", "def ", "class ", "print"].iter().any(|c| code.contains(c));
+            // A quoted passage is indented too; it reads as sentences.
+            let first = code.lines().next().unwrap_or("");
+            let quote = first.split_whitespace().count() >= 6 && first.trim_end().ends_with('.');
+            if !shell && codey && !quote && code.len() >= 10 && code.len() <= MAX_EXAMPLE {
+                out.push(RawExample {
+                    title: title.clone(),
+                    page: page.clone(),
+                    lang: None,
+                    code,
+                    output: String::new(),
+                });
+            }
+            before = None;
+            continue;
+        }
+        // A paragraph (or an API entry's signature, which names what follows).
+        if let Some(name) = api_name(line).filter(|_| lines.get(i + 1).is_some_and(|l| l.trim().is_empty())) {
+            title = name;
+        }
+        let mut last = t;
+        while i < lines.len() && !lines[i].trim().is_empty() && !lines[i].trim().starts_with(">>>") {
+            last = lines[i].trim();
+            i += 1;
+        }
+        before = Some((k, last.ends_with(':')));
+    }
+    out
+}
+
+/// HTML with its tags taken out and entities decoded, keeping its line breaks (for `<pre>`).
+fn strip_tags(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut tag = false;
+    for c in html.chars() {
+        match c {
+            '<' => tag = true,
+            '>' if tag => tag = false,
+            _ if !tag => out.push(c),
+            _ => {}
+        }
+    }
+    decode_entities(&out)
+}
+
+/// The complete example programs of a cppreference page (the ones with a `main`), with the
+/// output the page shows for them.
+pub fn cppreference_examples(html: &str) -> Vec<RawExample> {
+    let Some(title) = html.split_once("<title>").and_then(|t| t.1.split_once("</title>")) else { return Vec::new() };
+    let title = decode_entities(title.0.trim_end_matches(" - cppreference.com").trim());
+    let mut out = Vec::new();
+    let mut rest = html;
+    while let Some(at) = rest.find("source-c") {
+        rest = &rest[at..];
+        let lang = if rest.starts_with("source-cpp") { "c++" } else { "c" };
+        let Some(open) = rest.find("<pre") else { break };
+        let Some(gt) = rest[open..].find('>') else { break };
+        let body = &rest[open + gt + 1..];
+        let Some(close) = body.find("</pre>") else { break };
+        let code = strip_tags(&body[..close]).trim_matches('\n').to_string();
+        rest = &body[close..];
+        if !code.contains("main(") || code.len() > MAX_EXAMPLE {
+            continue;
+        }
+        // "Output:" or "Possible output:" and the block of text after it, before another example.
+        let mut output = String::new();
+        let near = rest[..rest.len().min(800)].to_ascii_lowercase();
+        if let Some(o) = near.find("output") {
+            let after = &rest[o..];
+            let next = after.find("source-c").unwrap_or(after.len());
+            if let Some(p) = after.find("<pre").filter(|p| *p < next) {
+                let b = &after[p..];
+                if let (Some(gt), Some(end)) = (b.find('>'), b.find("</pre>")) {
+                    output = strip_tags(&b[gt + 1..end]).trim_matches('\n').to_string();
+                }
+            }
+        }
+        out.push(RawExample { title: title.clone(), page: String::new(), lang: Some(lang.into()), code, output });
+    }
+    out
+}
+
+/// The words of code, its identifiers split ("read_to_string" -> read, to, string;
+/// "readAsString" -> read, as, string), for finding examples.
+pub fn code_words(code: &str) -> Vec<String> {
+    let mut spaced = String::with_capacity(code.len() + 16);
+    let mut prev_lower = false;
+    for c in code.chars() {
+        if c.is_uppercase() && prev_lower {
+            spaced.push(' ');
+        }
+        prev_lower = c.is_lowercase() || c.is_ascii_digit();
+        spaced.push(if c == '_' { ' ' } else { c });
+    }
+    words(&spaced)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -537,12 +885,22 @@ const WORDS: TableDefinition<(&str, u32), u8> = TableDefinition::new("words");
 /// Topics each word is in.
 const DF: TableDefinition<&str, u32> = TableDefinition::new("df");
 const META: TableDefinition<&str, &str> = TableDefinition::new("meta");
+/// id -> "lang \x1f title \x1f page \x1f label \x1f code \x1f output".
+const EXAMPLES: TableDefinition<u32, &str> = TableDefinition::new("examples");
+/// (word, example) -> 2 when the word is in its title or page, 1 when only in its code.
+const EX_WORDS: TableDefinition<(&str, u32), u8> = TableDefinition::new("example_words");
+/// Examples each word is in.
+const EX_DF: TableDefinition<&str, u32> = TableDefinition::new("example_df");
+/// A deprecated name -> "lang \x1f what the documentation says \x1f topic title".
+const DEPRECATED: MultimapTableDefinition<&str, &str> = MultimapTableDefinition::new("deprecated");
 
 /// What a build made.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BuildReport {
     pub files: u64,
     pub topics: u64,
+    /// Code examples kept (see [`Store::examples`]).
+    pub examples: u64,
     /// Topics from each source, by label.
     pub per_source: Vec<(String, u64)>,
 }
@@ -556,6 +914,19 @@ pub fn read_file(path: &Path) -> Vec<Topic> {
         "md" | "markdown" => read_markdown(&text),
         "txt" => read_sphinx_text(&text),
         "html" | "htm" => read_cppreference(&text).into_iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The code examples of one file, by its kind.
+pub fn read_examples(path: &Path) -> Vec<RawExample> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let Ok(bytes) = std::fs::read(path) else { return Vec::new() };
+    let text = String::from_utf8_lossy(&bytes);
+    match ext.as_str() {
+        "md" | "markdown" => markdown_examples(&text, path.parent()),
+        "txt" => sphinx_examples(&text),
+        "html" | "htm" => cppreference_examples(&text),
         _ => Vec::new(),
     }
 }
@@ -589,7 +960,9 @@ pub fn build(
     progress: &mut dyn FnMut(&str, u64) -> bool,
 ) -> Result<BuildReport, String> {
     let mut topics: Vec<(Topic, usize)> = Vec::new();
+    let mut examples: Vec<(RawExample, usize)> = Vec::new();
     let mut seen: HashSet<(String, String, usize)> = HashSet::new();
+    let mut seen_code: HashSet<String> = HashSet::new();
     let mut report = BuildReport::default();
     for (s, source) in sources.iter().enumerate() {
         if !source.root.is_dir() {
@@ -611,15 +984,26 @@ pub fn build(
                     topics.push((t, s));
                 }
             }
+            for x in read_examples(f) {
+                if seen_code.insert(x.code.clone()) {
+                    examples.push((x, s));
+                }
+            }
         }
         report.per_source.push((source.label.clone(), (topics.len() - before) as u64));
     }
     report.topics = topics.len() as u64;
-    write(dest, sources, &topics)?;
+    report.examples = examples.len() as u64;
+    write(dest, sources, &topics, &examples)?;
     Ok(report)
 }
 
-fn write(dest: &Path, sources: &[Source], topics: &[(Topic, usize)]) -> Result<(), String> {
+fn write(
+    dest: &Path,
+    sources: &[Source],
+    topics: &[(Topic, usize)],
+    examples: &[(RawExample, usize)],
+) -> Result<(), String> {
     let part = crate::commonsense::part_path(dest);
     let _ = std::fs::remove_file(&part);
     let e = |e: &dyn std::fmt::Display| format!("writing the documentation pack: {e}");
@@ -653,9 +1037,50 @@ fn write(dest: &Path, sources: &[Source], topics: &[(Topic, usize)]) -> Result<(
             for (word, n) in &df {
                 d.insert(word.as_str(), *n).map_err(|x| e(&x))?;
             }
+            let mut dep = tx.open_multimap_table(DEPRECATED).map_err(|x| e(&x))?;
+            for (topic, s) in topics {
+                if let Some(note) = &topic.deprecated {
+                    let row = format!("{}\x1f{note}\x1f{}", sources[*s].lang, topic.title);
+                    for k in topic.keys.iter().collect::<BTreeSet<_>>() {
+                        dep.insert(k.as_str(), row.as_str()).map_err(|x| e(&x))?;
+                    }
+                }
+            }
+            let mut ex = tx.open_table(EXAMPLES).map_err(|x| e(&x))?;
+            let mut ew = tx.open_table(EX_WORDS).map_err(|x| e(&x))?;
+            let mut edf: HashMap<String, u32> = HashMap::new();
+            for (id, (x, s)) in examples.iter().enumerate() {
+                let id = id as u32;
+                let src = &sources[*s];
+                let lang = x.lang.as_deref().filter(|l| !l.is_empty()).unwrap_or(&src.lang);
+                let clean = |t: &str| t.replace('\x1f', " ");
+                let row = format!(
+                    "{lang}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
+                    clean(&x.title),
+                    clean(&x.page),
+                    src.label,
+                    clean(&x.code),
+                    clean(&x.output)
+                );
+                ex.insert(id, row.as_str()).map_err(|x| e(&x))?;
+                let named: BTreeSet<String> = words(&format!("{} {}", x.title, x.page)).into_iter().collect();
+                let mut all: BTreeSet<String> = code_words(&x.code).into_iter().take(400).collect();
+                all.extend(named.iter().cloned());
+                for word in &all {
+                    let weight = if named.contains(word) { 2 } else { 1 };
+                    ew.insert((word.as_str(), id), weight).map_err(|x| e(&x))?;
+                    *edf.entry(word.clone()).or_default() += 1;
+                }
+            }
+            let mut d = tx.open_table(EX_DF).map_err(|x| e(&x))?;
+            for (word, n) in &edf {
+                d.insert(word.as_str(), *n).map_err(|x| e(&x))?;
+            }
             let mut m = tx.open_table(META).map_err(|x| e(&x))?;
             let count = topics.len().to_string();
             m.insert("topics", count.as_str()).map_err(|x| e(&x))?;
+            let count = examples.len().to_string();
+            m.insert("examples", count.as_str()).map_err(|x| e(&x))?;
             let langs: BTreeSet<&str> = sources.iter().map(|s| s.lang.as_str()).collect();
             let langs = langs.into_iter().collect::<Vec<_>>().join(",");
             m.insert("langs", langs.as_str()).map_err(|x| e(&x))?;
@@ -685,7 +1110,23 @@ pub struct Hit {
 pub struct Store {
     db: Database,
     topics: u64,
+    /// Code examples; 0 in a pack built before examples were kept.
+    examples: u64,
     langs: Vec<String>,
+}
+
+/// A code example found in the pack.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Example {
+    pub lang: String,
+    /// The heading, API entry or page it is under.
+    pub title: String,
+    pub page: String,
+    /// Where it is from ("The Rust Programming Language").
+    pub label: String,
+    pub code: String,
+    /// What the documentation shows it printing; empty when it shows nothing.
+    pub output: String,
 }
 
 impl std::fmt::Debug for Store {
@@ -700,7 +1141,7 @@ impl Store {
             .set_cache_size(CACHE_BYTES)
             .open(path)
             .map_err(|e| format!("opening {}: {e}", path.display()))?;
-        let (mut topics, mut langs) = (0, Vec::new());
+        let (mut topics, mut examples, mut langs) = (0, 0, Vec::new());
         {
             let tx = db.begin_read().map_err(|e| e.to_string())?;
             let m = tx.open_table(META).map_err(|e| format!("{}: not a documentation pack ({e})", path.display()))?;
@@ -710,12 +1151,89 @@ impl Store {
             if let Some(v) = m.get("langs").map_err(|e| e.to_string())? {
                 langs = v.value().split(',').map(String::from).collect();
             }
+            if let Some(v) = m.get("examples").map_err(|e| e.to_string())? {
+                examples = v.value().parse().unwrap_or(0);
+            }
         }
-        Ok(Store { db, topics, langs })
+        Ok(Store { db, topics, examples, langs })
     }
 
     pub fn topics(&self) -> u64 {
         self.topics
+    }
+
+    /// How many code examples it keeps (0 for a pack built before examples were kept).
+    pub fn example_count(&self) -> u64 {
+        self.examples
+    }
+
+    fn example(&self, id: u32) -> Option<Example> {
+        let tx = self.db.begin_read().ok()?;
+        let t = tx.open_table(EXAMPLES).ok()?;
+        let row = t.get(id).ok()??;
+        let mut f = row.value().splitn(6, '\x1f');
+        Some(Example {
+            lang: f.next()?.to_string(),
+            title: f.next()?.to_string(),
+            page: f.next()?.to_string(),
+            label: f.next()?.to_string(),
+            code: f.next()?.to_string(),
+            output: f.next().unwrap_or("").to_string(),
+        })
+    }
+
+    /// The code examples of `lang` that best match `query` (the words of what is wanted), best
+    /// first: each shared word counts by its rarity, three times over when it is in the
+    /// example's heading. An example must share at least half the query's weight.
+    pub fn examples(&self, query: &str, lang: &str, limit: usize) -> Vec<Example> {
+        let q: BTreeSet<String> = words(query).into_iter().collect();
+        if q.is_empty() || self.examples == 0 {
+            return Vec::new();
+        }
+        let Ok(tx) = self.db.begin_read() else { return Vec::new() };
+        let (Ok(w), Ok(df)) = (tx.open_table(EX_WORDS), tx.open_table(EX_DF)) else { return Vec::new() };
+        let n = self.examples.max(1) as f32;
+        let mut scores: HashMap<u32, (f32, f32)> = HashMap::new();
+        let mut total = 0.0;
+        for word in &q {
+            let Some(d) = df.get(word.as_str()).ok().flatten().map(|v| v.value()) else { continue };
+            let idf = (n / d as f32).ln().max(0.1);
+            total += idf;
+            let Ok(range) = w.range((word.as_str(), 0)..=(word.as_str(), u32::MAX)) else { continue };
+            for (k, v) in range.take(MAX_POSTINGS).filter_map(|r| r.ok()) {
+                let e = scores.entry(k.value().1).or_default();
+                e.0 += if v.value() > 1 { 3.0 * idf } else { idf };
+                e.1 += idf;
+            }
+        }
+        let mut best: Vec<(u32, f32)> = scores
+            .into_iter()
+            .filter(|(_, (_, matched))| *matched >= total * 0.5)
+            .map(|(id, (s, _))| (id, s))
+            .collect();
+        best.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        best.into_iter()
+            .take(400)
+            .filter_map(|(id, _)| self.example(id))
+            .filter(|x| x.lang == lang)
+            .take(limit)
+            .collect()
+    }
+
+    /// What the documentation of `lang` says about `name` being deprecated or removed, with the
+    /// title of its topic: `("std::auto_ptr", "cppreference marks it … (removed in C++17)")`.
+    pub fn deprecated(&self, name: &str, lang: &str) -> Option<(String, String)> {
+        let tx = self.db.begin_read().ok()?;
+        let t = tx.open_multimap_table(DEPRECATED).ok()?;
+        let rows = t.get(name.to_lowercase().as_str()).ok()?;
+        for row in rows.filter_map(|r| r.ok()) {
+            let mut f = row.value().splitn(3, '\x1f');
+            let (l, note, title) = (f.next()?, f.next()?, f.next()?);
+            if l == lang {
+                return Some((title.to_string(), note.to_string()));
+            }
+        }
+        None
     }
 
     /// The languages it documents.

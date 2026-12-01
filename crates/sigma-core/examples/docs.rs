@@ -38,8 +38,9 @@ fn main() -> Result<(), String> {
             }
             let size = std::fs::metadata(&args[1]).map(|m| m.len()).unwrap_or(0);
             println!(
-                "{} topics from {} files, {} MB, in {:.0?}",
+                "{} topics and {} code examples from {} files, {} MB, in {:.0?}",
                 report.topics,
+                report.examples,
                 report.files,
                 size >> 20,
                 start.elapsed()

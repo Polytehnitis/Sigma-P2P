@@ -34,6 +34,10 @@ commands:
   ask KB attr=value ...  a semantic-memory retrieval
   skills                 compiled skills
   stats                  sizes and counts
+  write LANG TASK        write code for a task in Python, Rust, C, C++ or Dart, checked by its compiler
+  assess PATH            run the language's linters and compilers (and Sigma's checks) on a file or project
+  test PATH              assess, and run the project's tests
+  profile PATH [N times] [ARGS]  build optimized, run and time it (cProfile's hot functions for Python)
   help                   this text";
 
 impl Console {
@@ -223,6 +227,16 @@ impl Console {
                     engine.episodic.episodes.len(),
                     engine.goal_stack.len()
                 );
+            }
+            // Code (see [`crate::code`]): compilers and the user's own programs run here, on
+            // the request of whoever typed at this console.
+            "write" | "assess" | "check" | "lint" | "review" | "test" | "profile" | "time" | "benchmark" => {
+                match crate::code::respond(line, engine.docs().map(|d| d.as_ref())) {
+                    Some(reply) => out.push_str(&reply),
+                    None => out.push_str(
+                        "usage: write LANGUAGE TASK (\"write a python function that reverses a string\") | assess PATH [and run its tests] | test PATH | profile PATH [N times] [ARGS]\n",
+                    ),
+                }
             }
             other => {
                 let _ = writeln!(out, "unknown command `{other}` (try help)");
