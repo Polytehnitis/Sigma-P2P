@@ -876,6 +876,12 @@ impl SigmaEngine {
         // before Rosie's general categories, so "where is Brenna Argall's office?" is about her.
         // OpenCyc's concepts come next, except where Rosie knows every thing a question names
         // (its categories have affordances); they are asked again if Rosie has no answer.
+        // A description to name ("what is a big animal with two humps?") names no concept the
+        // knowledge below could answer about, and its words ("big", "white") would be read
+        // by Rosie's property words as questions of their own.
+        if let Some(a) = self.answer_categorize(text) {
+            return Some(a);
+        }
         self.knowledge
             .iter()
             .filter(|kb| kb.english)

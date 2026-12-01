@@ -1,0 +1,88 @@
+# Words of a description and what they say, written for Sigma.
+# word or phrase	slot	value
+# size: the typical longest side, in cm
+tiny	size	2
+very small	size	5
+small	size	25
+little	size	25
+medium	size	80
+big	size	250
+large	size	250
+very big	size	900
+very large	size	900
+huge	size	900
+giant	size	900
+enormous	size	900
+# diet: said with a diet word, or as what the thing eats
+carnivore	diet	carnivore
+carnivorous	diet	carnivore
+predator	diet	carnivore
+herbivore	diet	herbivore
+herbivorous	diet	herbivore
+omnivore	diet	omnivore
+omnivorous	diet	omnivore
+insectivore	diet	insectivore
+meat	food	carnivore
+animals	food	carnivore
+small animals	food	carnivore
+mice	food	carnivore
+fish	food	carnivore
+plankton	food	carnivore
+insects	food	insectivore
+bugs	food	insectivore
+flies	food	insectivore
+plants	food	herbivore
+grass	food	herbivore
+leaves	food	herbivore
+hay	food	herbivore
+seeds	food	herbivore
+fruit	food	herbivore
+honey	food	herbivore
+nectar	food	herbivore
+lettuce	food	herbivore
+everything	food	omnivore
+# how it moves
+fly	move	fly
+flies	move	fly
+flying	move	fly
+swim	move	swim
+swims	move	swim
+swimming	move	swim
+run	move	run
+runs	move	run
+running	move	run
+jump	move	jump
+jumps	move	jump
+hops	move	jump
+climb	move	climb
+climbs	move	climb
+crawl	move	crawl
+crawls	move	crawl
+slither	move	slither
+slithers	move	slither
+walk	move	walk
+walks	move	walk
+# what kind of thing it is said to be (checked against OpenCyc)
+animal	class	animal
+creature	class	animal
+mammal	class	mammal
+bird	class	bird
+fish	class	fish
+reptile	class	reptile
+amphibian	class	amphibian
+insect	class	insect
+# other ways of saying a trait
+at night	trait	nocturnal
+by night	trait	nocturnal
+pet	trait	domestic
+domesticated	trait	domestic
+hunts	trait	hunts
+hunting	trait	hunts
+ride	trait	ridden
+riding	trait	ridden
+stripes	trait	striped
+spots	trait	spotted
+feathers	trait	feathered
+scales	trait	scaly
+fur	trait	furry
+humps	trait	humps

@@ -95,6 +95,12 @@ fn disjoint_concepts_are_kept_apart() {
     assert!(e.cyc_disjoint("mammal", "dolphin").is_none());
     assert!(e.cyc_disjoint("spider", "insect").is_none());
 
+    // The bundled taxonomy gives the same answers without retrievals.
+    assert_eq!(bundled_disjoint("dolphin", "fish"), e.cyc_disjoint("dolphin", "fish"));
+    assert_eq!(bundled_is_a("dolphin", "animal").unwrap(), ["dolphin", "whale", "mammal", "vertebrate", "animal"]);
+    assert_eq!(bundled_is_a("dog", "dog").unwrap(), ["dog"]);
+    assert!(bundled_is_a("dog", "fish").is_none() && bundled_is_a("unicorn", "animal").is_none());
+
     let ask = |q: &str| e.answer_text(q).unwrap_or_else(|| panic!("no answer to {q:?}"));
     assert_eq!(
         ask("Is a dolphin a fish?"),

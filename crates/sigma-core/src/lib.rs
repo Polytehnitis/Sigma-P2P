@@ -13,6 +13,7 @@ pub mod actions;
 pub mod activation;
 pub mod appraisal;
 pub mod autonomy;
+pub mod categorize;
 pub mod code;
 pub mod commonsense;
 pub mod console;
@@ -2171,6 +2172,8 @@ mod tests_activation;
 mod tests_affine;
 #[cfg(test)]
 mod tests_autonomy;
+#[cfg(test)]
+mod tests_categorize;
 #[cfg(test)]
 mod tests_code;
 #[cfg(test)]
