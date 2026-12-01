@@ -1,0 +1,10 @@
+[package]
+name = "sigma-arc"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Sigma playing ARC-AGI-3: interactive games it has never seen, learned by exploring"
+
+[dependencies]
+serde.workspace = true
+serde_json = "1.0"
