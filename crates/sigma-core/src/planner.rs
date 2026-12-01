@@ -501,12 +501,43 @@ impl SigmaEngine {
             })
         };
         let mut out: Vec<ActionSchema> = self.schemas.iter().filter(|s| usable(&s.action)).cloned().collect();
+        if !self.ground_schemas_only {
+            self.add_general_schemas(&mut out, usable);
+        }
         for (op, goal) in &self.decompositions {
             if usable(op) && !out.iter().any(|s| s.action == *op) {
                 out.push(ActionSchema::new(op, &[], &[(goal, 1)]));
             }
         }
         out
+    }
+
+    /// Puts general schemas to use (see [`crate::lifted`]): the node's actions with no schema of
+    /// their own get the general one with their arguments put in, and a learned schema takes
+    /// the general preconditions, tested on more cases. Declared schemas stay as they are, and
+    /// an instance whose facts are not all known predicates is left out.
+    fn add_general_schemas(&self, out: &mut Vec<ActionSchema>, usable: impl Fn(&str) -> bool) {
+        let general = crate::lifted::generalize(self.schemas.iter());
+        if general.is_empty() {
+            return;
+        }
+        for var in &self.vars {
+            let name = &var.schema.name;
+            if var.schema.role != PredicateRole::Action || self.decompositions.contains_key(name) || !usable(name) {
+                continue;
+            }
+            let Some((call, args)) = crate::lifted::split_call(name) else { continue };
+            let Some(g) = general.iter().find(|g| g.name == call && g.arity == args.len()) else { continue };
+            let Some(instance) = g.instantiate(name) else { continue };
+            if !instance.preconditions.iter().chain(&instance.effects).all(|(a, _)| self.index.contains_key(a)) {
+                continue;
+            }
+            match out.iter_mut().find(|s| s.action == *name) {
+                Some(own) if own.declared => {}
+                Some(own) => own.preconditions = instance.preconditions,
+                None => out.push(instance),
+            }
+        }
     }
 
     /// Plans from the current working memory to a state where every fact of `goal` holds.

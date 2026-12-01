@@ -1,0 +1,10 @@
+[package]
+name = "sigma-bench"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Tasks Sigma has never seen: learning from demonstrations, then solving new tasks"
+
+[dependencies]
+sigma-core.workspace = true
+rand = "0.8"

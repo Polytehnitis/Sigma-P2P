@@ -49,6 +49,7 @@ pub mod hierarchy;
 pub mod inspect;
 pub mod knowledge;
 pub mod language;
+pub mod lifted;
 pub mod map;
 pub mod memory;
 pub mod mind;
@@ -535,6 +536,9 @@ pub struct SigmaEngine {
     pub schemas: planner::ActionSchemas,
     /// Whether a none impasse is settled by planning.
     pub planning: planner::Planning,
+    /// Plans only with each action's own schema, never with general ones learned across
+    /// actions of the same name (see [`lifted`]). Off by default.
+    pub ground_schemas_only: bool,
     /// The plan being carried out.
     plan: Option<planner::ActivePlan>,
     /// What planning did in this cycle's decision.
@@ -2210,6 +2214,8 @@ mod tests_knowledge;
 mod tests_language;
 #[cfg(test)]
 mod tests_learning;
+#[cfg(test)]
+mod tests_lifted;
 #[cfg(test)]
 mod tests_map;
 #[cfg(test)]
