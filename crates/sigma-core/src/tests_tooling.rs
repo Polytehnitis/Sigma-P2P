@@ -407,37 +407,49 @@ fn the_live_viewer_polls_for_snapshots() {
     assert!(!page.contains("</script><script>alert"));
 }
 
+/// A factor between `W{a}` and `W{b}` (domains from `domain`) with `table`, signed by `id`.
+fn pair_skill(
+    id: &NodeIdentity,
+    i: usize,
+    (a, b): (usize, usize),
+    domain: impl Fn(usize) -> usize,
+    table: Vec<f32>,
+) -> SkillPackage {
+    let schema = |v: usize| PredicateSchema { name: format!("W{v}"), domain_size: domain(v), role: Context };
+    let mut skill = SkillPackage {
+        skill_name: format!("p{i}"),
+        version: 1,
+        author_pubkey: [0; 32],
+        signature: vec![],
+        factor_shape: vec![domain(a), domain(b)],
+        predicates: vec![schema(a), schema(b)],
+        factor_values: table,
+    };
+    id.sign_skill(&mut skill);
+    skill
+}
+
 #[test]
 fn parallel_message_passing_matches_one_thread() {
-    // 40 variables of 16 values, a random tree plus loops: enough work to spread.
+    // 40 variables of 48 values, a random tree plus loops: enough work to spread.
+    const D: usize = 48;
     let id = NodeIdentity::generate();
     let mut rng = Lcg(77);
     let mut engine = SigmaEngine::new();
-    let schema = |v: usize| PredicateSchema { name: format!("W{v}"), domain_size: 16, role: Context };
-    for v in 0..40 {
-        engine.register_predicate(&schema(v)).unwrap();
-    }
     let mut pairs: Vec<(usize, usize)> = (1..40).map(|v| (rng.below(v), v)).collect();
     pairs.extend((0..40).map(|_| {
         let a = rng.below(40);
         (a, (a + 1 + rng.below(39)) % 40)
     }));
-    for (i, (a, b)) in pairs.into_iter().enumerate() {
-        let table: Vec<f32> = (0..256).map(|_| rng.weight()).collect();
-        let mut skill = SkillPackage {
-            skill_name: format!("p{i}"),
-            version: 1,
-            author_pubkey: [0; 32],
-            signature: vec![],
-            factor_shape: vec![16, 16],
-            predicates: vec![schema(a), schema(b)],
-            factor_values: table,
-        };
-        id.sign_skill(&mut skill);
-        engine.compile_skill(skill).unwrap();
+    for (i, pair) in pairs.into_iter().enumerate() {
+        let table: Vec<f32> = (0..D * D).map(|_| rng.weight()).collect();
+        engine.compile_skill(pair_skill(&id, i, pair, |_| D, table)).unwrap();
     }
     engine.set_evidence("W3", 5).unwrap();
-    assert!(engine.worker_threads(1 << 20) >= 1);
+    // Above the threshold: the sweeps below do run on the pool.
+    const { assert!(79 * D * D * 2 >= PARALLEL_WORK) };
+    engine.threads = 4;
+    assert_eq!(engine.worker_threads(79 * D * D * 2), 4);
     for inference in [Inference::SumProduct, Inference::MaxProduct, Inference::VariationalMessagePassing] {
         engine.inference = inference;
         engine.threads = 1;
@@ -450,4 +462,65 @@ fn parallel_message_passing_matches_one_thread() {
     }
     // Small graphs stay on the calling thread.
     assert_eq!(demo_engine().worker_threads(100), 1);
+}
+
+#[test]
+fn a_hub_variable_gets_exact_beliefs_on_any_thread_count() {
+    // A star: hub W0 (6 values) with 40 leaves (3 values each), more slots than `HUB_SLOTS`,
+    // so its cavities come from running products. On a tree, belief propagation is exact.
+    const LEAVES: usize = 40;
+    let (dh, dx) = (6, 3);
+    const { assert!(LEAVES > HUB_SLOTS) };
+    let domain = |v: usize| if v == 0 { dh } else { dx };
+    let id = NodeIdentity::generate();
+    let mut rng = Lcg(5);
+    let mut engine = SigmaEngine::new();
+    let tables: Vec<Vec<f32>> = (0..LEAVES).map(|_| (0..dh * dx).map(|_| rng.weight()).collect()).collect();
+    for (i, t) in tables.iter().enumerate() {
+        engine.compile_skill(pair_skill(&id, i, (0, i + 1), domain, t.clone())).unwrap();
+    }
+    let evidence: Vec<Option<usize>> = (0..LEAVES).map(|i| (i % 3 == 0).then_some(i % dx)).collect();
+    for (i, e) in evidence.iter().enumerate() {
+        if let Some(x) = e {
+            engine.set_evidence(&format!("W{}", i + 1), *x).unwrap();
+        }
+    }
+    // By hand: each leaf's sum over its values (its evidence alone, if any), per hub value.
+    let g = |i: usize, h: usize| -> f32 {
+        (0..dx).filter(|&x| evidence[i].is_none_or(|e| e == x)).map(|x| tables[i][h * dx + x]).sum()
+    };
+    let hub: Vec<f64> = (0..dh).map(|h| (0..LEAVES).map(|i| g(i, h) as f64).product()).collect();
+    let z: f64 = hub.iter().sum();
+    let beliefs =
+        |e: &SigmaEngine| -> Vec<Vec<f32>> { e.graph_snapshot().variables.into_iter().map(|v| v.belief).collect() };
+    engine.threads = 1;
+    let one = beliefs(&engine);
+    for (h, p) in hub.iter().enumerate() {
+        assert!((one[0][h] as f64 - p / z).abs() < 1e-5, "hub value {h}: {} vs {}", one[0][h], p / z);
+    }
+    // An open leaf: its table weighted by the hub's belief without it.
+    let j = 1;
+    assert!(evidence[j].is_none());
+    let leaf: Vec<f64> =
+        (0..dx).map(|x| (0..dh).map(|h| hub[h] / g(j, h) as f64 * tables[j][h * dx + x] as f64).sum()).collect();
+    let zl: f64 = leaf.iter().sum();
+    for (x, p) in leaf.iter().enumerate() {
+        assert!((one[j + 1][x] as f64 - p / zl).abs() < 1e-5, "leaf value {x}");
+    }
+    engine.threads = 4;
+    assert_eq!(one, beliefs(&engine), "the same beliefs, bit for bit");
+}
+
+#[test]
+fn table_entries_come_with_their_indices_in_order() {
+    let table = ndarray::ArrayD::from_shape_fn(IxDyn(&[2, 3, 4]), |i| (i[0] * 100 + i[1] * 10 + i[2]) as f32);
+    let mut seen = Vec::new();
+    for_each_indexed(&table, |idx, w| seen.push((idx.to_vec(), w)));
+    let expected: Vec<(Vec<usize>, f32)> = table.indexed_iter().map(|(i, &w)| (i.slice().to_vec(), w)).collect();
+    assert_eq!(seen, expected);
+    // A transposed view is still walked in logical order.
+    let t = table.t().to_owned();
+    let mut seen = Vec::new();
+    for_each_indexed(&t, |idx, w| seen.push((idx.to_vec(), w)));
+    assert_eq!(seen, t.indexed_iter().map(|(i, &w)| (i.slice().to_vec(), w)).collect::<Vec<_>>());
 }

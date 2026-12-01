@@ -336,6 +336,17 @@ impl PartialOrd for Open {
 /// `None` when no plan of at most [`MAX_PLAN_LENGTH`] steps is found within
 /// [`MAX_EXPANSIONS`] states. A goal that already holds gives an empty plan.
 pub fn plan(schemas: &[&ActionSchema], start: &State, goal: &[Fact]) -> Option<Plan> {
+    plan_where(schemas, start, goal, |_, _| true)
+}
+
+/// [`plan`], taking a step only in the states where `allowed(schema, state)` says it may be
+/// taken (for instance, where no failure context rules it out).
+pub fn plan_where(
+    schemas: &[&ActionSchema],
+    start: &State,
+    goal: &[Fact],
+    allowed: impl Fn(&ActionSchema, &State) -> bool,
+) -> Option<Plan> {
     let h0 = heuristic(schemas, start, goal)?;
     // Nodes: state, parent, schema taken, cost so far, depth.
     let mut nodes: Vec<(State, usize, usize, f32, usize)> = vec![(start.clone(), usize::MAX, usize::MAX, 0.0, 0)];
@@ -370,7 +381,7 @@ pub fn plan(schemas: &[&ActionSchema], start: &State, goal: &[Fact]) -> Option<P
             continue;
         }
         for (i, s) in schemas.iter().enumerate() {
-            if !s.applicable(&state) {
+            if !s.applicable(&state) || !allowed(s, &state) {
                 continue;
             }
             let next = s.apply(&state);
@@ -486,7 +497,7 @@ impl SigmaEngine {
             self.index.get(a).is_some_and(|&v| {
                 self.vars[v].schema.role == PredicateRole::Action
                     && !self.operator_blocked(a)
-                    && !self.apply_preferences(&[(v, 1.0)]).ranked.is_empty()
+                    && !self.preferences_over(&[(v, 1.0)], false).ranked.is_empty()
             })
         };
         let mut out: Vec<ActionSchema> = self.schemas.iter().filter(|s| usable(&s.action)).cloned().collect();
@@ -503,7 +514,32 @@ impl SigmaEngine {
         let goal: Vec<Fact> = goal.iter().map(|(a, x)| (a.to_string(), *x)).collect();
         let schemas = self.usable_schemas();
         let refs: Vec<&ActionSchema> = schemas.iter().collect();
-        plan(&refs, &self.planning_state(), &goal)
+        plan_where(&refs, &self.planning_state(), &goal, |s, state| self.step_allowed(&s.action, state))
+    }
+
+    /// Whether no failure context rules `action` out in `state` (see [`crate::failures`]).
+    fn step_allowed(&self, action: &str, state: &State) -> bool {
+        self.failures.ruling_out(&self.goal_stack, action, state).is_none()
+    }
+
+    /// Records a failure of `action`, taken for `goal` in `before`, when its schema says what
+    /// it does, all it needs held, and none of what it does followed (see [`crate::failures`]).
+    pub(crate) fn note_failure(&mut self, goal: usize, action: &str, before: &State) {
+        let Some(schema) = self.schemas.get(action) else { return };
+        // A learned schema seen to work once may only describe a coincidence.
+        if !schema.declared && schema.successes < 2 {
+            return;
+        }
+        let after = self.planning_state();
+        if !schema.applicable(before) || schema.effects.iter().any(|f| holds(&after, f)) {
+            return;
+        }
+        let mut when = schema.preconditions.clone();
+        when.extend(schema.effects.iter().map(|(atom, _)| (atom.clone(), before.get(atom).copied().unwrap_or(0))));
+        let goal = self.vars[goal].schema.name.clone();
+        if let Some(c) = self.failures.record(&goal, action, when) {
+            self.ruled_out.push(c);
+        }
     }
 
     /// The plan being carried out, if any.
@@ -517,22 +553,29 @@ impl SigmaEngine {
         if self.planning == Planning::Off {
             return None;
         }
+        self.switch_plans(top);
         let state = self.planning_state();
         let reusable = self.plan.as_ref().is_some_and(|p| {
-            p.goal == top && p.plan.steps.get(p.next).is_some_and(|s| s.preconditions.iter().all(|f| holds(&state, f)))
+            p.goal == top
+                && p.plan.steps.get(p.next).is_some_and(|s| {
+                    s.preconditions.iter().all(|f| holds(&state, f)) && self.step_allowed(&s.action, &state)
+                })
         });
         let planned = !reusable;
         if planned {
             let name = self.vars[top].schema.name.clone();
-            let schemas = self.usable_schemas();
+            let mut schemas = self.usable_schemas();
+            // A goal's own learned skill is no way to reach it.
+            schemas.retain(|s| self.decompositions.get(&s.action) != Some(&name));
             // The same search that failed last time would fail again.
-            let attempt = (top, state.clone(), schemas.clone());
+            let attempt = (top, state.clone(), schemas.clone(), self.failures.contexts().to_vec());
             if self.plan_failed.as_ref() == Some(&attempt) {
                 self.plan = None;
                 return None;
             }
             let refs: Vec<&ActionSchema> = schemas.iter().collect();
-            let found = plan(&refs, &state, &[(name, 1)]).filter(|p| !p.steps.is_empty());
+            let found = plan_where(&refs, &state, &[(name, 1)], |s, at| self.step_allowed(&s.action, at))
+                .filter(|p| !p.steps.is_empty());
             self.plan_failed = if found.is_none() { Some(attempt) } else { None };
             // A plan for the same goal that was cut short keeps the steps taken so far, which
             // still count towards its chunks.
@@ -573,18 +616,43 @@ impl SigmaEngine {
         Some(action)
     }
 
-    /// Ends the plan whose goal was achieved, compiling each step taken into a chunk, or drops
-    /// one whose goal left the stack unachieved. Returns the chunks (signed and queued for
-    /// compiling when `chunk_author` is set).
-    pub(crate) fn settle_plan(&mut self) -> Vec<Skill> {
-        let Some(p) = self.plan.as_ref() else { return Vec::new() };
+    /// Planning for `top`: sets the plan of another goal aside while that goal is still
+    /// stacked (a step's own goal is being worked on), and takes up `top`'s plan if it was set
+    /// aside.
+    fn switch_plans(&mut self, top: usize) {
+        if self.plan.as_ref().is_some_and(|p| p.goal == top) {
+            return;
+        }
+        let resumed = self.suspended_plans.iter().position(|p| p.goal == top).map(|i| self.suspended_plans.remove(i));
+        if let Some(current) = self.plan.take() {
+            if self.goal_stack.contains(&self.vars[current.goal].schema.name) {
+                if self.suspended_plans.len() >= crate::operators::MAX_OPERATOR_DEPTH {
+                    self.suspended_plans.remove(0);
+                }
+                self.suspended_plans.push(current);
+            }
+        }
+        self.plan = resumed;
+    }
+
+    /// Ends the plan whose goal was achieved, compiling each step taken into a chunk and
+    /// learning a skill from the steps (see [`crate::hierarchy`]), or drops one whose goal left
+    /// the stack unachieved. Returns the chunks (signed and queued for compiling when
+    /// `chunk_author` is set) and the skills learned.
+    pub(crate) fn settle_plan(&mut self) -> (Vec<Skill>, Vec<String>) {
+        let stacked = |e: &Self, g: usize| e.goal_stack.contains(&e.vars[g].schema.name);
+        let suspended = std::mem::take(&mut self.suspended_plans);
+        self.suspended_plans = suspended.into_iter().filter(|p| stacked(self, p.goal)).collect();
+        let Some(p) = self.plan.as_ref() else { return (Vec::new(), Vec::new()) };
         if !self.satisfied(p.goal) {
-            if !self.goal_stack.contains(&self.vars[p.goal].schema.name) {
+            if !stacked(self, p.goal) {
                 self.plan = None;
             }
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
         let p = self.plan.take().expect("a plan");
+        let actions: Vec<String> = p.taken.iter().map(|t| self.vars[t.action].schema.name.clone()).collect();
+        let learned: Vec<String> = self.learn_skill_from_plan(p.goal, &actions).into_iter().collect();
         let mut chunks: Vec<Skill> = Vec::new();
         for t in &p.taken {
             if t.conditions.len() > crate::substate::MAX_TRACED_CONDITIONS {
@@ -601,6 +669,6 @@ impl SigmaEngine {
             }
             chunks.push(c);
         }
-        chunks
+        (chunks, learned)
     }
 }

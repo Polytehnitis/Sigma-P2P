@@ -187,6 +187,11 @@ impl FactorStore {
             tx.open_table(MEMORIES)?.insert("activation", postcard::to_allocvec(&engine.activation)?.as_slice())?;
             // So do the action schemas planning learned (see [`crate::planner`]).
             tx.open_table(MEMORIES)?.insert("schemas", postcard::to_allocvec(&engine.schemas)?.as_slice())?;
+            // And the skills learned from solved plans (see [`crate::hierarchy`]).
+            let hierarchy = postcard::to_allocvec(engine.learned_skills())?;
+            tx.open_table(MEMORIES)?.insert("hierarchy", hierarchy.as_slice())?;
+            // And explanation patterns and learned precursors (see [`crate::autonomy`]).
+            tx.open_table(MEMORIES)?.insert("autonomy", postcard::to_allocvec(&engine.autonomy)?.as_slice())?;
             for action in engine.models.actions() {
                 let bytes = postcard::to_allocvec(&engine.models.action_model(&action))?;
                 stamp(tx, &keys::model(&action), Some(bytes))?;
@@ -655,6 +660,10 @@ impl FactorStore {
         if let Some(g) = memories.get("schemas")? {
             engine.schemas = crate::planner::ActionSchemas::decode(g.value());
         }
+        let hierarchy = memories.get("hierarchy")?.map(|g| crate::hierarchy::SkillHierarchy::decode(g.value()));
+        if let Some(g) = memories.get("autonomy")? {
+            engine.autonomy = crate::autonomy::Autonomy::decode(g.value());
+        }
         if let Some(g) = memories.get("models")? {
             engine.models = LearnedModels::decode(g.value())?;
             // Skills compiled before the restore get their learned functions too.
@@ -677,6 +686,10 @@ impl FactorStore {
             restored.push(skill);
         }
         drop(tx);
+        // Learned skills go in once the goals they achieve are known.
+        if let Some(h) = hierarchy {
+            engine.load_learned_skills(h);
+        }
         if let Some(m) = self.load_action_manifest()? {
             let me = self.write(device_key)?;
             if m.author_pubkey == me || self.is_paired(&m.author_pubkey) {

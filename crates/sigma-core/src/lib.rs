@@ -12,6 +12,7 @@
 pub mod actions;
 pub mod activation;
 pub mod appraisal;
+pub mod autonomy;
 pub mod commonsense;
 pub mod console;
 pub mod crypto;
@@ -20,6 +21,7 @@ pub mod demos;
 pub mod desktop;
 mod exact;
 pub mod explain;
+pub mod failures;
 pub mod field;
 pub mod files;
 pub mod folders;
@@ -40,6 +42,7 @@ pub mod gpu {
     }
 }
 pub mod graph_memory;
+pub mod hierarchy;
 pub mod inspect;
 pub mod knowledge;
 pub mod language;
@@ -343,6 +346,14 @@ pub struct CycleOutcome {
     /// Chunks compiled from a plan whose goal was achieved this cycle, one per step taken
     /// (signed and compiled at the start of the next cycle when `chunk_author` is set).
     pub plan_chunks: Vec<Skill>,
+    /// Actions that failed often enough for a goal this cycle that they are no longer tried
+    /// for it in such a situation (see [`failures`]).
+    pub ruled_out: Vec<failures::FailureContext>,
+    /// Skills learned (or improved) this cycle from a solved plan (see [`hierarchy`]).
+    pub learned_skills: Vec<String>,
+    /// What changed unexpectedly since the last cycle, why, and the goals it made (see
+    /// [`autonomy`]).
+    pub discrepancies: Vec<autonomy::Discrepancy>,
 }
 
 /// A particle message over a continuous predicate: weighted samples of its value.
@@ -376,6 +387,8 @@ struct LastDecision {
     /// The state the action was chosen in, and its features, for backing up its utility.
     state: String,
     features: Vec<String>,
+    /// The (sub)goal the decision was for.
+    goal: Option<usize>,
 }
 
 #[derive(Debug, Default)]
@@ -447,9 +460,9 @@ pub struct SigmaEngine {
     /// Sum-product (marginals) or max-product (MAP) message passing.
     pub inference: Inference,
     /// Threads that compute factor messages in parallel within a sweep: 0 (the default) uses
-    /// the machine's cores, up to 8; 1 stays on the calling thread. Small graphs always stay on
-    /// one thread. Results are the same either way: each factor's messages depend only on the
-    /// previous sweep.
+    /// the machine's cores less one (kept for the app's interface), up to 8; 1 stays on the
+    /// calling thread. Small graphs always stay on one thread. Results are the same either way:
+    /// each factor's messages depend only on the previous sweep.
     pub threads: usize,
     /// Compute sum-product and max-product grid messages on the GPU (cargo feature `gpu`; see
     /// [`gpu`]). Falls back to the CPU when the feature is off, no adapter is found or the
@@ -524,7 +537,17 @@ pub struct SigmaEngine {
     /// Actions the user asked for since the last cycle, with what held when they were taken.
     requested: Vec<(String, planner::State)>,
     /// The last search that found no plan: goal, state and schemas.
-    plan_failed: Option<(usize, planner::State, Vec<planner::ActionSchema>)>,
+    plan_failed: Option<(usize, planner::State, Vec<planner::ActionSchema>, Vec<failures::FailureContext>)>,
+    /// Actions that failed for the goals being worked on (see [`failures`]).
+    pub failures: failures::FailureMemory,
+    /// Failure contexts that ruled an action out this cycle.
+    ruled_out: Vec<failures::FailureContext>,
+    /// Plans of goals lower on the stack, set aside while a step's own goal is planned for.
+    suspended_plans: Vec<planner::ActivePlan>,
+    /// Skills learned from solved plans (see [`hierarchy`]).
+    hierarchy: hierarchy::SkillHierarchy,
+    /// Discrepancies, their explanations and the goals made from them (see [`autonomy`]).
+    pub autonomy: autonomy::Autonomy,
 }
 
 impl SigmaEngine {
@@ -1022,6 +1045,7 @@ impl SigmaEngine {
             let _ = self.compile_skill(chunk);
         }
         self.plan_report = None;
+        self.ruled_out.clear();
         let forgotten = self.forget_inactive();
         // The last action's utility is backed up from the reward since and the state it led to.
         if let Some((a, state, features)) =
@@ -1036,16 +1060,22 @@ impl SigmaEngine {
         // Memories and models join the graph; the last action's models learn what followed it.
         self.rebuild_memory_factors();
         self.idle = self.idle_knowledge_mask();
-        if let Some((a, before)) = self.last.as_ref().and_then(|l| Some((l.action?, l.wm.clone()))) {
+        if let Some((a, before, goal)) = self.last.as_ref().and_then(|l| Some((l.action?, l.wm.clone(), l.goal))) {
             self.learn_action_models(a, &before);
             self.record_experience(a, &before);
             // An action still awaiting confirmation was not taken: nothing to learn from yet.
             let name = self.vars[a].schema.name.clone();
             if self.pending_action().is_none_or(|p| p.action != name) && !self.decompositions.contains_key(&name) {
                 let before = self.state_of(&before);
+                if let Some(goal) = goal {
+                    self.note_failure(goal, &name, &before);
+                }
                 self.learn_schema(&name, &before);
             }
         }
+        // Actions whose known effects are expected this cycle: the last one, and the user's.
+        let mut expected: Vec<String> = self.requested.iter().map(|r| r.0.clone()).collect();
+        expected.extend(self.last.as_ref().and_then(|l| l.action).map(|a| self.vars[a].schema.name.clone()));
         self.learn_requested();
         self.learn_perception_models();
         if self.discover_categories {
@@ -1053,10 +1083,14 @@ impl SigmaEngine {
         }
         // Appraise what changed since the last cycle, before elaborating on it.
         let open = self.goal_stack.len();
-        let progress = self.pop_satisfied_goals().len() as f32 / open.max(1) as f32;
-        let plan_chunks = self.settle_plan();
+        let achieved = self.pop_satisfied_goals();
+        let progress = achieved.len() as f32 / open.max(1) as f32;
+        self.failures.forget_goals(&self.goal_stack);
+        let (plan_chunks, learned_skills) = self.settle_plan();
         let completed_operators = self.settle_operators();
         let surprise = self.surprise();
+        // Unexpected changes are explained, and may call for goals of Sigma's own.
+        let discrepancies = self.notice_discrepancies(&surprise, &achieved, &expected);
         let mut appraisal = Appraisal {
             desirability: (progress + std::mem::take(&mut self.last_reward)).clamp(-1.0, 1.0),
             surprise: surprise.iter().copied().fold(0.0, f32::max),
@@ -1079,6 +1113,9 @@ impl SigmaEngine {
                 completed_operators,
                 forgotten,
                 plan_chunks,
+                ruled_out: std::mem::take(&mut self.ruled_out),
+                learned_skills,
+                discrepancies,
                 ..CycleOutcome::default()
             };
         };
@@ -1127,6 +1164,7 @@ impl SigmaEngine {
             impasse: decision_impasse.as_ref().map(|d| (d.kind, d.cycles)),
             state: self.state_key(),
             features: self.q_features(),
+            goal: Some(top),
         });
 
         let mut active = self.reachable(root).0;
@@ -1187,6 +1225,9 @@ impl SigmaEngine {
             completed_operators,
             plan: self.plan_report.take(),
             plan_chunks,
+            ruled_out: std::mem::take(&mut self.ruled_out),
+            learned_skills,
+            discrepancies,
         };
         outcome.replaced = self.replace_working_memory();
         self.touch_tested(&active);
@@ -1612,23 +1653,41 @@ impl SigmaEngine {
         let ep = self.inference == Inference::ExpectationPropagation;
         let masked_factors: Vec<bool> = (0..self.factors.len()).map(|fi| self.masked(fi)).collect();
         let masked = |fi: usize| masked_factors[fi];
+        let slots = self.slots_by_var();
+        // Where each factor slot sits among its variable's slots (see `Cavities`).
+        let mut slot_pos: Vec<Vec<usize>> = self.factors.iter().map(|f| vec![0; f.vars.len()]).collect();
+        for of_v in &slots {
+            for (k, &(fi, s)) in of_v.iter().enumerate() {
+                slot_pos[fi][s] = k;
+            }
+        }
+        // Variables some active factor reads: the only ones whose cavities are needed.
+        let mut needed = vec![false; self.vars.len()];
+        for fi in (0..self.factors.len()).filter(|&fi| !masked(fi)) {
+            for &v in &self.factors[fi].vars {
+                needed[v] = true;
+            }
+        }
         // Factors that sit out keep their uniform messages and cost nothing.
         let work: usize = (0..self.factors.len())
             .filter(|&fi| !masked(fi))
             .map(|fi| tables[fi].len() * self.factors[fi].vars.len())
-            .sum();
+            .sum::<usize>()
+            + (0..self.vars.len()).filter(|&v| needed[v]).map(|v| 2 * slots[v].len() * prior[v].len()).sum::<usize>();
         let threads = self.worker_threads(work);
-        let slots = self.slots_by_var();
-        let inbound_of = |fi: usize, msgs: &[Vec<Vec<f32>>]| -> Vec<Vec<f32>> {
+        let inbound_of = |fi: usize, cav: &[Option<Cavities>]| -> Vec<Vec<f32>> {
             let f = &self.factors[fi];
             f.vars
                 .iter()
                 .enumerate()
-                .map(|(s, &v)| match f.kinds[s] {
-                    PatternKind::Action => uniform(v),
-                    // Mean field: the other variables' whole beliefs, not cavities.
-                    _ if variational => self.belief_over(v, fixed, msgs, None, &slots[v]),
-                    _ => self.belief_over(v, fixed, msgs, Some((fi, s)), &slots[v]),
+                .map(|(s, &v)| {
+                    let c = cav[v].as_ref().expect("a variable of an active factor has cavities");
+                    match f.kinds[s] {
+                        PatternKind::Action => uniform(v),
+                        // Mean field: the other variables' whole beliefs, not cavities.
+                        _ if variational => c.full(),
+                        _ => c.without(slot_pos[fi][s]),
+                    }
                 })
                 .collect()
         };
@@ -1644,7 +1703,14 @@ impl SigmaEngine {
             // On the GPU: incoming messages here, the factor products there, normalized here.
             #[cfg(feature = "gpu")]
             let on_gpu = device.as_ref().and_then(|g| {
-                let inbound = par_map(self.factors.len(), threads, |fi| inbound_of(fi, &msgs));
+                let cav = Cavities::all(fixed, &msgs, &slots, &needed, threads);
+                let inbound = par_map(self.factors.len(), threads, |fi| {
+                    if masked(fi) {
+                        self.factors[fi].vars.iter().map(|&v| uniform(v)).collect()
+                    } else {
+                        inbound_of(fi, &cav)
+                    }
+                });
                 let out = g.run(&inbound, maximize)?;
                 Some(
                     out.into_iter()
@@ -1672,12 +1738,13 @@ impl SigmaEngine {
             // `None` for a factor that sits out: its messages stay as they are (uniform).
             let next: Vec<Option<Vec<Vec<f32>>>> = on_gpu.map_or_else(
                 || {
+                    let cav = Cavities::all(fixed, &msgs, &slots, &needed, threads);
                     par_map(self.factors.len(), threads, |fi| {
                         let f = &self.factors[fi];
                         if masked(fi) {
                             return None;
                         }
-                        let inbound = inbound_of(fi, &msgs);
+                        let inbound = inbound_of(fi, &cav);
                         Some(
                             (0..f.vars.len())
                                 .map(|s| {
@@ -1687,61 +1754,69 @@ impl SigmaEngine {
                                     if variational {
                                         // exp(E_q[log f]) over the other slots.
                                         let mut out = vec![0.0f32; inbound[s].len()];
-                                        for (idx, &w) in tables[fi].indexed_iter() {
+                                        for_each_indexed(tables[fi], |idx, w| {
                                             let q = (0..inbound.len())
                                                 .filter(|&j| j != s)
                                                 .fold(1.0, |acc, j| acc * inbound[j][idx[j]]);
                                             out[idx[s]] += q * w.max(1e-30).ln();
-                                        }
+                                        });
                                         let top = out.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                                         return normalize(out.into_iter().map(|l| (l - top).exp()).collect());
                                     }
                                     if ep && self.vars[f.vars[s]].range.is_some() {
                                         let mut out = vec![0.0; inbound[s].len()];
-                                        for (idx, &w) in tables[fi].indexed_iter() {
+                                        for_each_indexed(tables[fi], |idx, w| {
                                             out[idx[s]] += (0..inbound.len())
                                                 .filter(|&j| j != s)
                                                 .fold(w, |acc, j| acc * inbound[j][idx[j]]);
-                                        }
+                                        });
                                         return self.ep_project(f.vars[s], &inbound[s], normalize(out));
                                     }
                                     if maximize {
                                         // Max-product: every other slot is maximized over.
                                         let mut out = vec![0.0f32; inbound[s].len()];
-                                        for (idx, &w) in tables[fi].indexed_iter() {
+                                        for_each_indexed(tables[fi], |idx, w| {
                                             let p = (0..inbound.len())
                                                 .filter(|&j| j != s)
                                                 .fold(w, |acc, j| acc * inbound[j][idx[j]]);
                                             out[idx[s]] = out[idx[s]].max(p);
-                                        }
+                                        });
                                         return normalize(out);
                                     }
                                     if !universal[fi].iter().enumerate().any(|(j, &u)| u && j != s) {
                                         let mut out = vec![0.0; inbound[s].len()];
-                                        for (idx, &w) in tables[fi].indexed_iter() {
+                                        for_each_indexed(tables[fi], |idx, w| {
                                             out[idx[s]] += (0..inbound.len())
                                                 .filter(|&j| j != s)
                                                 .fold(w, |acc, j| acc * inbound[j][idx[j]]);
-                                        }
+                                        });
                                         return normalize(out);
                                     }
                                     // Multi-valued slots are maximized over, the others summed (within
                                     // each assignment of the multi-valued ones).
-                                    let mut groups: HashMap<(usize, Vec<usize>), f32> = HashMap::new();
-                                    for (idx, &w) in tables[fi].indexed_iter() {
-                                        let key: Vec<usize> = (0..inbound.len())
-                                            .filter(|&j| j != s && universal[fi][j])
-                                            .map(|j| idx[j])
-                                            .collect();
+                                    // One running sum per (value of `s`, assignment of the other
+                                    // multi-valued slots), at a mixed-radix position: summed in
+                                    // table order, then the largest sum for each value is kept.
+                                    let shape = tables[fi].shape();
+                                    let mut stride = vec![0usize; shape.len()];
+                                    let mut groups_per_value = 1;
+                                    for j in (0..shape.len()).rev().filter(|&j| j != s && universal[fi][j]) {
+                                        stride[j] = groups_per_value;
+                                        groups_per_value *= shape[j];
+                                    }
+                                    let mut groups = vec![0.0f32; inbound[s].len() * groups_per_value];
+                                    for_each_indexed(tables[fi], |idx, w| {
+                                        let g = idx[s] * groups_per_value
+                                            + (0..idx.len()).map(|j| idx[j] * stride[j]).sum::<usize>();
                                         let p = (0..inbound.len())
                                             .filter(|&j| j != s)
                                             .fold(w, |acc, j| acc * inbound[j][idx[j]]);
-                                        *groups.entry((idx[s], key)).or_default() += p;
-                                    }
-                                    let mut out = vec![0.0f32; inbound[s].len()];
-                                    for ((x, _), p) in groups {
-                                        out[x] = out[x].max(p);
-                                    }
+                                        groups[g] += p;
+                                    });
+                                    let out: Vec<f32> = groups
+                                        .chunks(groups_per_value)
+                                        .map(|c| c.iter().copied().fold(0.0f32, f32::max))
+                                        .collect();
                                     normalize(out)
                                 })
                                 .collect(),
@@ -1834,16 +1909,8 @@ impl SigmaEngine {
         skip: Option<(usize, usize)>,
         slots: &[(usize, usize)],
     ) -> Vec<f32> {
-        let mut b = prior[v].clone();
-        for &(fi, s) in slots.iter().filter(|&&fs| skip != Some(fs)) {
-            b.iter_mut().zip(&msgs[fi][s]).for_each(|(x, m)| *x *= m);
-            // Many normalized messages over a wide domain multiply down towards zero:
-            // rescale before the product underflows f32.
-            let top = b.iter().copied().fold(0.0f32, f32::max);
-            if top > 0.0 && top < 1e-12 {
-                b.iter_mut().for_each(|x| *x /= top);
-            }
-        }
+        let b =
+            slots.iter().filter(|&&fs| skip != Some(fs)).fold(prior[v].clone(), |b, &(fi, s)| times(b, &msgs[fi][s]));
         normalize(b)
     }
 }
@@ -1906,8 +1973,9 @@ fn one_hot(x: usize, d: usize) -> Vec<f32> {
     (0..d).map(|i| if i == x { 1.0 } else { 0.0 }).collect()
 }
 
-/// Work per sweep (table entries times slots) below which message passing stays on one thread.
-const PARALLEL_WORK: usize = 1 << 15;
+/// Work per sweep (table entries times slots, plus message products) below which message
+/// passing stays on one thread: handing tasks to the pool costs more than it saves.
+const PARALLEL_WORK: usize = 1 << 18;
 /// Most threads used for message passing by default.
 const MAX_THREADS: usize = 8;
 
@@ -1918,27 +1986,160 @@ impl SigmaEngine {
             return 1;
         }
         match self.threads {
-            0 => std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_THREADS),
+            0 => default_threads(),
             t => t,
         }
     }
 }
 
-/// `(0..n).map(f)` on up to `threads` scoped threads, each taking a contiguous block; the
-/// results are in order, exactly as on one thread.
-pub(crate) fn par_map<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
-    if threads <= 1 || n < 2 {
-        return (0..n).map(f).collect();
+/// The machine's cores less one (left to the app's interface), from 1 to [`MAX_THREADS`].
+pub(crate) fn default_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).clamp(1, MAX_THREADS)
+}
+
+/// The worker pool of `threads` threads, started on first use and kept: a sweep hands it
+/// tasks instead of starting threads, which cost more than a small sweep's work.
+fn pool(threads: usize) -> Option<Arc<rayon::ThreadPool>> {
+    static POOLS: std::sync::Mutex<Vec<(usize, Arc<rayon::ThreadPool>)>> = std::sync::Mutex::new(Vec::new());
+    let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, p)) = pools.iter().find(|(t, _)| *t == threads) {
+        return Some(p.clone());
     }
-    let chunk = n.div_ceil(threads.min(n));
-    std::thread::scope(|scope| {
-        let f = &f;
-        let workers: Vec<_> = (0..n)
-            .step_by(chunk)
-            .map(|start| scope.spawn(move || (start..(start + chunk).min(n)).map(f).collect::<Vec<T>>()))
-            .collect();
-        workers.into_iter().flat_map(|w| w.join().expect("a message worker panicked")).collect()
-    })
+    let p = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(|i| format!("sigma-bp-{i}"))
+        .build()
+        .ok()
+        .map(Arc::new)?;
+    pools.push((threads, p.clone()));
+    Some(p)
+}
+
+/// `(0..n).map(f)` on a pool of up to `threads` threads (see [`pool`]); the results are in
+/// order, exactly as on one thread, since each `f(i)` depends on `i` alone.
+pub(crate) fn par_map<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> T + Sync + Send) -> Vec<T> {
+    use rayon::prelude::*;
+    let threads = threads.min(n);
+    match (threads > 1).then(|| pool(threads)).flatten() {
+        Some(p) => p.install(|| (0..n).into_par_iter().map(f).collect()),
+        None => (0..n).map(f).collect(),
+    }
+}
+
+/// Calls `f` with each entry of `table` and its index, in the table's logical (row-major)
+/// order: what `indexed_iter` does, without building an index for every entry.
+pub(crate) fn for_each_indexed(table: &ArrayD<f32>, mut f: impl FnMut(&[usize], f32)) {
+    let shape = table.shape();
+    let mut idx = vec![0usize; shape.len()];
+    for &w in table.iter() {
+        f(&idx, w);
+        for d in (0..idx.len()).rev() {
+            idx[d] += 1;
+            if idx[d] < shape[d] {
+                break;
+            }
+            idx[d] = 0;
+        }
+    }
+}
+
+/// Slots of a variable above which its cavities come from running products (see [`Cavities`]).
+const HUB_SLOTS: usize = 32;
+
+/// Many normalized messages over a wide domain multiply down towards zero: `b · m`, rescaled
+/// before the product underflows f32 (the scale is normalized away).
+fn times(mut b: Vec<f32>, m: &[f32]) -> Vec<f32> {
+    b.iter_mut().zip(m).for_each(|(x, m)| *x *= m);
+    let top = b.iter().copied().fold(0.0f32, f32::max);
+    if top > 0.0 && top < 1e-12 {
+        b.iter_mut().for_each(|x| *x /= top);
+    }
+    b
+}
+
+/// A variable's beliefs for one sweep, with or without one slot's message (its cavities).
+///
+/// A variable with few slots multiplies its messages afresh for each cavity, in slot order:
+/// `O(D²)` products for `D` slots, which is little for small `D`. A hub with more than
+/// [`HUB_SLOTS`] (a knowledge base's identifier can have hundreds) keeps running products
+/// instead: `prefix[k]` is the prior times the messages of slots `..k`, `suffix[k]` the
+/// messages of slots `k..`, and the cavity of slot `k` is `prefix[k] · suffix[k + 1]`, `O(D)` in
+/// all. Its beliefs then differ from the slot-order product only by float rounding.
+pub(crate) enum Cavities<'a> {
+    Few { prior: &'a [f32], msgs: &'a [Vec<Vec<f32>>], slots: &'a [(usize, usize)] },
+    Hub { prefix: Vec<Vec<f32>>, suffix: Vec<Vec<f32>> },
+}
+
+impl<'a> Cavities<'a> {
+    /// Every `needed` variable's cavities; the hubs' running products one hub per task.
+    fn all(
+        prior: &'a [Vec<f32>],
+        msgs: &'a [Vec<Vec<f32>>],
+        slots: &'a [Vec<(usize, usize)>],
+        needed: &[bool],
+        threads: usize,
+    ) -> Vec<Option<Self>> {
+        let hubs: Vec<usize> = (0..prior.len()).filter(|&v| needed[v] && slots[v].len() > HUB_SLOTS).collect();
+        let mut built = par_map(hubs.len(), threads, |i| Cavities::new(&prior[hubs[i]], msgs, &slots[hubs[i]]))
+            .into_iter()
+            .zip(&hubs)
+            .rev()
+            .collect::<Vec<_>>();
+        (0..prior.len())
+            .map(|v| {
+                if built.last().is_some_and(|&(_, &h)| h == v) {
+                    return built.pop().map(|(c, _)| c);
+                }
+                needed[v].then(|| Cavities::new(&prior[v], msgs, &slots[v]))
+            })
+            .collect()
+    }
+
+    fn new(prior: &'a [f32], msgs: &'a [Vec<Vec<f32>>], slots: &'a [(usize, usize)]) -> Self {
+        if slots.len() <= HUB_SLOTS {
+            return Cavities::Few { prior, msgs, slots };
+        }
+        let mut prefix = Vec::with_capacity(slots.len() + 1);
+        prefix.push(prior.to_vec());
+        for &(fi, s) in slots {
+            let next = times(prefix.last().expect("prefix starts with the prior").clone(), &msgs[fi][s]);
+            prefix.push(next);
+        }
+        let mut suffix = vec![vec![1.0f32; prior.len()]; slots.len() + 1];
+        for (k, &(fi, s)) in slots.iter().enumerate().rev() {
+            suffix[k] = times(suffix[k + 1].clone(), &msgs[fi][s]);
+        }
+        Cavities::Hub { prefix, suffix }
+    }
+
+    /// The whole belief, every slot's message included.
+    fn full(&self) -> Vec<f32> {
+        match self {
+            Cavities::Few { .. } => self.product(None),
+            Cavities::Hub { prefix, .. } => normalize(prefix.last().expect("prefix starts with the prior").clone()),
+        }
+    }
+
+    /// The belief without the message of slot `k` (the `k`th of the variable's slots).
+    fn without(&self, k: usize) -> Vec<f32> {
+        match self {
+            Cavities::Few { .. } => self.product(Some(k)),
+            Cavities::Hub { prefix, suffix } => {
+                normalize(prefix[k].iter().zip(&suffix[k + 1]).map(|(a, b)| a * b).collect())
+            }
+        }
+    }
+
+    /// A few-slot variable's belief, skipping slot `skip`: [`SigmaEngine::belief_over`]'s product.
+    fn product(&self, skip: Option<usize>) -> Vec<f32> {
+        let Cavities::Few { prior, msgs, slots } = self else { unreachable!("only for a few slots") };
+        let b = slots
+            .iter()
+            .enumerate()
+            .filter(|&(k, _)| Some(k) != skip)
+            .fold(prior.to_vec(), |b, (_, &(fi, s))| times(b, &msgs[fi][s]));
+        normalize(b)
+    }
 }
 
 pub(crate) fn normalize(mut v: Vec<f32>) -> Vec<f32> {
@@ -1961,6 +2162,8 @@ mod tests_activation;
 #[cfg(test)]
 mod tests_affine;
 #[cfg(test)]
+mod tests_autonomy;
+#[cfg(test)]
 mod tests_commonsense;
 #[cfg(test)]
 mod tests_console;
@@ -1975,6 +2178,8 @@ mod tests_desktop;
 #[cfg(test)]
 mod tests_exact;
 #[cfg(test)]
+mod tests_failures;
+#[cfg(test)]
 mod tests_files;
 #[cfg(test)]
 mod tests_folders;
@@ -1986,6 +2191,8 @@ mod tests_generalize;
 mod tests_gpu;
 #[cfg(test)]
 mod tests_graph_memory;
+#[cfg(test)]
+mod tests_hierarchy;
 #[cfg(test)]
 mod tests_knowledge;
 #[cfg(test)]
