@@ -565,6 +565,20 @@ impl Store {
         self.chain(name, &holder.0, &found)
     }
 
+    /// Whether `name rel target` holds or its negation `neg` does, decided by the nearest
+    /// concept that says either: a fact about a poodle overrides one about dogs, and a fact
+    /// about dogs one about animals (the most specific wins, as defaults with exceptions do).
+    /// Returns `true` with the chain to the concept that says it holds, `false` with the chain
+    /// to the one that says it does not; at equal distance the negation wins.
+    pub fn inherited_either(&self, name: &str, rel: Rel, neg: Rel, target: &str) -> Option<(bool, Vec<String>)> {
+        match (self.inherited(name, rel, target), self.inherited(name, neg, target)) {
+            (Some(yes), Some(no)) if yes.len() < no.len() => Some((true, yes)),
+            (_, Some(no)) => Some((false, no)),
+            (Some(yes), None) => Some((true, yes)),
+            (None, None) => None,
+        }
+    }
+
     /// What `name` has by `rel`, its own first and then its ancestors' (each with the concept
     /// it holds for), without repeats; at most `limit`.
     pub fn out_inherited(&self, name: &str, rel: Rel, limit: usize) -> Vec<(String, String)> {
@@ -1295,7 +1309,8 @@ impl SigmaEngine {
                     if !cs.has(a) {
                         continue;
                     }
-                    if let Some(chain) = cs.inherited(c, neg, a) {
+                    let Some((holds, chain)) = cs.inherited_either(c, rel, neg, a) else { continue };
+                    if !holds {
                         let holder = chain.last().unwrap();
                         let reason = because(&chain);
                         let verb = if rel == Rel::Desires { format!("does not {like}") } else { "cannot".into() };
@@ -1304,7 +1319,7 @@ impl SigmaEngine {
                             capitalize(&format!("{reason}{} {verb} {a}.", with_article(holder)))
                         )));
                     }
-                    if let Some(chain) = cs.inherited(c, rel, a) {
+                    {
                         let holder = chain.last().unwrap();
                         if told.is_none() && chain.len() == 1 {
                             return Some(cite(format!(
@@ -1355,7 +1370,7 @@ impl SigmaEngine {
                             format!("Yes. {}.", capitalize(&format!("{lead}{}", say_chain(&chain))))
                         }));
                     }
-                    if let Some(chain) = cs.inherited(c, Rel::NotHasProperty, t) {
+                    if let Some((false, chain)) = cs.inherited_either(c, Rel::HasProperty, Rel::NotHasProperty, t) {
                         let holder = chain.last().unwrap();
                         let via = if chain.len() > 1 { format!("{}, and ", say_chain(&chain)) } else { String::new() };
                         return Some(cite(format!(
@@ -1363,7 +1378,7 @@ impl SigmaEngine {
                             capitalize(&format!("{lead}{via}{} is not {t}", with_article(holder)))
                         )));
                     }
-                    if let Some(chain) = cs.inherited(c, Rel::HasProperty, t) {
+                    if let Some((true, chain)) = cs.inherited_either(c, Rel::HasProperty, Rel::NotHasProperty, t) {
                         let holder = chain.last().unwrap();
                         if chain.len() == 1 && told.is_none() {
                             return Some(cite(format!("Yes, {} is {t}.", subj(&subject, c))));

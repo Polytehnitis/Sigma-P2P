@@ -1,0 +1,1035 @@
+# word	word: OpenCyc says nothing is both (the most general such pairs)
+adult	child
+aircraft	saw
+aircraft	sofa
+airplane	gun
+airplane	helicopter
+amphibian	bird
+amphibian	mammal
+animal	body part
+animal	flower
+animal	food
+animal	liquid
+animal	place
+animal	plant
+animal	potato
+animal	stove
+animal	tomato
+apartment	bag
+apartment	bicycle
+apartment	bottle
+apartment	building
+apartment	camera
+apartment	computer
+apartment	cup
+apartment	dishwasher
+apartment	door
+apartment	frying pan
+apartment	furniture
+apartment	geographical region
+apartment	glass
+apartment	keyboard
+apartment	microwave oven
+apartment	mug
+apartment	musical instrument
+apartment	paper
+apartment	pot
+apartment	radio
+apartment	saw
+apartment	telephone
+apartment	television
+apartment	tool
+apartment	train
+apartment	vehicle
+apartment	washing machine
+apartment	water
+apartment	watercraft
+apartment	weapon
+arm	brain
+arm	foot
+arm	hand
+arm	head
+arm	heart
+arm	liquid
+artifact	desert
+artifact	forest
+artifact	living thing
+artifact	mountain
+artifact	river
+artifact	sea
+bag	bicycle
+bag	bowl
+bag	building
+bag	camera
+bag	door
+bag	electrical device
+bag	frying pan
+bag	geographical region
+bag	glass
+bag	hat
+bag	lamp
+bag	mug
+bag	musical instrument
+bag	oven
+bag	plate
+bag	pot
+bag	saw
+bag	shelf
+bag	shoe
+bag	tool
+bag	train
+bag	vehicle
+bag	watercraft
+bag	weapon
+bag	window
+bat	bird
+bat	person
+bear	bird
+bear	cow
+bear	deer
+bear	dog
+bear	elephant
+bear	fox
+bear	horse
+bear	person
+bear	sheep
+bear	wolf
+bed	city
+bed	country
+beer	milk
+beer	water
+bicycle	bottle
+bicycle	bowl
+bicycle	box
+bicycle	building
+bicycle	camera
+bicycle	chair
+bicycle	clothing
+bicycle	cooking utensil
+bicycle	cup
+bicycle	dairy product
+bicycle	desk
+bicycle	door
+bicycle	electrical device
+bicycle	food
+bicycle	frying pan
+bicycle	geographical region
+bicycle	glass
+bicycle	ladder
+bicycle	lamp
+bicycle	mug
+bicycle	pen
+bicycle	pencil
+bicycle	plate
+bicycle	pot
+bicycle	shelf
+bicycle	sword
+bicycle	vehicle
+bird	cat
+bird	cow
+bird	deer
+bird	dog
+bird	elephant
+bird	fish
+bird	fox
+bird	horse
+bird	lion
+bird	monkey
+bird	mouse
+bird	person
+bird	pig
+bird	rabbit
+bird	rat
+bird	reptile
+bird	sheep
+bird	tiger
+bird	whale
+bird	wolf
+boat	ship
+body of water	door
+body of water	forest
+body of water	island
+body of water	living thing
+body of water	mountain
+body of water	paper
+body of water	window
+body part	flower
+body part	food
+body part	place
+body part	plant
+body part	potato
+body part	tomato
+book	device
+book	food
+book	furniture
+book	liquid
+book	place
+book	weapon
+bottle	bowl
+bottle	building
+bottle	camera
+bottle	city
+bottle	country
+bottle	door
+bottle	electrical device
+bottle	frying pan
+bottle	furniture
+bottle	glass
+bottle	lamp
+bottle	mug
+bottle	musical instrument
+bottle	oven
+bottle	paper
+bottle	plate
+bottle	pot
+bottle	room
+bottle	saw
+bottle	shoe
+bottle	tool
+bottle	train
+bottle	vehicle
+bottle	watercraft
+bottle	weapon
+bottle	window
+bowl	box
+bowl	butter
+bowl	camera
+bowl	chair
+bowl	cheese
+bowl	clothing
+bowl	desk
+bowl	eating utensil
+bowl	electrical device
+bowl	gun
+bowl	hammer
+bowl	knife
+bowl	lamp
+bowl	musical instrument
+bowl	paper
+bowl	pen
+bowl	pencil
+bowl	place
+bowl	saw
+bowl	scissors
+bowl	screwdriver
+bowl	shelf
+bowl	shovel
+bowl	sofa
+bowl	sword
+bowl	train
+bowl	vehicle
+bowl	watercraft
+bowl	wrench
+bowl	yogurt
+box	camera
+box	city
+box	clothing
+box	computer
+box	country
+box	door
+box	frying pan
+box	glass
+box	keyboard
+box	lamp
+box	mug
+box	musical instrument
+box	plate
+box	pot
+box	radio
+box	saw
+box	telephone
+box	television
+box	tool
+box	train
+box	vehicle
+box	watercraft
+box	weapon
+box	window
+brain	ear
+brain	eye
+brain	foot
+brain	hand
+brain	head
+brain	leg
+brain	mouth
+brain	nose
+bread	lettuce
+bread	liquid
+bread	living thing
+building	camera
+building	computer
+building	cup
+building	dishwasher
+building	door
+building	frying pan
+building	furniture
+building	geographical region
+building	glass
+building	keyboard
+building	microwave oven
+building	mug
+building	musical instrument
+building	paper
+building	pot
+building	radio
+building	room
+building	saw
+building	shelf
+building	telephone
+building	television
+building	tool
+building	train
+building	vehicle
+building	washing machine
+building	watercraft
+building	weapon
+building	window
+bus	clock
+bus	gun
+bus	toy
+butter	clock
+butter	clothing
+butter	food
+butter	liquid
+butter	stapler
+butter	water
+butter	window
+cake	lettuce
+cake	liquid
+cake	water
+camera	city
+camera	country
+camera	cup
+camera	desk
+camera	frying pan
+camera	glass
+camera	keyboard
+camera	knife
+camera	mug
+camera	paper
+camera	pen
+camera	plate
+camera	pot
+camera	refrigerator
+camera	room
+camera	saw
+camera	scissors
+camera	shelf
+camera	spoon
+camera	sword
+camera	train
+camera	vehicle
+camera	water
+camera	watercraft
+car	motorcycle
+car	toy
+car	watch
+car	weapon
+cat	person
+cell phone	place
+chair	city
+chair	clock
+chair	country
+chair	electrical device
+chair	lamp
+chair	oven
+chair	plate
+chair	saw
+chair	tool
+chair	train
+chair	vehicle
+chair	watercraft
+chair	weapon
+cheese	liquid
+chicken	eagle
+chicken	owl
+child	teacher
+chocolate	water
+city	clock
+city	cup
+city	desk
+city	door
+city	glass
+city	liquid
+city	living thing
+city	metal
+city	mug
+city	musical instrument
+city	paper
+city	place
+city	plate
+city	sofa
+city	stove
+city	tool
+city	water
+city	weapon
+city	window
+clock	country
+clock	food
+clock	hammer
+clock	knife
+clock	paper
+clock	saw
+clock	scissors
+clock	sofa
+clock	sword
+clock	truck
+clock	water
+clothing	cup
+clothing	door
+clothing	eating utensil
+clothing	electrical device
+clothing	food
+clothing	frying pan
+clothing	furniture
+clothing	glass
+clothing	hammer
+clothing	knife
+clothing	lamp
+clothing	mug
+clothing	musical instrument
+clothing	pen
+clothing	pencil
+clothing	place
+clothing	plate
+clothing	pot
+clothing	saw
+clothing	scissors
+clothing	screwdriver
+clothing	shelf
+clothing	shovel
+clothing	train
+clothing	vehicle
+clothing	water
+clothing	watercraft
+clothing	weapon
+clothing	window
+clothing	wrench
+coat	glove
+coat	hat
+coat	shoe
+coat	sock
+coffee	milk
+computer	cooking utensil
+computer	desk
+computer	dishwasher
+computer	frying pan
+computer	gun
+computer	knife
+computer	lamp
+computer	paper
+computer	pen
+computer	pot
+computer	refrigerator
+computer	room
+computer	scissors
+computer	spoon
+computer	train
+computer	vehicle
+computer	washing machine
+computer	watercraft
+cookie	lettuce
+cookie	liquid
+cookie	water
+cooking utensil	furniture
+cooking utensil	train
+country	cup
+country	desk
+country	door
+country	glass
+country	liquid
+country	living thing
+country	metal
+country	mug
+country	musical instrument
+country	paper
+country	place
+country	plate
+country	sofa
+country	stove
+country	tool
+country	water
+country	weapon
+country	window
+cow	deer
+cow	dog
+cow	fox
+cow	monkey
+cow	mouse
+cow	person
+cow	pig
+cow	wolf
+cup	eating utensil
+cup	electrical device
+cup	furniture
+cup	gun
+cup	hammer
+cup	knife
+cup	lamp
+cup	musical instrument
+cup	oven
+cup	paper
+cup	pen
+cup	pencil
+cup	room
+cup	saw
+cup	scissors
+cup	screwdriver
+cup	shovel
+cup	sword
+cup	train
+cup	vehicle
+cup	watercraft
+cup	wrench
+dairy product	eating utensil
+dairy product	electrical device
+dairy product	frying pan
+dairy product	gun
+dairy product	hammer
+dairy product	knife
+dairy product	lamp
+dairy product	metal
+dairy product	oven
+dairy product	pen
+dairy product	pencil
+dairy product	place
+dairy product	pot
+dairy product	rice
+dairy product	saw
+dairy product	scissors
+dairy product	screwdriver
+dairy product	ship
+dairy product	shovel
+dairy product	sword
+dairy product	vegetable
+dairy product	vehicle
+dairy product	wrench
+deer	dog
+deer	fox
+deer	monkey
+deer	mouse
+deer	person
+deer	pig
+deer	wolf
+desk	lamp
+desk	musical instrument
+desk	plate
+desk	radio
+desk	saw
+desk	telephone
+desk	television
+desk	tool
+desk	train
+desk	vehicle
+desk	watercraft
+desk	weapon
+device	liquid
+dishwasher	door
+dishwasher	eating utensil
+dishwasher	hammer
+dishwasher	keyboard
+dishwasher	knife
+dishwasher	paper
+dishwasher	pen
+dishwasher	pencil
+dishwasher	radio
+dishwasher	room
+dishwasher	scissors
+dishwasher	screwdriver
+dishwasher	shovel
+dishwasher	telephone
+dishwasher	television
+dishwasher	train
+dishwasher	vehicle
+dishwasher	watercraft
+dishwasher	weapon
+dishwasher	window
+dishwasher	wrench
+doctor	farmer
+doctor	nurse
+dog	elephant
+dog	fox
+dog	horse
+dog	mouse
+dog	person
+dog	pig
+dog	sheep
+dog	wolf
+door	food
+door	furniture
+door	island
+door	liquid
+door	room
+door	shelf
+door	tool
+door	train
+door	vehicle
+door	washing machine
+door	watercraft
+dress	glove
+dress	hat
+dress	shoe
+drink	food
+drink	metal
+drink	place
+drink	potato
+ear	heart
+ear	liquid
+eating utensil	glass
+eating utensil	keyboard
+eating utensil	ladder
+eating utensil	mug
+eating utensil	musical instrument
+eating utensil	pen
+eating utensil	pencil
+eating utensil	place
+eating utensil	plate
+eating utensil	screwdriver
+eating utensil	shovel
+eating utensil	washing machine
+eating utensil	weapon
+eating utensil	wrench
+egg	flower
+egg	food
+egg	plant
+egg	potato
+egg	tomato
+electrical device	food
+electrical device	geographical region
+electrical device	glass
+electrical device	ladder
+electrical device	mug
+electrical device	plate
+electrical device	shelf
+electrical device	sword
+electrical device	water
+elephant	fox
+elephant	monkey
+elephant	mouse
+elephant	person
+elephant	pig
+elephant	wolf
+event	place
+event	tangible thing
+eye	heart
+fish	mammal
+flower	place
+flower	plant
+food	furniture
+food	gun
+food	lamp
+food	metal
+food	musical instrument
+food	oven
+food	place
+food	potato
+food	saw
+food	shelf
+food	sword
+food	tool
+food	train
+food	vehicle
+food	watercraft
+food	window
+foot	head
+foot	heart
+foot	leg
+foot	liquid
+forest	living thing
+forest	metal
+fox	horse
+fox	mouse
+fox	person
+fox	pig
+fox	sheep
+fox	wolf
+fruit	liquid
+fruit	plant
+frying pan	furniture
+frying pan	geographical region
+frying pan	keyboard
+frying pan	musical instrument
+frying pan	radio
+frying pan	room
+frying pan	shelf
+frying pan	telephone
+frying pan	television
+frying pan	train
+frying pan	vehicle
+frying pan	watercraft
+frying pan	weapon
+frying pan	wrench
+furniture	glass
+furniture	keyboard
+furniture	liquid
+furniture	microwave oven
+furniture	mug
+furniture	pot
+furniture	room
+furniture	shelf
+furniture	spoon
+furniture	window
+geographical region	gun
+geographical region	lamp
+geographical region	milk
+geographical region	oven
+geographical region	pot
+geographical region	room
+geographical region	saw
+geographical region	shelf
+geographical region	train
+geographical region	vehicle
+geographical region	watercraft
+glass	gun
+glass	hammer
+glass	knife
+glass	lamp
+glass	musical instrument
+glass	paper
+glass	pen
+glass	pencil
+glass	room
+glass	saw
+glass	scissors
+glass	screwdriver
+glass	shelf
+glass	shovel
+glass	sword
+glass	train
+glass	vehicle
+glass	watercraft
+glass	wrench
+glove	hat
+glove	shirt
+glove	shoe
+glove	skirt
+glove	sock
+glove	trousers
+gun	hammer
+gun	ladder
+gun	mug
+gun	paper
+gun	pen
+gun	pencil
+gun	plate
+gun	room
+gun	ship
+gun	sword
+gun	truck
+hammer	keyboard
+hammer	ladder
+hammer	mug
+hammer	pen
+hammer	pencil
+hammer	place
+hammer	plate
+hammer	refrigerator
+hammer	stapler
+hammer	washing machine
+hammer	wrench
+hand	head
+hand	heart
+hand	leg
+hand	liquid
+hat	shirt
+hat	shoe
+hat	skirt
+hat	sock
+hat	trousers
+head	heart
+head	leg
+head	liquid
+heart	leg
+heart	mouth
+heart	nose
+helicopter	musical instrument
+helicopter	radio
+helicopter	telephone
+horse	monkey
+horse	mouse
+horse	person
+horse	pig
+horse	wolf
+hospital	oven
+hospital	refrigerator
+hospital	water
+house	water
+insect	vertebrate
+island	living thing
+island	paper
+island	window
+juice	milk
+keyboard	knife
+keyboard	musical instrument
+keyboard	pen
+keyboard	pencil
+keyboard	pot
+keyboard	room
+keyboard	saw
+keyboard	scissors
+keyboard	screwdriver
+keyboard	shovel
+keyboard	train
+keyboard	vehicle
+keyboard	washing machine
+keyboard	watercraft
+keyboard	weapon
+keyboard	wrench
+knife	ladder
+knife	lamp
+knife	mug
+knife	pen
+knife	pencil
+knife	place
+knife	plate
+knife	refrigerator
+knife	washing machine
+knife	wrench
+ladder	lamp
+ladder	pen
+ladder	pencil
+ladder	saw
+ladder	scissors
+ladder	screwdriver
+ladder	shovel
+ladder	sword
+ladder	train
+ladder	wrench
+lake	ocean
+lake	river
+lamp	mug
+lamp	plate
+lamp	saw
+lamp	scissors
+lamp	shelf
+lamp	train
+lamp	vehicle
+lamp	water
+lamp	watercraft
+lamp	weapon
+leg	liquid
+lion	person
+liquid	mountain
+liquid	mouth
+liquid	organ
+liquid	pasta
+liquid	plant
+liquid	sandwich
+liquid	tomato
+liquid	window
+living thing	meat
+living thing	metal
+living thing	milk
+living thing	mountain
+living thing	water
+mammal	reptile
+man	woman
+meat	water
+metal	milk
+metal	paper
+metal	water
+milk	rice
+milk	tea
+milk	vegetable
+milk	water
+milk	weapon
+milk	wine
+monkey	person
+monkey	sheep
+motorcycle	truck
+mountain	water
+mouse	person
+mouse	sheep
+mouse	wolf
+mug	musical instrument
+mug	paper
+mug	pen
+mug	pencil
+mug	room
+mug	saw
+mug	scissors
+mug	screwdriver
+mug	shelf
+mug	shovel
+mug	sword
+mug	train
+mug	vehicle
+mug	watercraft
+mug	wrench
+musical instrument	pen
+musical instrument	plate
+musical instrument	pot
+musical instrument	refrigerator
+musical instrument	road vehicle
+musical instrument	room
+musical instrument	shelf
+musical instrument	train
+musical instrument	water
+musical instrument	watercraft
+musical instrument	weapon
+oven	paper
+oven	room
+oven	shelf
+oven	water
+paper	refrigerator
+paper	room
+paper	ship
+paper	shoe
+paper	spoon
+paper	stapler
+paper	television
+paper	vehicle
+paper	washing machine
+paper	water
+pasta	water
+pen	place
+pen	plate
+pen	saw
+pen	scissors
+pen	screwdriver
+pen	shovel
+pen	stapler
+pen	sword
+pen	train
+pen	washing machine
+pen	water
+pen	wrench
+pencil	place
+pencil	plate
+pencil	saw
+pencil	scissors
+pencil	screwdriver
+pencil	shovel
+pencil	stapler
+pencil	sword
+pencil	train
+pencil	washing machine
+pencil	water
+pencil	wrench
+person	pig
+person	rabbit
+person	rat
+person	sheep
+person	tiger
+person	whale
+person	wolf
+pig	sheep
+pig	wolf
+pizza	water
+place	potato
+place	scissors
+place	screwdriver
+place	shovel
+place	sword
+place	tomato
+place	toy
+place	watch
+place	wrench
+plant	potato
+plant	tomato
+plate	saw
+plate	scissors
+plate	screwdriver
+plate	shelf
+plate	shovel
+plate	sofa
+plate	sword
+plate	train
+plate	vehicle
+plate	watercraft
+plate	wrench
+pork	vegetable
+pot	radio
+pot	room
+pot	shelf
+pot	telephone
+pot	television
+pot	train
+pot	vehicle
+pot	watercraft
+pot	weapon
+pot	wrench
+radio	refrigerator
+radio	road vehicle
+radio	room
+radio	saw
+radio	tool
+radio	train
+radio	washing machine
+radio	watercraft
+radio	weapon
+refrigerator	room
+refrigerator	scissors
+refrigerator	telephone
+refrigerator	television
+refrigerator	vehicle
+refrigerator	watercraft
+refrigerator	weapon
+road vehicle	sofa
+road vehicle	telephone
+room	saw
+room	telephone
+room	television
+room	tool
+room	washing machine
+room	window
+sandwich	water
+saw	shelf
+saw	sofa
+saw	telephone
+saw	television
+saw	watercraft
+school	water
+scissors	washing machine
+screwdriver	washing machine
+sheep	wolf
+shelf	tool
+shelf	train
+shelf	vehicle
+shelf	watercraft
+shelf	weapon
+shelf	window
+ship	toy
+ship	watch
+shirt	shoe
+shoe	skirt
+shoe	sock
+shoe	trousers
+shovel	washing machine
+skirt	trousers
+sofa	tool
+sofa	watercraft
+sofa	weapon
+soup	water
+spider	vertebrate
+stapler	water
+sword	train
+sword	vehicle
+sword	watercraft
+telephone	tool
+telephone	train
+telephone	washing machine
+telephone	watercraft
+television	tool
+television	train
+television	vehicle
+television	washing machine
+television	watercraft
+television	weapon
+tool	vehicle
+tool	watercraft
+tool	window
+toy	truck
+toy	weapon
+train	washing machine
+train	watercraft
+vehicle	washing machine
+vehicle	water
+washing machine	watercraft
+washing machine	weapon
+washing machine	window
+washing machine	wrench
+water	watercraft
+water	weapon
+water	wine
+water	yogurt
