@@ -13,17 +13,17 @@ pub fn all() -> Vec<Domain> {
     vec![office(), rooms()]
 }
 
-fn fact(atom: String) -> Fact {
+pub(crate) fn fact(atom: String) -> Fact {
     (atom, 1)
 }
 
-fn schema(action: String, pre: Vec<Fact>, eff: Vec<Fact>) -> ActionSchema {
+pub(crate) fn schema(action: String, pre: Vec<Fact>, eff: Vec<Fact>) -> ActionSchema {
     let pre: Vec<(&str, usize)> = pre.iter().map(|(a, x)| (a.as_str(), *x)).collect();
     let eff: Vec<(&str, usize)> = eff.iter().map(|(a, x)| (a.as_str(), *x)).collect();
     ActionSchema::new(&action, &pre, &eff)
 }
 
-fn state(facts: impl IntoIterator<Item = String>) -> State {
+pub(crate) fn state(facts: impl IntoIterator<Item = String>) -> State {
     facts.into_iter().map(|a| (a, 1)).collect()
 }
 
@@ -144,7 +144,7 @@ pub fn office() -> Domain {
     let mut tasks: Vec<Task> = (0..12).map(|_| task(&mut rng, Split::Seen, &seen, 1)).collect();
     tasks.extend((0..12).map(|_| task(&mut rng, Split::UnseenObjects, &unseen, 1)));
     tasks.extend((0..6).map(|_| task(&mut rng, Split::Longer, &seen, 2)));
-    Domain { name: "office", actions, statics, fluents, demos, tasks }
+    Domain { name: "office", actions, statics, fluents, demos, tasks, ..Domain::default() }
 }
 
 /// Moving about a house and carrying things: go through a door to the next room, pick up a
@@ -273,5 +273,5 @@ pub fn rooms() -> Domain {
         let goal = seen_things.iter().map(|t| carry_goal(&mut rng, &s, t, &seen_rooms)).collect();
         tasks.push(Task { split: Split::Longer, start: s, goal });
     }
-    Domain { name: "rooms", actions, statics, fluents, demos, tasks }
+    Domain { name: "rooms", actions, statics, fluents, demos, tasks, ..Domain::default() }
 }

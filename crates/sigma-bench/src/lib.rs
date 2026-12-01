@@ -30,13 +30,16 @@
 //! Everything is seeded, so a run is the same every time and the numbers can be compared
 //! between versions of Sigma (`cargo run -p sigma-bench --release`).
 
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 use sigma_core::planner::{plan, ActionSchema, Fact, State};
 use sigma_core::{PredicateRole, PredicateSchema, SigmaEngine};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::{Duration, Instant};
 
 pub mod domains;
+pub mod harder;
 
 /// Cycles a task gets beyond twice the teacher's plan.
 pub const SLACK: usize = 4;
@@ -50,16 +53,42 @@ pub enum Split {
     UnseenObjects,
     /// Several goals at once, longer than any demonstration.
     Longer,
+    /// Demonstrated pieces put together in an order no demonstration showed, where one must
+    /// first undo something (put down what it holds before it can pick up another thing).
+    Composed,
+    /// New objects of kinds the same action treats differently (a lamp is plugged in, a torch
+    /// is charged, before either is switched on).
+    ByKind,
+    /// What the goal is about is out of view at the start: Sigma only sees the room it is in.
+    Hidden,
+    /// A fact the plan needs is never shown, only told in plain English.
+    Told,
+    /// The plan needs an action that was never demonstrated: Sigma has to try it to learn it.
+    Untaught,
 }
 
 impl Split {
-    pub const ALL: [Split; 3] = [Split::Seen, Split::UnseenObjects, Split::Longer];
+    pub const ALL: [Split; 8] = [
+        Split::Seen,
+        Split::UnseenObjects,
+        Split::Longer,
+        Split::Composed,
+        Split::ByKind,
+        Split::Hidden,
+        Split::Told,
+        Split::Untaught,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Split::Seen => "seen objects",
             Split::UnseenObjects => "unseen objects",
             Split::Longer => "longer tasks",
+            Split::Composed => "composed",
+            Split::ByKind => "new, by kind",
+            Split::Hidden => "out of view",
+            Split::Told => "told, not shown",
+            Split::Untaught => "never shown",
         }
     }
 }
@@ -73,8 +102,11 @@ pub struct Task {
     pub goal: Vec<Fact>,
 }
 
+/// Which atoms Sigma sees in a state of the world (see [`Domain::visible`]).
+pub type Visibility = fn(&State, &str) -> bool;
+
 /// A small simulated world, its demonstrations and its tasks.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Domain {
     pub name: &'static str,
     /// Every ground action Sigma has, with what it really needs and does. Sigma is never told
@@ -88,12 +120,29 @@ pub struct Domain {
     pub demos: Vec<Task>,
     /// The tasks Sigma is then given.
     pub tasks: Vec<Task>,
+    /// What Sigma sees: an atom it does not see has no evidence at all (it is neither shown
+    /// to hold nor shown not to). `None` shows every atom.
+    pub visible: Option<Visibility>,
+    /// Static facts that are true in the world but never shown. Sigma is told them in
+    /// [`Domain::told`] instead, if at all.
+    pub withheld: BTreeSet<String>,
+    /// Sentences told to Sigma in plain English after the demonstrations and before the tasks.
+    pub told: Vec<String>,
+    /// Distractors: after every action, each of these atoms flips (0 to 1 or 1 to 0) with the
+    /// given chance, whatever Sigma does. Some are about nothing a task needs (a clock ticks,
+    /// a notification pops up); some undo what a plan did (the mail app crashes).
+    pub noise: Vec<(String, f64)>,
+    /// Cycles each task gets beyond twice the teacher's plan plus [`SLACK`], for worlds where
+    /// Sigma has to look for what the teacher already knows.
+    pub extra_budget: usize,
 }
 
 /// The world: what holds, and what actions do to it.
 struct World<'a> {
     actions: BTreeMap<&'a str, &'a ActionSchema>,
     state: State,
+    noise: &'a [(String, f64)],
+    rng: StdRng,
 }
 
 fn holds(state: &State, (atom, value): &Fact) -> bool {
@@ -102,12 +151,27 @@ fn holds(state: &State, (atom, value): &Fact) -> bool {
 
 impl<'a> World<'a> {
     fn new(domain: &'a Domain) -> Self {
-        World { actions: domain.actions.iter().map(|a| (a.action.as_str(), a)).collect(), state: State::new() }
+        World {
+            actions: domain.actions.iter().map(|a| (a.action.as_str(), a)).collect(),
+            state: State::new(),
+            noise: &domain.noise,
+            rng: StdRng::seed_from_u64(0x5167_D157),
+        }
     }
 
     /// Carries `action` out. False when it is not one of the domain's actions or what it needs
-    /// does not hold, and then nothing changes.
+    /// does not hold, and then nothing changes but the distractors.
     fn act(&mut self, action: &str) -> bool {
+        let done = self.apply(action);
+        for (atom, p) in self.noise {
+            if self.rng.gen_bool(*p) && self.state.remove(atom).is_none() {
+                self.state.insert(atom.clone(), 1);
+            }
+        }
+        done
+    }
+
+    fn apply(&mut self, action: &str) -> bool {
         let Some(a) = self.actions.get(action) else { return false };
         if !a.preconditions.iter().all(|f| holds(&self.state, f)) {
             return false;
@@ -205,11 +269,87 @@ impl fmt::Display for Report {
     }
 }
 
-/// Sets every atom of the domain as evidence, as the world now has it.
+/// Sets every atom of the domain Sigma can see as evidence, as the world now has it, and
+/// clears the evidence of the atoms it cannot.
 fn show(e: &mut SigmaEngine, domain: &Domain, world: &World) {
     for atom in domain.fluents.iter().chain(domain.statics.keys()) {
-        e.set_evidence(atom, world.state.get(atom).copied().unwrap_or(0)).expect("a registered atom");
+        let seen = !domain.withheld.contains(atom) && domain.visible.is_none_or(|v| v(&world.state, atom));
+        if seen {
+            e.set_evidence(atom, world.state.get(atom).copied().unwrap_or(0)).expect("a registered atom");
+        } else {
+            e.clear_evidence(atom);
+        }
     }
+}
+
+/// Most states the teacher's own search visits for one goal.
+const TEACHER_STATES: usize = 500_000;
+
+/// The teacher's plan: the planner's, over the world's own model; when the goal is beyond the
+/// planner's bounds ([`sigma_core::planner::MAX_PLAN_LENGTH`] steps), one goal fact after
+/// another, each part a shortest plan (breadth-first) for that fact and every one before it.
+pub fn teacher_plan(truth: &[&ActionSchema], state: &State, goal: &[Fact]) -> Option<Vec<String>> {
+    if let Some(p) = plan(truth, state, goal) {
+        return Some(p.steps.into_iter().map(|s| s.action).collect());
+    }
+    let mut s = state.clone();
+    let mut steps = Vec::new();
+    for i in 1..=goal.len() {
+        let part = match plan(truth, &s, &goal[..i]) {
+            Some(p) => p.steps.into_iter().map(|s| s.action).collect(),
+            None => shortest(truth, &s, &goal[..i])?,
+        };
+        for action in part {
+            let a = truth.iter().find(|a| a.action == action)?;
+            s = after(a, &s);
+            steps.push(action);
+        }
+    }
+    Some(steps)
+}
+
+fn after(a: &ActionSchema, state: &State) -> State {
+    let mut next = state.clone();
+    for (atom, x) in &a.effects {
+        if *x == 0 {
+            next.remove(atom);
+        } else {
+            next.insert(atom.clone(), *x);
+        }
+    }
+    next
+}
+
+/// A shortest plan by breadth-first search, visiting at most [`TEACHER_STATES`] states.
+fn shortest(truth: &[&ActionSchema], state: &State, goal: &[Fact]) -> Option<Vec<String>> {
+    use std::collections::{HashMap, VecDeque};
+    let mut parent: HashMap<State, Option<(State, usize)>> = HashMap::from([(state.clone(), None)]);
+    let mut queue = VecDeque::from([state.clone()]);
+    while let Some(s) = queue.pop_front() {
+        if goal.iter().all(|f| holds(&s, f)) {
+            let mut steps = Vec::new();
+            let mut at = s;
+            while let Some(Some((prev, i))) = parent.get(&at).cloned() {
+                steps.push(truth[i].action.clone());
+                at = prev;
+            }
+            steps.reverse();
+            return Some(steps);
+        }
+        for (i, a) in truth.iter().enumerate() {
+            if a.preconditions.iter().all(|f| holds(&s, f)) {
+                let next = after(a, &s);
+                if !parent.contains_key(&next) {
+                    if parent.len() >= TEACHER_STATES {
+                        return None;
+                    }
+                    parent.insert(next.clone(), Some((s.clone(), i)));
+                    queue.push_back(next);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// The world as it is at a task's start.
@@ -246,29 +386,42 @@ pub fn run_with(domain: &Domain, ground_only: bool) -> Report {
     let mut world = World::new(domain);
 
     // Watching the teacher.
+    // The teacher plans again whenever a distractor undoes what it did.
     let mut demonstrated = 0;
     for demo in &domain.demos {
         world.state = start(domain, demo);
         show(&mut e, domain, &world);
-        let p = plan(&truth, &world.state, &demo.goal).expect("the teacher can solve every demonstration");
-        for step in &p.steps {
-            let before = e.planning_state();
-            assert!(world.act(&step.action), "the teacher's plan works");
-            show(&mut e, domain, &world);
-            let after = e.planning_state();
-            e.schemas.observe(&step.action, &before, &after);
-            demonstrated += 1;
+        let mut tries = 0;
+        while !demo.goal.iter().all(|f| holds(&world.state, f)) {
+            tries += 1;
+            assert!(tries <= 8, "the teacher reaches every demonstration's goal");
+            let p = teacher_plan(&truth, &world.state, &demo.goal).expect("the teacher can solve every demonstration");
+            for action in &p {
+                let before = e.planning_state();
+                let done = world.act(action);
+                show(&mut e, domain, &world);
+                let after = e.planning_state();
+                if !done {
+                    assert!(!domain.noise.is_empty(), "the teacher's plan works");
+                    break;
+                }
+                e.schemas.observe(action, &before, &after);
+                demonstrated += 1;
+            }
         }
     }
     let schemas_after_demos = e.schemas.len();
+    for sentence in &domain.told {
+        e.tell(sentence).expect("a sentence Sigma can read");
+    }
 
     // On its own.
     let mut outcomes = Vec::new();
     for task in &domain.tasks {
         world.state = start(domain, task);
         show(&mut e, domain, &world);
-        let optimal = plan(&truth, &world.state, &task.goal).expect("every task can be solved").steps.len();
-        let budget = 2 * optimal + SLACK;
+        let optimal = teacher_plan(&truth, &world.state, &task.goal).expect("every task can be solved").len();
+        let budget = 2 * optimal + SLACK + domain.extra_budget;
         e.goal_stack.clear();
         for (atom, _) in &task.goal {
             e.push_goal(atom);
@@ -303,7 +456,7 @@ pub fn run_with(domain: &Domain, ground_only: bool) -> Report {
     }
 }
 
-/// Every domain's report.
+/// Every domain's report, the first worlds' and the harder ones'.
 pub fn run_all() -> Vec<Report> {
-    domains::all().iter().map(run).collect()
+    domains::all().iter().chain(&harder::all()).map(run).collect()
 }
