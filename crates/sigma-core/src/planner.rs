@@ -505,7 +505,8 @@ impl SigmaEngine {
     /// The facts of working memory that planning reasons over: observed, discrete, not actions,
     /// knowledge or internal predicates, with a value other than 0. An atom out of view counts
     /// as what it last held, for [`BELIEF_CYCLES`] cycles after it went out of view (the cup is
-    /// still in the kitchen after Sigma left it).
+    /// still in the kitchen after Sigma left it). Atoms nothing is known of hold what the user
+    /// told Sigma, once it has linked the told words to them (see [`crate::told_plans`]).
     pub fn planning_state(&self) -> State {
         let evidence: Vec<Option<usize>> = self
             .vars
@@ -518,7 +519,16 @@ impl SigmaEngine {
                 })
             })
             .collect();
-        self.state_of(&evidence)
+        let mut state = self.state_of(&evidence);
+        // What the user told Sigma, where nothing is observed (see [`crate::told_plans`]).
+        let observed = |atom: &str| self.index.get(atom).and_then(|&v| evidence[v]);
+        for atom in self.told_facts(observed) {
+            let v = self.index[&atom];
+            if self.plannable(&atom, self.vars[v].schema.role) {
+                state.insert(atom, 1);
+            }
+        }
+        state
     }
 
     /// The atoms planning may assume something of: out of view, and either never seen or not
@@ -573,7 +583,8 @@ impl SigmaEngine {
 
     /// Learns `action`'s schema from what changed since `before` (a [`SigmaEngine::snapshot`]
     /// taken just before it). Only atoms observed both before and after count: one that came
-    /// into view or went out of it did not change because of the action.
+    /// into view or went out of it did not change because of the action, and one observed
+    /// neither time holds what Sigma believes of it, or was told.
     pub fn learn_action(&mut self, action: &str, before: &[Option<usize>]) {
         let now = self.snapshot();
         let (b, a): (Vec<Option<usize>>, Vec<Option<usize>>) = before
@@ -584,7 +595,15 @@ impl SigmaEngine {
                 _ => (b.or(a), b.or(a)),
             })
             .unzip();
-        let (before, after) = (self.state_of(&b), self.state_of(&a));
+        let (mut before, mut after) = (self.state_of(&b), self.state_of(&a));
+        // What was observed neither time holds what Sigma believes or was told, both times.
+        let believed = self.planning_state();
+        for (n, _) in self.vars.iter().zip(&b).filter(|(_, x)| x.is_none()) {
+            if let Some(&x) = believed.get(&n.schema.name) {
+                before.insert(n.schema.name.clone(), x);
+                after.insert(n.schema.name.clone(), x);
+            }
+        }
         self.schemas.observe(action, &before, &after);
     }
 

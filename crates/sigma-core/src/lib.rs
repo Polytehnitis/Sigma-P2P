@@ -73,6 +73,7 @@ pub mod substate;
 pub mod svs;
 pub mod sync;
 pub mod told;
+pub mod told_plans;
 pub mod web;
 pub mod wordnet;
 
