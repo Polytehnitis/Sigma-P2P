@@ -124,7 +124,7 @@ mod xcap_screen {
         }
 
         fn capture(&mut self) -> Result<Frame, String> {
-            let image = primary()?.capture_image().map_err(|e| e.to_string())?;
+            let image = primary()?.capture_image().map_err(|e| crate::cannot_see(&e.to_string()))?;
             let (width, height) = image.dimensions();
             Ok(Frame { width, height, rgba: image.into_raw() })
         }
