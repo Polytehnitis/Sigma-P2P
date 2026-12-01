@@ -16,7 +16,7 @@ const FLOORS: &[(&str, Split, f32)] = &[
 /// Runs `domain` and checks it against its floors.
 fn at_least_as_well_as_before(domain: Domain) {
     assert!(!domain.demos.is_empty());
-    for split in Split::ALL {
+    for split in [Split::Seen, Split::UnseenObjects, Split::Longer] {
         assert!(domain.tasks.iter().any(|t| t.split == split), "{} has {split:?} tasks", domain.name);
     }
     let report = run(&domain);
@@ -46,15 +46,14 @@ fn rooms_tasks() {
 
 #[test]
 fn every_task_is_one_the_world_allows() {
-    use sigma_core::planner::plan;
-    for domain in domains::all() {
+    for domain in domains::all().into_iter().chain(sigma_bench::harder::all()) {
         let truth: Vec<_> = domain.actions.iter().collect();
         for task in domain.demos.iter().chain(&domain.tasks) {
             let mut start = task.start.clone();
             start.extend(domain.statics.clone());
-            let p = plan(&truth, &start, &task.goal)
+            let p = sigma_bench::teacher_plan(&truth, &start, &task.goal)
                 .unwrap_or_else(|| panic!("{}: {:?} cannot be solved", domain.name, task.goal));
-            assert!(!p.steps.is_empty(), "{}: {:?} already holds at the start", domain.name, task.goal);
+            assert!(!p.is_empty(), "{}: {:?} already holds at the start", domain.name, task.goal);
         }
     }
 }
