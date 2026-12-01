@@ -616,3 +616,11 @@ fn moves_are_checked_and_refusals_are_not_tried() {
     assert_eq!(c.perform_checked("desktop.scroll(3)").unwrap().outcome, Outcome::Unchecked);
     assert_eq!(c.perform_checked("desktop.move(99999,10)").unwrap().outcome, Outcome::NotTried);
 }
+
+#[test]
+fn a_screen_that_cannot_be_captured_is_said_plainly() {
+    let m = cannot_see("The handle is invalid. (0x80070006)");
+    assert!(m.starts_with("I can't see the screen right now: the display seems to be off, asleep or locked."), "{m}");
+    assert!(m.ends_with("(The handle is invalid. (0x80070006))"), "{m}");
+    assert_eq!(cannot_see("no monitor found"), "I can't see the screen right now (no monitor found)");
+}

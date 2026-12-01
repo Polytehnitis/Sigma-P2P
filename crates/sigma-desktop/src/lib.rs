@@ -171,6 +171,25 @@ pub trait Screen: Send {
     }
 }
 
+/// What to say when the screen can't be captured. Windows refuses every capture while the
+/// display is off, asleep or locked, with only "The handle is invalid"; that is said in plain
+/// words, the system's own message kept after it for whoever needs it.
+pub fn cannot_see(system: &str) -> String {
+    let lower = system.to_lowercase();
+    let display_off = ["handle is invalid", "0x80070006", "access is denied", "0x80070005", "bitblt", "getdibits"]
+        .iter()
+        .any(|m| lower.contains(m));
+    if display_off {
+        format!(
+            "I can't see the screen right now: the display seems to be off, asleep or locked. \
+             Wake it and ask me again. ({})",
+            system.trim()
+        )
+    } else {
+        format!("I can't see the screen right now ({})", system.trim())
+    }
+}
+
 /// A name as people say it: Explorer's Quick Access wrappers ("Start of Quick Access -
 /// Desktop (pinned)") and markers dropped.
 pub fn clean_name(name: &str) -> String {
