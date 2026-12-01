@@ -891,5 +891,7 @@ impl SigmaEngine {
             .or_else(|| self.answer_opencyc(text, false))
             // Common sense at scale comes last: the curated knowledge above is more precise.
             .or_else(|| self.answer_commonsense(text))
+            // Programming documentation the user built a pack from.
+            .or_else(|| self.answer_docs(text))
     }
 }
