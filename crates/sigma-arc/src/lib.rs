@@ -12,6 +12,7 @@
 //! and scorer.
 
 pub mod agent;
+pub mod effects;
 pub mod frame;
 pub mod protocol;
 

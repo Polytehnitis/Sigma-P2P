@@ -153,8 +153,16 @@ fn sigma_explores_an_unseen_maze_to_both_doors() {
     let mut game = Maze::new();
     let mut player = Player::new();
     let mut actions = 0;
+    let mut previous = None;
     while game.level < 2 && actions < 2000 {
-        let a = player.act(&game.observe());
+        let obs = game.observe();
+        let a = player.act(&obs);
+        // Two resets in a row restart the whole game: never while it is being played.
+        assert!(
+            !(a == Act::Reset && previous == Some(Act::Reset) && obs.state == GameState::NotFinished),
+            "reset twice at action {actions}"
+        );
+        previous = Some(a);
         game.step(a);
         actions += 1;
     }
@@ -206,4 +214,31 @@ fn protocol_round_trips() {
     assert_eq!(serde_json::to_string(&out).unwrap(), r#"{"action":6,"x":3,"y":4}"#);
     let out: protocol::Output = Act::Reset.into();
     assert_eq!(serde_json::to_string(&out).unwrap(), r#"{"action":0}"#);
+}
+
+#[test]
+fn keys_that_move_a_sprite_make_it_the_avatar_and_a_win_names_the_goal() {
+    let mut fx = effects::Effects::default();
+    let mask = Mask::default();
+    let at = |x: usize, y: usize| {
+        let mut f = blank(0);
+        paint(&mut f, 40, 40, 43, 43, 9); // something to reach
+        paint(&mut f, x, y, x + 2, y + 2, 12);
+        f
+    };
+    fx.observe_key(4, &at(10, 10), &at(13, 10), &mask);
+    fx.observe_key(4, &at(13, 10), &at(16, 10), &mask);
+    fx.observe_key(2, &at(16, 10), &at(16, 13), &mask);
+    assert_eq!(fx.shift(4, 12), Some((3, 0)));
+    assert_eq!(fx.shift(2, 12), Some((0, 3)));
+    assert_eq!(fx.avatar(), Some(12));
+    // Stepping right onto the yellow square won the level.
+    fx.observe_win(&at(37, 40), 4, None);
+    assert!(fx.summary().contains("goal colors [9]"), "{}", fx.summary());
+    // In a new level, the distance to yellow shrinks when moving toward it.
+    let f = at(10, 40);
+    let segs = f.segments();
+    let now = fx.goal_distance(&f, &segs).unwrap();
+    let after = fx.goal_distance_after(&f, &segs, (3, 0)).unwrap();
+    assert!(after < now);
 }

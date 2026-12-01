@@ -181,7 +181,7 @@ Its test (`cargo test -p sigma-bench`) fails if Sigma solves fewer tasks than a 
 
 `crates/sigma-arc` plays [ARC-AGI-3](https://arcprize.org/arc-agi/3), the ARC Prize Foundation's benchmark of small turn-based games no one has seen before: a 64×64 grid of colors, a few actions (four directions, "interact", a click, undo), and no word on the rules or the goal. Scoring (RHAE) counts the levels completed and squares how many actions each took against first-time human players, weighting later levels more. 100% means beating every level of every game about as efficiently as a person.
 
-Sigma plays with no language model and nothing written for any game. It keeps a map of the states it has been in (frames, with step and energy bars it learned to recognise left out), tries the most promising untried action, otherwise walks the shortest known path to a state that has one, learns across levels which kinds of keys and objects ever do anything, learns how long a try lasts before an energy bar runs out, and tells states apart by how it reached them when the screen alone runs out of new things to try.
+Sigma plays with no language model and nothing written for any game. It keeps a map of the states it has been in (frames, with step and energy bars it learned to recognise left out), tries the most promising untried action, otherwise walks the shortest known path to a state that has one, learns across levels which kinds of keys and objects ever do anything, which key moves the avatar which way and what colors a win involved (and heads for them in later levels), learns how long a try lasts before an energy bar runs out, and tells states apart by how it reached them when the screen alone runs out of new things to try.
 
 ```sh
 pip install arc-agi                                  # the Foundation's own games and scorer
@@ -189,7 +189,7 @@ cargo build -p sigma-arc --release
 python crates/sigma-arc/driver/run_arc.py --agent target/release/sigma-arc --budget 2000
 ```
 
-On the 25 public games (2,000 actions per game) Sigma completes **19 of 183 levels and scores 0.43%**; random play completes 3 levels (0.01%). Where it finishes a level it usually takes 5 to 40 times as many actions as people, so the score stays low. `crates/sigma-arc/README.md` has the per-game results and what is missing.
+On the 25 public games (2,000 actions per game) Sigma completes **20 of 183 levels and scores 0.51%**; random play completes 3 levels (0.01%). Where it finishes a level it usually takes 5 to 40 times as many actions as people, so the score stays low. `crates/sigma-arc/README.md` has the per-game results and what is missing.
 
 ## Run the daemon (PC, home server, NAS)
 
