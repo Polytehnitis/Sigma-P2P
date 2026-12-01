@@ -16,7 +16,8 @@ and to derivations of it. The files here are such a derivation, under the same l
 their `rdfs:subClassOf` links were reduced to the links between selected classes. Nothing was
 added that OpenCyc does not state, except that `thing` is made the parent of a selected class
 with no selected ancestor (every OpenCyc collection is a subcollection of `Thing`; the export
-leaves that implicit).
+leaves that implicit). The `owl:disjointWith` statements were reduced the same way, to the most
+general pairs of selected classes they keep apart.
 
 ## Files
 
@@ -26,9 +27,13 @@ leaves that implicit).
   id (`http://sw.opencyc.org/concept/<id>`), and its parents: the selected concepts it is a
   subclass of in OpenCyc, followed transitively through every class of the export (about
   117,000), minus those implied by another such parent.
-* `curate.py`: rebuilds `everyday-taxonomy.tsv` from `concepts.txt` and the OWL files
-  (`python3 -I curate.py concepts.txt everyday-taxonomy.tsv OpenCyc*.owl`, files 1 to 7 hold the
-  classes).
+* `everyday-disjoint.tsv`: pairs of concepts nothing is both of. Two selected concepts are
+  disjoint when OpenCyc states `owl:disjointWith` of them or of any of their ancestors (through
+  every class of the export); a pair is left out when a selected parent of either concept is
+  already disjoint from the other, so only the most general pairs are listed.
+* `curate.py`: rebuilds both tables from `concepts.txt` and the OWL files
+  (`python3 -I curate.py concepts.txt everyday-taxonomy.tsv everyday-disjoint.tsv OpenCyc*.owl`,
+  files 1 to 7 hold the classes).
 
 Sigma turns the table into a knowledge base with one attribute, `genls`, and reasons over it by
 retrievals (`crates/sigma-core/src/opencyc.rs`).

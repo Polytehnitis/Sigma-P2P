@@ -17,12 +17,25 @@
 //! retrieved with it as the `genls` cue. [`SigmaEngine::answer_opencyc`] answers English
 //! questions about them: "what is a dog?", "is a whale a mammal?", "is a spider an insect?",
 //! "what kinds of furniture do you know?".
+//!
+//! OpenCyc also says which collections cannot overlap (`disjointWith`): nothing is both a fish
+//! and a mammal, or both an animal and a plant. The most general such pairs among the kept
+//! concepts are bundled too (`everyday-disjoint.tsv`), and [`SigmaEngine::cyc_disjoint`]
+//! finds the pair that keeps two concepts apart by walking up both. So "is a dolphin a fish?"
+//! gets a definite no with its reason, rather than "not that I know of", and a guess at what
+//! something is can be checked against what it is said to be (as DUAL-PECCS's ontology
+//! checks its typicality-based guesses). The pairs are a lookup table, not part of the
+//! knowledge base: they would add a predicate per concept to the graph that every start
+//! compiles, for a check that is only ever a yes or no between two known concepts.
 
 use crate::knowledge::{KnowledgeBase, SmemGraph};
 use crate::SigmaEngine;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::OnceLock;
 
 pub const TAXONOMY_SOURCE: &str = include_str!("../knowledge/opencyc/everyday-taxonomy.tsv");
+/// The pairs of concepts OpenCyc says nothing is both of: `word<TAB>word` per line.
+pub const DISJOINT_SOURCE: &str = include_str!("../knowledge/opencyc/everyday-disjoint.tsv");
 /// The knowledge base of OpenCyc's everyday concepts.
 pub const EVERYDAY: &str = "opencyc-everyday";
 /// The attribute that holds a concept's parents.
@@ -59,6 +72,31 @@ pub fn parse_taxonomy(source: &str) -> Result<SmemGraph, String> {
         return Err(format!("line {n}: unknown parent {p:?}"));
     }
     Ok(graph)
+}
+
+/// Reads the bundled disjoint pairs, each pair in both orders.
+pub fn parse_disjoint(source: &str) -> Result<HashSet<(String, String)>, String> {
+    let mut pairs = HashSet::new();
+    for (n, line) in source.lines().enumerate() {
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let [a, b] = line.split('\t').map(str::trim).collect::<Vec<_>>()[..] else {
+            return Err(format!("line {}: expected 2 columns", n + 1));
+        };
+        if a.is_empty() || b.is_empty() || a == b {
+            return Err(format!("line {}: a pair needs two different concepts", n + 1));
+        }
+        pairs.insert((a.to_string(), b.to_string()));
+        pairs.insert((b.to_string(), a.to_string()));
+    }
+    Ok(pairs)
+}
+
+/// The bundled disjoint pairs, read once.
+fn disjoint_pairs() -> &'static HashSet<(String, String)> {
+    static PAIRS: OnceLock<HashSet<(String, String)>> = OnceLock::new();
+    PAIRS.get_or_init(|| parse_disjoint(DISJOINT_SOURCE).expect("bundled knowledge is valid"))
 }
 
 /// The OpenCyc knowledge base.
@@ -206,6 +244,29 @@ impl SigmaEngine {
         Some(chain)
     }
 
+    /// Why nothing is both `a` and `b`, if OpenCyc says so: the chain from `a` up to the
+    /// concept that is stated disjoint, and the chain from `b` up to its partner (`dolphin`,
+    /// `fish` -> [dolphin, whale, mammal], [fish]). The nearest such pair is taken. `None` when
+    /// they may overlap, or when one is a kind of the other.
+    pub fn cyc_disjoint(&self, a: &str, b: &str) -> Option<(Vec<String>, Vec<String>)> {
+        if a == b || self.cyc_is_a(a, b).is_some() || self.cyc_is_a(b, a).is_some() {
+            return None;
+        }
+        let pairs = disjoint_pairs();
+        let up = |c: &str| -> Vec<String> {
+            std::iter::once(c.to_string()).chain(self.cyc_ancestors(c).into_iter().map(|(x, _)| x)).collect()
+        };
+        let (above_a, above_b) = (up(a), up(b));
+        for x in &above_a {
+            for y in &above_b {
+                if pairs.contains(&(x.clone(), y.clone())) {
+                    return Some((self.cyc_is_a(a, x)?, self.cyc_is_a(b, y)?));
+                }
+            }
+        }
+        None
+    }
+
     /// Every concept below `concept`, by retrievals one level at a time.
     pub fn cyc_descendants(&self, concept: &str) -> BTreeSet<String> {
         let mut found = BTreeSet::new();
@@ -317,7 +378,24 @@ impl SigmaEngine {
                         let steps: Vec<String> = chain[1..].iter().map(|c| with_article(c)).collect();
                         format!("Yes: {subject} is {}.", steps.join(", which is "))
                     }
-                    None => format!("No, {} is not {} that I know of.", with_article(x), with_article(y)),
+                    None => match self.cyc_disjoint(x, y) {
+                        Some((up_x, up_y)) => {
+                            let (dx, dy) = (up_x.last().unwrap(), up_y.last().unwrap());
+                            let mut why: Vec<String> = Vec::new();
+                            if up_x.len() > 1 {
+                                let steps: Vec<String> = up_x[1..].iter().map(|c| with_article(c)).collect();
+                                why.push(format!("{subject} is {}", steps.join(", which is ")));
+                            }
+                            if up_y.len() > 1 {
+                                let steps: Vec<String> = up_y[1..].iter().map(|c| with_article(c)).collect();
+                                why.push(format!("{} is {}", with_article(y), steps.join(", which is ")));
+                            }
+                            let lead = if why.is_empty() { String::new() } else { format!("{}, and ", why.join(", ")) };
+                            let both = format!("{lead}nothing is both {} and {}.", with_article(dx), with_article(dy));
+                            format!("No. {}", capitalize(&both))
+                        }
+                        None => format!("No, {} is not {} that I know of.", with_article(x), with_article(y)),
+                    },
                 })
             }
             // "What is a cake?", not "what do you need to bake a cake?".

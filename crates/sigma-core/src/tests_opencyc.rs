@@ -75,3 +75,31 @@ fn answers_english_questions_about_concepts() {
     assert!(e.answer_opencyc("where is Brenna Argall's office?", false).is_none());
     assert!(ask("where is Brenna Argall's office?").contains("M194"));
 }
+
+#[test]
+fn disjoint_concepts_are_kept_apart() {
+    let pairs = parse_disjoint(DISJOINT_SOURCE).unwrap();
+    assert!(pairs.contains(&("fish".into(), "mammal".into())) && pairs.contains(&("mammal".into(), "fish".into())));
+    // Every concept named is one of the taxonomy's.
+    let kb = opencyc_knowledge();
+    assert!(pairs.iter().all(|(a, b)| kb.graph.contains_key(a) && kb.graph.contains_key(b)));
+    assert!(parse_disjoint("a\ta\n").is_err() && parse_disjoint("a\n").is_err());
+
+    let e = engine();
+    let (up_a, up_b) = e.cyc_disjoint("dolphin", "fish").unwrap();
+    assert_eq!(up_a, ["dolphin", "whale", "mammal"]);
+    assert_eq!(up_b, ["fish"]);
+    assert!(e.cyc_disjoint("bat", "bird").is_some());
+    // Kinds of each other, or not known to be apart.
+    assert!(e.cyc_disjoint("dolphin", "mammal").is_none());
+    assert!(e.cyc_disjoint("mammal", "dolphin").is_none());
+    assert!(e.cyc_disjoint("spider", "insect").is_none());
+
+    let ask = |q: &str| e.answer_text(q).unwrap_or_else(|| panic!("no answer to {q:?}"));
+    assert_eq!(
+        ask("Is a dolphin a fish?"),
+        "No. A dolphin is a whale, which is a mammal, and nothing is both a mammal and a fish."
+    );
+    assert_eq!(ask("is a bat a bird?"), "No. Nothing is both a bat and a bird.");
+    assert_eq!(ask("Is a spider an insect?"), "No, a spider is not an insect that I know of.");
+}

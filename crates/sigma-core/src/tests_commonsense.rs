@@ -149,6 +149,55 @@ fn properties_are_inherited_along_trusted_is_a_links() {
 }
 
 #[test]
+fn the_most_specific_fact_wins_over_an_inherited_one() {
+    let path = temp("specific");
+    store_from_triples(
+        &path,
+        &[
+            ("penguin", Rel::IsA, "bird", 2.0),
+            ("bird", Rel::CapableOf, "fly", 2.0),
+            ("penguin", Rel::NotCapableOf, "fly", 2.0),
+            ("bat", Rel::IsA, "mammal", 2.0),
+            ("mammal", Rel::NotCapableOf, "fly", 1.0),
+            ("bat", Rel::CapableOf, "fly", 2.0),
+            ("emperor penguin", Rel::IsA, "penguin", 2.0),
+            ("lemon", Rel::IsA, "fruit", 2.0),
+            ("fruit", Rel::HasProperty, "sweet", 2.0),
+            ("lemon", Rel::NotHasProperty, "sweet", 2.0),
+            ("ripe lemon", Rel::IsA, "lemon", 2.0),
+            ("ripe lemon", Rel::HasProperty, "sweet", 1.0),
+        ],
+    )
+    .unwrap();
+    let s = Arc::new(Store::open(&path, 1 << 20).unwrap());
+    // An exception below the default overrides it, and is inherited in turn.
+    assert_eq!(
+        s.inherited_either("penguin", Rel::CapableOf, Rel::NotCapableOf, "fly"),
+        Some((false, vec!["penguin".into()]))
+    );
+    assert_eq!(
+        s.inherited_either("emperor penguin", Rel::CapableOf, Rel::NotCapableOf, "fly"),
+        Some((false, vec!["emperor penguin".into(), "penguin".into()]))
+    );
+    // A fact about the thing itself overrides a "cannot" further up.
+    assert_eq!(s.inherited_either("bat", Rel::CapableOf, Rel::NotCapableOf, "fly"), Some((true, vec!["bat".into()])));
+    assert_eq!(s.inherited_either("bird", Rel::CapableOf, Rel::NotCapableOf, "swim"), None);
+    let mut e = SigmaEngine::new();
+    e.set_commonsense(Some(s));
+    let a = |q: &str| e.answer_commonsense(q).unwrap_or_else(|| format!("(none for {q})"));
+    assert_eq!(a("can a bat fly?"), "Yes, a bat can. (from ConceptNet)");
+    assert_eq!(a("can a penguin fly?"), "No. A penguin cannot fly. (from ConceptNet)");
+    assert_eq!(
+        a("can an emperor penguin fly?"),
+        "No. An emperor penguin is a penguin, and a penguin cannot fly. (from ConceptNet)"
+    );
+    assert_eq!(a("is a lemon sweet?"), "No. A lemon is not sweet. (from ConceptNet)");
+    assert_eq!(a("is a ripe lemon sweet?"), "Yes, a ripe lemon is sweet. (from ConceptNet)");
+    drop(e);
+    std::fs::remove_file(path).ok();
+}
+
+#[test]
 fn phrases_resolve_to_concepts_through_their_base_forms() {
     let (s, path) = store();
     assert_eq!(s.resolve("dogs").as_deref(), Some("dog"));
