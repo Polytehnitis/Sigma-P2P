@@ -1324,8 +1324,10 @@ fn cargo_lint(root: &Path) -> Part {
     };
     let mut diags = parse_gnu(&r.all(), tool);
     for d in &mut diags {
+        // Cargo names files from the workspace's root, which may be above the package's.
         if Path::new(&d.file).is_relative() {
-            d.file = root.join(&d.file).display().to_string();
+            let base = root.ancestors().find(|a| a.join(&d.file).exists()).unwrap_or(root);
+            d.file = base.join(&d.file).display().to_string();
         }
     }
     if !r.ok() && !diags.iter().any(|d| d.severity == Severity::Error) {
@@ -1711,7 +1713,8 @@ fn build_for_profile(path: &Path, lang: Lang) -> Result<Built, String> {
             } else {
                 let std = if lang == Lang::C { "-std=c17" } else { "-std=c++20" };
                 cmd.args(["-O2", std, "-o"]).arg(&exe).args(&files);
-                if lang == Lang::C {
+                // The maths library is separate on Unix; Windows toolchains have no libm.
+                if lang == Lang::C && cfg!(unix) {
                     cmd.arg("-lm");
                 }
                 "-O2"

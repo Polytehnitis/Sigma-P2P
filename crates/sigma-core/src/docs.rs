@@ -808,7 +808,11 @@ pub fn cppreference_examples(html: &str) -> Vec<RawExample> {
         }
         // "Output:" or "Possible output:" and the block of text after it, before another example.
         let mut output = String::new();
-        let near = rest[..rest.len().min(800)].to_ascii_lowercase();
+        let mut end = rest.len().min(800);
+        while !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        let near = rest[..end].to_ascii_lowercase();
         if let Some(o) = near.find("output") {
             let after = &rest[o..];
             let next = after.find("source-c").unwrap_or(after.len());
