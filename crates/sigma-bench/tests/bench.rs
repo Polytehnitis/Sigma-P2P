@@ -1,16 +1,16 @@
 //! The benchmark runs, and Sigma does at least as well as it did when the floors were set.
 //! Raise a floor when Sigma gets better; a run that falls below one is a regression.
 
-use sigma_bench::{domains, run, Domain, Split};
+use sigma_bench::{domains, run, run_with, Domain, Split};
 
 /// (domain, split, least fraction of tasks solved).
 const FLOORS: &[(&str, Split, f32)] = &[
-    ("office", Split::Seen, 0.66),
-    ("office", Split::UnseenObjects, 0.0),
-    ("office", Split::Longer, 0.5),
-    ("rooms", Split::Seen, 0.33),
-    ("rooms", Split::UnseenObjects, 0.0),
-    ("rooms", Split::Longer, 0.0),
+    ("office", Split::Seen, 1.0),
+    ("office", Split::UnseenObjects, 1.0),
+    ("office", Split::Longer, 1.0),
+    ("rooms", Split::Seen, 1.0),
+    ("rooms", Split::UnseenObjects, 1.0),
+    ("rooms", Split::Longer, 1.0),
 ];
 
 /// Runs `domain` and checks it against its floors.
@@ -57,4 +57,11 @@ fn every_task_is_one_the_world_allows() {
             assert!(!p.steps.is_empty(), "{}: {:?} already holds at the start", domain.name, task.goal);
         }
     }
+}
+
+#[test]
+fn without_general_action_models_nothing_carries_over_to_new_objects() {
+    let report = run_with(&domains::office(), true);
+    println!("{report}");
+    assert_eq!(report.solved(Split::UnseenObjects).0, 0);
 }
