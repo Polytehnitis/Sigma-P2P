@@ -1312,8 +1312,15 @@ pub fn tell_sigma(text: String) -> Result<Option<String>> {
     // "When the NAS is mounted, back up my files": a routine over the agent's own predicates.
     match parse_routine(a, &text) {
         Ok(r) => return Ok(Some(keep_routine(a, r)?)),
-        // Said like a routine, but a part of it is not understood: say which.
-        Err(e) if e.starts_with("I don't know") => return Ok(Some(e)),
+        // Said like a routine, but a part of it is not understood: a rule told in the same
+        // words ("When an American sells weapons …, that American is a criminal.") is still
+        // kept; otherwise say which part.
+        Err(e) if e.starts_with("I don't know") => {
+            return Ok(Some(match tell_one(a, &text)? {
+                Told::Fact(reply) => reply,
+                _ => e,
+            }));
+        }
         Err(_) => {}
     }
     // Everything else is conversation (sigma_core::conversation): a fact or rule (told, for
@@ -1346,7 +1353,8 @@ pub fn tell_sigma(text: String) -> Result<Option<String>> {
 /// What telling one sentence (from a file, or found on the web) did.
 enum Told {
     Routine,
-    Fact,
+    /// Told; how Sigma acknowledges it.
+    Fact(String),
     /// Not a statement.
     Not,
 }
@@ -1376,16 +1384,16 @@ fn tell_one(a: &Agent, text: &str) -> Result<Told> {
         return Ok(Told::Routine);
     }
     let mut engine = a.engine.lock().unwrap();
-    if engine.tell(text).is_err() {
+    let Ok(reply) = engine.tell(text) else {
         return Ok(Told::Not);
-    }
+    };
     let sentence = engine.told().entries().last().map(|e| e.sentence.clone()).unwrap_or_default();
     drop(engine);
     if let Err(e) = a.store.save_told(&sentence) {
         a.engine.lock().unwrap().forget_told(&sentence);
         return Err(err(e));
     }
-    Ok(Told::Fact)
+    Ok(Told::Fact(reply))
 }
 
 /// What reading a text file of sentences did.
@@ -1407,7 +1415,7 @@ pub fn tell_file(contents: Vec<u8>) -> Result<TellFileReport> {
     for sentence in sigma_core::told::split_sentences(&text) {
         match tell_one(a, &sentence)? {
             Told::Routine => report.routines += 1,
-            Told::Fact => report.told += 1,
+            Told::Fact(_) => report.told += 1,
             Told::Not => report.failed.push(sentence),
         }
     }
