@@ -46,12 +46,12 @@ fn rooms_tasks() {
 
 #[test]
 fn every_task_is_one_the_world_allows() {
-    for domain in domains::all().into_iter().chain(sigma_bench::harder::all()) {
+    let worlds = domains::all().into_iter().chain(sigma_bench::harder::all()).chain(sigma_bench::beyond::all());
+    for domain in worlds {
         let truth: Vec<_> = domain.actions.iter().collect();
         for task in domain.demos.iter().chain(&domain.tasks) {
-            let mut start = task.start.clone();
-            start.extend(domain.statics.clone());
-            let p = sigma_bench::teacher_plan(&truth, &start, &task.goal)
+            let start = sigma_bench::start(&domain, task);
+            let p = sigma_bench::teacher_plan_in(&truth, &domain.dynamics, &start, &task.goal)
                 .unwrap_or_else(|| panic!("{}: {:?} cannot be solved", domain.name, task.goal));
             assert!(!p.is_empty(), "{}: {:?} already holds at the start", domain.name, task.goal);
         }

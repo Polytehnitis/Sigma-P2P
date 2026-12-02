@@ -29,8 +29,8 @@ pub fn all() -> Vec<Domain> {
 }
 
 /// The house of [`crate::domains::rooms`]: eight rooms, a tree of doors.
-const ROOMS: [&str; 8] = ["hall", "kitchen", "study", "bedroom", "garage", "garden", "attic", "cellar"];
-const DOORS: [(&str, &str); 7] = [
+pub(crate) const ROOMS: [&str; 8] = ["hall", "kitchen", "study", "bedroom", "garage", "garden", "attic", "cellar"];
+pub(crate) const DOORS: [(&str, &str); 7] = [
     ("hall", "kitchen"),
     ("hall", "study"),
     ("study", "bedroom"),
