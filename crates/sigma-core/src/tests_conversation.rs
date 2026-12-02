@@ -212,3 +212,13 @@ fn never_breaks_on_odd_input() {
         assert!(!r.text.is_empty(), "{text:?}");
     }
 }
+
+#[test]
+fn leaves_commands_to_the_caller() {
+    let mut e = SigmaEngine::new();
+    for command in ["back up my files", "tidy the desk", "I want to open Notepad"] {
+        let r = e.converse(command);
+        assert_eq!(r.act, Act::NotUnderstood, "{command}: {}", r.text);
+        assert!(r.said.is_empty() && r.told.is_empty(), "{command}");
+    }
+}

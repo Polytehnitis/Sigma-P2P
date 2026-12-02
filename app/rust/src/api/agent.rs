@@ -1310,9 +1310,11 @@ pub fn tell_sigma(text: String) -> Result<Option<String>> {
         }));
     }
     // "When the NAS is mounted, back up my files": a routine over the agent's own predicates.
-    let routine = parse_routine(a, &text);
-    if let Ok(r) = routine {
-        return Ok(Some(keep_routine(a, r)?));
+    match parse_routine(a, &text) {
+        Ok(r) => return Ok(Some(keep_routine(a, r)?)),
+        // Said like a routine, but a part of it is not understood: say which.
+        Err(e) if e.starts_with("I don't know") => return Ok(Some(e)),
+        Err(_) => {}
     }
     // Everything else is conversation (sigma_core::conversation): a fact or rule (told, for
     // deduction), anything else the user says about the world or themselves, small talk, the
@@ -1336,9 +1338,7 @@ pub fn tell_sigma(text: String) -> Result<Option<String>> {
     Ok(match r.act {
         // Not understood: the caller may still offer "did you mean…?" readings. Said like a
         // routine whose part is not known: say which.
-        conversation::Act::NotUnderstood if !r.text.ends_with('?') => {
-            routine.err().filter(|e| e.starts_with("I don't know"))
-        }
+        conversation::Act::NotUnderstood if !r.text.ends_with('?') => None,
         _ => Some(r.text),
     })
 }

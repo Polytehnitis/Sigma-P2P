@@ -3042,7 +3042,11 @@ impl crate::SigmaEngine {
         // A rule ("Missiles are weapons.", "When …, …") is the told reader's: deduction uses it.
         let rule = told.is_ok()
             && matches!(self.told().entries().last().map(|e| &e.clause), Some(crate::told::Clause::Rule { .. }));
-        let taken = if rule { None } else { self.take_statement(&resolved) };
+        // A command ("back up my files") or a request ("I want to …") is not something said
+        // about the world: the told reader knows these, and the caller handles them.
+        let command = told.as_ref().is_err_and(|e| e.contains("something to do") || e.contains("a request"))
+            || imperative(&resolved);
+        let taken = if rule || command { None } else { self.take_statement(&resolved) };
         let kept = self
             .conversation
             .said
@@ -3141,6 +3145,26 @@ fn it_or_them(p: &Phrase) -> &'static str {
     } else {
         "it"
     }
+}
+
+/// Whether a sentence is a command: it starts with a verb in its base form, with no subject
+/// before it ("back up my files", "tidy the desk", "please open Notepad").
+fn imperative(text: &str) -> bool {
+    let t = tokenize(text);
+    let Some(first) = t.iter().find(|x| !is(&["please", "now", "just", "then", "and", "so", "ok", "okay"], &x.low))
+    else {
+        return false;
+    };
+    let w = first.low.as_str();
+    if closed(w) || is_number(w) || (first.cap && wordnet().is_name(w)) {
+        return false;
+    }
+    // "Bob gave …", "Rain falls": a verb right after it makes the first word the subject.
+    let k = t.iter().position(|x| std::ptr::eq(x, first)).unwrap_or(0);
+    let next = t.get(k + 1).map_or("", |x| x.low.as_str());
+    let verb_next =
+        is(BE, next) || is(HAVE, next) || is(DO, next) || is(MODALS, next) || is(NEG, next) || marked_verb(next);
+    verb_base(w).is_some_and(|b| b == w) && !is(BE, w) && !verb_next
 }
 
 /// "Tell me about X", "what do you know about X": X.
