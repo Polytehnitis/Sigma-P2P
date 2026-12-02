@@ -522,6 +522,124 @@ fn heuristic(schemas: &[&ActionSchema], state: &State, goal: &[Fact], dynamics: 
     unmet.iter().try_fold(0.0, |acc, f| cost.get(*f).map(|c| acc + c))
 }
 
+/// [`heuristic`] for one search, with its schemas and goal compiled once: facts are numbered,
+/// and each state's relaxed costs are worked out over arrays instead of maps of strings. It
+/// settles on the same costs, the cheapest that the schemas, laws and processes allow, so it
+/// gives what [`heuristic`] gives (debug builds check that it does). Building blocks (see
+/// [`crate::blocks`]) put hundreds of groundings in a search, and this is what every state it
+/// reaches is weighed by: it made re-planning with them several times slower.
+struct Relaxed<'a> {
+    dynamics: &'a Dynamics,
+    /// Each atom's name, by number.
+    atoms: Vec<&'a str>,
+    /// Each fact's atom and value, by number.
+    facts: Vec<(usize, usize)>,
+    /// Each schema's preconditions, effects and cost.
+    steps: Vec<(Vec<usize>, Vec<usize>, f32)>,
+    goal: Vec<usize>,
+}
+
+impl<'a> Relaxed<'a> {
+    fn new(schemas: &[&'a ActionSchema], goal: &'a [Fact], dynamics: &'a Dynamics) -> Self {
+        let mut atom_ids: HashMap<&'a str, usize> = HashMap::new();
+        let mut fact_ids: HashMap<(usize, usize), usize> = HashMap::new();
+        let mut atoms = Vec::new();
+        let mut facts = Vec::new();
+        let mut id = |(atom, value): &'a Fact| {
+            let a = *atom_ids.entry(atom.as_str()).or_insert_with(|| {
+                atoms.push(atom.as_str());
+                atoms.len() - 1
+            });
+            *fact_ids.entry((a, *value)).or_insert_with(|| {
+                facts.push((a, *value));
+                facts.len() - 1
+            })
+        };
+        let steps = schemas
+            .iter()
+            .map(|s| {
+                let pre = s.preconditions.iter().map(&mut id).collect();
+                let eff = s.effects.iter().map(&mut id).collect();
+                (pre, eff, s.cost())
+            })
+            .collect();
+        let goal = goal.iter().map(&mut id).collect();
+        Relaxed { dynamics, atoms, facts, steps, goal }
+    }
+
+    fn heuristic(&self, state: &State) -> Option<f32> {
+        let present: Vec<Option<usize>> = self.atoms.iter().map(|a| state.get(*a).copied()).collect();
+        let values: Vec<usize> = present.iter().map(|v| v.unwrap_or(0)).collect();
+        let holds: Vec<bool> = self.facts.iter().map(|&(a, x)| values[a] == x).collect();
+        if self.goal.iter().all(|&f| holds[f]) {
+            return Some(0.0);
+        }
+        let unknown: Vec<bool> = self.facts.iter().map(|&(a, _)| values[a] == UNKNOWN).collect();
+        // What [`relaxed_costs`] keeps in its map: the facts of `state`, at 0, and those
+        // reached since. Of the facts of the schemas and the goal, here; of the others (only
+        // laws and processes look at them), in `others`.
+        let mut cost: Vec<Option<f32>> =
+            self.facts.iter().map(|&(a, x)| (present[a] == Some(x)).then_some(0.0)).collect();
+        let mut others: HashMap<Fact, f32> = HashMap::new();
+        if !self.dynamics.is_empty() {
+            let mine: BTreeSet<(&str, usize)> = self.facts.iter().map(|&(a, x)| (self.atoms[a], x)).collect();
+            others.extend(
+                state.iter().filter(|(a, x)| !mine.contains(&(a.as_str(), **x))).map(|(a, x)| ((a.clone(), *x), 0.0)),
+            );
+        }
+        // The schemas' costs settle first, and only then do laws and processes (much the
+        // slower part) add what they bring about, until neither lowers a cost.
+        loop {
+            loop {
+                let mut changed = false;
+                for (pre, eff, step_cost) in &self.steps {
+                    let of = |f: usize| {
+                        if holds[f] {
+                            Some(0.0)
+                        } else if unknown[f] {
+                            Some(cost[f].unwrap_or(ASSUME_COST).min(ASSUME_COST))
+                        } else {
+                            cost[f]
+                        }
+                    };
+                    let Some(p) = pre.iter().try_fold(0.0, |acc, &f| of(f).map(|c| acc + c)) else {
+                        continue;
+                    };
+                    let c = p + step_cost;
+                    for &e in eff {
+                        let old = if holds[e] { Some(0.0) } else { cost[e] };
+                        if old.is_none_or(|old| c < old - 1e-6) {
+                            cost[e] = Some(c);
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            if self.dynamics.is_empty() {
+                break;
+            }
+            let mut map = std::mem::take(&mut others);
+            for (f, &(a, x)) in self.facts.iter().enumerate() {
+                if let Some(c) = cost[f] {
+                    map.insert((self.atoms[a].to_string(), x), c);
+                }
+            }
+            let changed = self.dynamics.relax(&mut map);
+            for (f, &(a, x)) in self.facts.iter().enumerate() {
+                cost[f] = map.remove(&(self.atoms[a].to_string(), x));
+            }
+            others = map;
+            if !changed {
+                break;
+            }
+        }
+        self.goal.iter().filter(|&&f| !holds[f]).try_fold(0.0, |acc, &f| cost[f].map(|c| acc + c))
+    }
+}
+
 #[derive(PartialEq)]
 struct Open {
     f: f32,
@@ -592,7 +710,19 @@ pub fn plan_in(
         start.entry(atom.clone()).or_insert(UNKNOWN);
     }
     let start = &start;
-    let h0 = heuristic(schemas, start, goal, dynamics)?;
+    let relaxed = Relaxed::new(schemas, goal, dynamics);
+    let heuristic = |state: &State| {
+        let h = relaxed.heuristic(state);
+        debug_assert!(
+            match (h, heuristic(schemas, state, goal, dynamics)) {
+                (Some(a), Some(b)) => (a - b).abs() <= 1e-4 * b.abs().max(1.0),
+                (a, b) => a.is_none() && b.is_none(),
+            },
+            "the compiled heuristic differs from the plain one"
+        );
+        h
+    };
+    let h0 = heuristic(start)?;
     // Nodes: state, parent, schema taken, cost so far, depth.
     let mut nodes: Vec<(State, usize, usize, f32, usize)> = vec![(start.clone(), usize::MAX, usize::MAX, 0.0, 0)];
     let mut best: HashMap<State, f32> = HashMap::from([(start.clone(), 0.0)]);
@@ -648,7 +778,7 @@ pub fn plan_in(
             if best.get(&next).is_some_and(|&b| b <= g2 + 1e-6) {
                 continue;
             }
-            let Some(h) = heuristic(schemas, &next, goal, dynamics) else { continue };
+            let Some(h) = heuristic(&next) else { continue };
             best.insert(next.clone(), g2);
             nodes.push((next, node, i, g2, depth + 1));
             open.push(Open { f: g2 + h, g: g2, node: nodes.len() - 1 });
