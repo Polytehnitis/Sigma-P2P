@@ -179,6 +179,11 @@ pub struct ActionSchemas {
     /// from its effects.
     #[serde(skip)]
     counts: EffectCounts,
+    /// For each learned schema, the preconditions that earlier actions had brought about when
+    /// it was first seen (the teacher powered the printer on before printing): what a single
+    /// case says it needs beyond its own arguments. On this device only.
+    #[serde(skip)]
+    supported: EffectCounts,
 }
 
 /// How often each effect of a learned schema followed: (times it worked, count by effect).
@@ -222,11 +227,26 @@ impl ActionSchemas {
 
     pub fn remove(&mut self, action: &str) -> Option<ActionSchema> {
         self.counts.0.remove(action);
+        self.supported.0.remove(action);
         self.schemas.remove(action)
     }
 
     /// Learns from `action` having been taken in `before`, leading to `after`.
     pub fn observe(&mut self, action: &str, before: &State, after: &State) {
+        self.observe_after_actions(action, before, after, &BTreeSet::new());
+    }
+
+    /// The preconditions of `action`'s learned schema that earlier actions had brought about
+    /// when it was first seen, and still hold every time since.
+    pub fn supported(&self, action: &str) -> Vec<Fact> {
+        let Some(s) = self.schemas.get(action) else { return Vec::new() };
+        let Some((_, facts)) = self.supported.0.get(action) else { return Vec::new() };
+        facts.keys().filter(|f| s.preconditions.contains(f)).cloned().collect()
+    }
+
+    /// [`ActionSchemas::observe`], where the atoms of `produced` hold what earlier actions made
+    /// them hold (not what they held by chance).
+    pub fn observe_after_actions(&mut self, action: &str, before: &State, after: &State, produced: &BTreeSet<String>) {
         let mut changed: Vec<Fact> = after
             .keys()
             .chain(before.keys())
@@ -251,6 +271,9 @@ impl ActionSchemas {
                 successes: 1,
             };
             if schema.validate().is_ok() {
+                let supported = schema.preconditions.iter().filter(|(a, _)| produced.contains(a));
+                self.supported.0.insert(action.into(), (1, supported.map(|f| (f.clone(), 1)).collect()));
+                self.counts.0.remove(action);
                 self.schemas.insert(action.into(), schema);
             }
             return;
@@ -282,6 +305,7 @@ impl ActionSchemas {
             if s.effects.is_empty() {
                 self.schemas.remove(action);
                 self.counts.0.remove(action);
+                self.supported.0.remove(action);
             }
         } else if s.applicable(before) {
             // Nothing it is known for happened, though everything it needs held.
@@ -673,7 +697,15 @@ impl SigmaEngine {
                 after.insert(n.schema.name.clone(), x);
             }
         }
-        self.schemas.observe(action, &before, &after);
+        let produced: BTreeSet<String> =
+            self.produced.iter().filter_map(|&v| self.vars.get(v)).map(|n| n.schema.name.clone()).collect();
+        self.schemas.observe_after_actions(action, &before, &after, &produced);
+        // What changed now holds because of an action.
+        for (v, (b, a)) in b.iter().zip(&a).enumerate() {
+            if b != a {
+                self.produced.insert(v);
+            }
+        }
     }
 
     /// Remembers what held when the user's own request `action` was taken, to learn from it
@@ -718,7 +750,7 @@ impl SigmaEngine {
     /// the general preconditions, tested on more cases. Declared schemas stay as they are, and
     /// an instance whose facts are not all known predicates is left out.
     fn add_general_schemas(&self, out: &mut Vec<ActionSchema>, usable: impl Fn(&str) -> bool) {
-        let general = crate::lifted::generalize(self.schemas.iter());
+        let general = crate::lifted::generalize_with(self.schemas.iter(), |a| self.schemas.supported(a));
         if general.is_empty() {
             return;
         }

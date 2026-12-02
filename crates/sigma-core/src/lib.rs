@@ -548,6 +548,9 @@ pub struct SigmaEngine {
     /// Whether Sigma tries actions it never took when no plan reaches its goal (see
     /// [`planner`]). On by default.
     pub explore: bool,
+    /// Atoms whose observed value an action brought about (see [`planner::ActionSchemas::supported`]);
+    /// an atom leaves it when it is seen to change otherwise.
+    produced: HashSet<usize>,
     /// Actions tried that way, and what held of their arguments then.
     explored: HashSet<(String, planner::State)>,
     /// The plan being carried out.
@@ -710,6 +713,9 @@ impl SigmaEngine {
         let v = *self.index.get(name).ok_or("unknown predicate")?;
         if value >= self.vars[v].schema.domain_size {
             return Err("value outside predicate domain");
+        }
+        if self.vars[v].evidence != Some(value) {
+            self.produced.remove(&v);
         }
         self.vars[v].evidence = Some(value);
         self.remembered.remove(&v);

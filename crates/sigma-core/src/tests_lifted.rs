@@ -1,7 +1,7 @@
 //! General action models: learned across ground actions of one name, used for new arguments.
 
 use super::*;
-use crate::lifted::{generalize, split_call, GeneralSchema};
+use crate::lifted::{generalize, generalize_with, split_call, GeneralSchema};
 use crate::planner::State;
 use PredicateRole::*;
 
@@ -163,4 +163,54 @@ fn a_declared_schema_is_never_overridden() {
     let p = e.plan_for(&[("loaded(budget)", 1)]).unwrap();
     assert_eq!(p.steps.len(), 3);
     assert!(p.actions().contains(&"open(mailer)"));
+}
+
+#[test]
+fn one_case_carries_over_what_an_earlier_action_brought_about() {
+    // Printing the memo was seen once: the printer had just been switched on, and the logo
+    // happened to be loaded.
+    let mut s = ActionSchemas::default();
+    let before = state(&["on(printer)", "saved(memo)", "loaded(logo)"]);
+    let mut after = before.clone();
+    after.insert("printed(memo)".into(), 1);
+    s.observe_after_actions("print(memo)", &before, &after, &["on(printer)".to_string()].into());
+    assert!(generalize(s.iter()).is_empty(), "without knowing what was brought about, one case is not enough");
+    let general = generalize_with(s.iter(), |a| s.supported(a));
+    assert_eq!(general.len(), 1);
+    let g = &general[0];
+    assert_eq!(g.preconditions, [fact("on(printer)", 1), fact("saved(?1)", 1)], "the logo was chance");
+    assert_eq!(g.effects, [fact("printed(?1)", 1)]);
+    // What a single case says of a fixed object only counts when an action brought it about.
+    let mut chance = ActionSchemas::default();
+    chance.observe("print(memo)", &before, &after);
+    let g = &generalize_with(chance.iter(), |a| chance.supported(a))[0];
+    assert_eq!(g.preconditions, [fact("saved(?1)", 1)]);
+}
+
+#[test]
+fn sigma_learns_from_one_demonstration_what_an_action_needs() {
+    let mut e = SigmaEngine::new();
+    for d in ["memo", "note"] {
+        e.register_predicate(&PredicateSchema::binary(&format!("printed({d})"), Context)).unwrap();
+        e.register_predicate(&PredicateSchema::binary(&format!("print({d})"), Action)).unwrap();
+        e.set_evidence(&format!("printed({d})"), 0).unwrap();
+    }
+    e.register_predicate(&PredicateSchema::binary("on(printer)", Context)).unwrap();
+    e.register_predicate(&PredicateSchema::binary("power_on(printer)", Action)).unwrap();
+    e.register_predicate(&PredicateSchema::binary("tidy(desk)", Context)).unwrap();
+    e.set_evidence("on(printer)", 0).unwrap();
+    e.set_evidence("tidy(desk)", 1).unwrap();
+    // The teacher switches the printer on, then prints the memo, once.
+    let before = e.snapshot();
+    e.set_evidence("on(printer)", 1).unwrap();
+    e.learn_action("power_on(printer)", &before);
+    let before = e.snapshot();
+    e.set_evidence("printed(memo)", 1).unwrap();
+    e.learn_action("print(memo)", &before);
+    // Later the printer is off and the desk is a mess: printing the note needs the printer
+    // on again, and not a tidy desk.
+    e.set_evidence("on(printer)", 0).unwrap();
+    e.set_evidence("tidy(desk)", 0).unwrap();
+    let p = e.plan_for(&[("printed(note)", 1)]).expect("a plan from one demonstration");
+    assert_eq!(p.actions(), ["power_on(printer)", "print(note)"]);
 }
