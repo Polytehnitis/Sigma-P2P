@@ -66,13 +66,17 @@ pub enum Split {
     Told,
     /// The plan needs an action that was never demonstrated: Sigma has to try it to learn it.
     Untaught,
+    /// One goal whose plan repeats a demonstrated routine on things it was never shown on, more
+    /// times over than the planner plans in one go: reaching it takes making the routine one
+    /// step (see [`sigma_core::blocks`]).
+    Routine,
     /// The world does things on its own while Sigma acts (a pop-up takes the front, an app
     /// crashes or is slow to start), so only looking after each action shows what happened.
     Surprises,
 }
 
 impl Split {
-    pub const ALL: [Split; 9] = [
+    pub const ALL: [Split; 10] = [
         Split::Seen,
         Split::UnseenObjects,
         Split::Longer,
@@ -81,6 +85,7 @@ impl Split {
         Split::Hidden,
         Split::Told,
         Split::Untaught,
+        Split::Routine,
         Split::Surprises,
     ];
 
@@ -94,6 +99,7 @@ impl Split {
             Split::Hidden => "out of view",
             Split::Told => "told, not shown",
             Split::Untaught => "never shown",
+            Split::Routine => "reused routine",
             Split::Surprises => "surprises",
         }
     }
@@ -215,6 +221,10 @@ pub struct Report {
     pub schemas_after_demos: usize,
     /// Action schemas Sigma knew at the end.
     pub schemas_at_end: usize,
+    /// Building blocks Sigma had invented by the end (see [`sigma_core::blocks`]).
+    pub blocks: Vec<String>,
+    /// Actions of Sigma's plans that came from building blocks.
+    pub block_steps: usize,
     pub outcomes: Vec<Outcome>,
     pub elapsed: Duration,
 }
@@ -255,6 +265,15 @@ impl fmt::Display for Report {
             self.schemas_at_end,
             self.elapsed.as_secs_f32()
         )?;
+        if !self.blocks.is_empty() {
+            writeln!(
+                f,
+                "  {} building blocks invented, {} steps of its plans came from them; first: {}",
+                self.blocks.len(),
+                self.block_steps,
+                self.blocks[0]
+            )?;
+        }
         for split in Split::ALL {
             let (solved, of) = self.solved(split);
             if of == 0 {
@@ -386,9 +405,16 @@ pub fn run(domain: &Domain) -> Report {
 /// [`run`], with Sigma planning only with each action's own schema when `ground_only` (as it
 /// did before general action models, see [`sigma_core::lifted`]), for comparison.
 pub fn run_with(domain: &Domain, ground_only: bool) -> Report {
+    run_options(domain, ground_only, false)
+}
+
+/// [`run_with`], and without the building blocks Sigma invents from what it keeps doing when
+/// `no_blocks` (see [`sigma_core::blocks`]), for comparison.
+pub fn run_options(domain: &Domain, ground_only: bool, no_blocks: bool) -> Report {
     let t0 = Instant::now();
     let mut e = engine_for(domain);
     e.ground_schemas_only = ground_only;
+    e.building_blocks_off = no_blocks;
     let truth: Vec<&ActionSchema> = domain.actions.iter().collect();
     let mut world = World::new(domain);
 
@@ -457,6 +483,8 @@ pub fn run_with(domain: &Domain, ground_only: bool) -> Report {
         demonstrated,
         schemas_after_demos,
         schemas_at_end: e.schemas.len(),
+        blocks: if no_blocks { Vec::new() } else { e.building_blocks().iter().map(|b| b.to_string()).collect() },
+        block_steps: e.block_steps(),
         outcomes,
         elapsed: t0.elapsed(),
     }

@@ -728,6 +728,8 @@ pub fn run(seeing: Seeing) -> Report {
         demonstrated,
         schemas_after_demos,
         schemas_at_end: e.schemas.len(),
+        blocks: e.building_blocks().iter().map(|b| b.to_string()).collect(),
+        block_steps: e.block_steps(),
         outcomes,
         elapsed: t0.elapsed(),
     }
