@@ -227,7 +227,8 @@ impl SigmaEngine {
             }
             // Otherwise plan: a sequence of actions whose known preconditions and effects lead
             // to the goal, combined in a way no skill describes (see [`crate::planner`]).
-            if let Some(a) = self.plan_step(e.top) {
+            // When nothing plans its way there, try something new.
+            if let Some(a) = self.plan_step(e.top).or_else(|| self.explore_step(e.top)) {
                 self.substates.clear();
                 return Decision {
                     selected: Some(a),

@@ -269,15 +269,16 @@ impl fmt::Display for Report {
     }
 }
 
-/// Sets every atom of the domain Sigma can see as evidence, as the world now has it, and
-/// clears the evidence of the atoms it cannot.
+/// Sets every atom of the domain Sigma can see as evidence, as the world now has it. The
+/// atoms it cannot see are out of view, and withheld facts are never shown.
 fn show(e: &mut SigmaEngine, domain: &Domain, world: &World) {
     for atom in domain.fluents.iter().chain(domain.statics.keys()) {
-        let seen = !domain.withheld.contains(atom) && domain.visible.is_none_or(|v| v(&world.state, atom));
-        if seen {
+        if domain.withheld.contains(atom) {
+            e.clear_evidence(atom);
+        } else if domain.visible.is_none_or(|v| v(&world.state, atom)) {
             e.set_evidence(atom, world.state.get(atom).copied().unwrap_or(0)).expect("a registered atom");
         } else {
-            e.clear_evidence(atom);
+            e.out_of_view(atom);
         }
     }
 }
@@ -397,15 +398,14 @@ pub fn run_with(domain: &Domain, ground_only: bool) -> Report {
             assert!(tries <= 8, "the teacher reaches every demonstration's goal");
             let p = teacher_plan(&truth, &world.state, &demo.goal).expect("the teacher can solve every demonstration");
             for action in &p {
-                let before = e.planning_state();
+                let before = e.snapshot();
                 let done = world.act(action);
                 show(&mut e, domain, &world);
-                let after = e.planning_state();
                 if !done {
                     assert!(!domain.noise.is_empty(), "the teacher's plan works");
                     break;
                 }
-                e.schemas.observe(action, &before, &after);
+                e.learn_action(action, &before);
                 demonstrated += 1;
             }
         }

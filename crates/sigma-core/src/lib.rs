@@ -73,6 +73,7 @@ pub mod substate;
 pub mod svs;
 pub mod sync;
 pub mod told;
+pub mod told_plans;
 pub mod web;
 pub mod wordnet;
 
@@ -539,12 +540,22 @@ pub struct SigmaEngine {
     /// Plans only with each action's own schema, never with general ones learned across
     /// actions of the same name (see [`lifted`]). Off by default.
     pub ground_schemas_only: bool,
+    /// What each atom last held when its evidence was cleared (it went out of view), and the
+    /// cycle that happened in (see [`planner`]: beliefs, and looking).
+    remembered: HashMap<usize, (usize, u64)>,
+    /// Decision cycles run, the clock of `remembered`.
+    belief_clock: u64,
+    /// Whether Sigma tries actions it never took when no plan reaches its goal (see
+    /// [`planner`]). On by default.
+    pub explore: bool,
+    /// Actions tried that way, and what held of their arguments then.
+    explored: HashSet<(String, planner::State)>,
     /// The plan being carried out.
     plan: Option<planner::ActivePlan>,
     /// What planning did in this cycle's decision.
     plan_report: Option<planner::PlanReport>,
     /// Actions the user asked for since the last cycle, with what held when they were taken.
-    requested: Vec<(String, planner::State)>,
+    requested: Vec<(String, Vec<Option<usize>>)>,
     /// The last search that found no plan: goal, state and schemas.
     plan_failed: Option<(usize, planner::State, Vec<planner::ActionSchema>, Vec<failures::FailureContext>)>,
     /// Actions that failed for the goals being worked on (see [`failures`]).
@@ -561,7 +572,7 @@ pub struct SigmaEngine {
 
 impl SigmaEngine {
     pub fn new() -> Self {
-        Self::default()
+        Self { explore: true, ..Self::default() }
     }
 
     /// The factors compiled from skills.
@@ -701,6 +712,7 @@ impl SigmaEngine {
             return Err("value outside predicate domain");
         }
         self.vars[v].evidence = Some(value);
+        self.remembered.remove(&v);
         self.exact.remove(&v);
         self.multi.remove(&v);
         self.touch(v);
@@ -709,6 +721,21 @@ impl SigmaEngine {
 
     pub fn clear_evidence(&mut self, name: &str) {
         if let Some(&v) = self.index.get(name) {
+            self.vars[v].evidence = None;
+            self.remembered.remove(&v);
+            self.exact.remove(&v);
+            self.multi.remove(&v);
+        }
+    }
+
+    /// Clears an atom's evidence because it went out of view (Sigma left the room, the window
+    /// was covered), not because it stopped being true: planning goes on believing what it
+    /// last held for a while, and goes back to look once that is stale (see [`planner`]).
+    pub fn out_of_view(&mut self, name: &str) {
+        if let Some(&v) = self.index.get(name) {
+            if let Some(x) = self.vars[v].evidence {
+                self.remembered.insert(v, (x, self.belief_clock));
+            }
             self.vars[v].evidence = None;
             self.exact.remove(&v);
             self.multi.remove(&v);
@@ -1050,6 +1077,7 @@ impl SigmaEngine {
     /// One decision cycle: elaboration (message passing to quiescence, subgoaling), then
     /// decision (select an action, or reach a none / tie / no-change impasse).
     pub fn cognitive_cycle(&mut self) -> CycleOutcome {
+        self.belief_clock += 1;
         for chunk in std::mem::take(&mut self.pending_chunks) {
             let _ = self.compile_skill(chunk);
         }
@@ -1075,11 +1103,11 @@ impl SigmaEngine {
             // An action still awaiting confirmation was not taken: nothing to learn from yet.
             let name = self.vars[a].schema.name.clone();
             if self.pending_action().is_none_or(|p| p.action != name) && !self.decompositions.contains_key(&name) {
-                let before = self.state_of(&before);
                 if let Some(goal) = goal {
+                    let before = self.state_of(&before);
                     self.note_failure(goal, &name, &before);
                 }
-                self.learn_schema(&name, &before);
+                self.learn_action(&name, &before);
             }
         }
         // Actions whose known effects are expected this cycle: the last one, and the user's.
@@ -2200,6 +2228,8 @@ mod tests_files;
 mod tests_folders;
 #[cfg(test)]
 mod tests_forgetting;
+#[cfg(test)]
+mod tests_gaps;
 #[cfg(test)]
 mod tests_generalize;
 #[cfg(test)]

@@ -32,6 +32,17 @@
 //!   the action. The next time, the decision cycle takes each step at once, with no impasse
 //!   and no search.
 //!
+//! * **Out of view.** An atom the host reports out of view (`out_of_view`) keeps what it last
+//!   held for [`BELIEF_CYCLES`] cycles. When nothing known reaches the goal, the search may
+//!   assume what a step needs of atoms out of view (at a cost per fact, never the goal), so
+//!   Sigma goes to look where it has not looked lately, and plans again every cycle as it
+//!   sees more. Told knowledge fills in atoms nothing is known of (see [`crate::told_plans`]).
+//! * **Trying something new.** When no plan is found even so, a step toward the goal is
+//!   blocked by a fact no known action achieves: Sigma gets to where the step's other needs
+//!   hold and tries an action it never took about the same things, once per state of those
+//!   things, and learns from what it did (`explore`, on by default; never an action that needs
+//!   the user's confirmation).
+//!
 //! Planning only ever *selects* one of the node's own actions, so a planned action goes
 //! through the same confirmations and undo as any other.
 
@@ -39,7 +50,7 @@ use crate::program::Skill;
 use crate::{graph_memory, PredicateRole, SigmaEngine};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 
 /// Most steps in a plan.
 pub const MAX_PLAN_LENGTH: usize = 12;
@@ -51,6 +62,14 @@ pub const MAX_SCHEMAS: usize = 512;
 pub const MAX_FACTS: usize = 64;
 /// Longest atom or action name in a schema.
 const MAX_NAME: usize = 256;
+/// Cycles an atom out of view is still believed to hold what it last held.
+pub const BELIEF_CYCLES: u64 = 64;
+/// Cycles after which an atom out of view is unknown again, worth going to look at.
+pub const LOOK_CYCLES: u64 = 16;
+/// Extra cost of a step for each precondition it only assumes (an unknown fact).
+const ASSUME_COST: f32 = 2.0;
+/// The value of an unknown atom in a search state: any precondition on it may be assumed.
+const UNKNOWN: usize = usize::MAX;
 
 /// A fact: an atom and the value it holds.
 pub type Fact = (String, usize);
@@ -59,6 +78,11 @@ pub type State = BTreeMap<String, usize>;
 
 fn holds(state: &State, (atom, value): &Fact) -> bool {
     state.get(atom).copied().unwrap_or(0) == *value
+}
+
+/// Whether `atom` is unknown in a search state, so a precondition on it may be assumed.
+fn unknown(state: &State, (atom, _): &Fact) -> bool {
+    state.get(atom) == Some(&UNKNOWN)
 }
 
 fn set(state: &mut State, (atom, value): &Fact) {
@@ -280,7 +304,15 @@ impl Plan {
 /// additive heuristic. Facts that hold already cost 0.
 fn relaxed_costs(schemas: &[&ActionSchema], state: &State) -> HashMap<Fact, f32> {
     let mut cost: HashMap<Fact, f32> = state.iter().map(|(a, x)| ((a.clone(), *x), 0.0)).collect();
-    let of = |cost: &HashMap<Fact, f32>, f: &Fact| if holds(state, f) { Some(0.0) } else { cost.get(f).copied() };
+    let of = |cost: &HashMap<Fact, f32>, f: &Fact| {
+        if holds(state, f) {
+            Some(0.0)
+        } else if unknown(state, f) {
+            Some(cost.get(f).copied().unwrap_or(ASSUME_COST).min(ASSUME_COST))
+        } else {
+            cost.get(f).copied()
+        }
+    };
     loop {
         let mut changed = false;
         for s in schemas {
@@ -289,7 +321,10 @@ fn relaxed_costs(schemas: &[&ActionSchema], state: &State) -> HashMap<Fact, f32>
             };
             let c = pre + s.cost();
             for e in &s.effects {
-                if of(&cost, e).is_none_or(|old| c < old - 1e-6) {
+                // An unknown fact can be assumed as a precondition, never as a goal: what
+                // achieving it costs is its own.
+                let old = if holds(state, e) { Some(0.0) } else { cost.get(e).copied() };
+                if old.is_none_or(|old| c < old - 1e-6) {
                     cost.insert(e.clone(), c);
                     changed = true;
                 }
@@ -347,6 +382,24 @@ pub fn plan_where(
     goal: &[Fact],
     allowed: impl Fn(&ActionSchema, &State) -> bool,
 ) -> Option<Plan> {
+    plan_assuming(schemas, start, goal, &BTreeSet::new(), allowed)
+}
+
+/// [`plan_where`], where the atoms of `unknown` (absent from `start`) are not known to hold
+/// any value: a step may assume what it needs of them, at a cost per fact, and
+/// the plan then goes and finds out. A goal is never assumed.
+pub fn plan_assuming(
+    schemas: &[&ActionSchema],
+    start: &State,
+    goal: &[Fact],
+    unknown_atoms: &BTreeSet<String>,
+    allowed: impl Fn(&ActionSchema, &State) -> bool,
+) -> Option<Plan> {
+    let mut start = start.clone();
+    for atom in unknown_atoms {
+        start.entry(atom.clone()).or_insert(UNKNOWN);
+    }
+    let start = &start;
     let h0 = heuristic(schemas, start, goal)?;
     // Nodes: state, parent, schema taken, cost so far, depth.
     let mut nodes: Vec<(State, usize, usize, f32, usize)> = vec![(start.clone(), usize::MAX, usize::MAX, 0.0, 0)];
@@ -381,14 +434,23 @@ pub fn plan_where(
             continue;
         }
         for (i, s) in schemas.iter().enumerate() {
-            if !s.applicable(&state) || !allowed(s, &state) {
+            if !s.preconditions.iter().all(|f| holds(&state, f) || unknown(&state, f)) || !allowed(s, &state) {
                 continue;
             }
-            let next = s.apply(&state);
+            // What the step assumes, it now takes as holding.
+            let mut assumed = 0;
+            let mut next = state.clone();
+            for f in &s.preconditions {
+                if unknown(&state, f) {
+                    set(&mut next, f);
+                    assumed += 1;
+                }
+            }
+            let next = s.apply(&next);
             if next == state {
                 continue;
             }
-            let g2 = g + s.cost();
+            let g2 = g + s.cost() + ASSUME_COST * assumed as f32;
             if best.get(&next).is_some_and(|&b| b <= g2 + 1e-6) {
                 continue;
             }
@@ -399,6 +461,37 @@ pub fn plan_where(
         }
     }
     None
+}
+
+/// Why `goal` cannot be reached from `state`: a fact some step toward it needs that no
+/// schema achieves, and the step's other needs. Regresses through the achievers that miss the
+/// fewest facts, as means-ends analysis does. `None` when the goal is reachable, or nothing
+/// is known to lead toward it at all.
+fn blocked_fact(schemas: &[&ActionSchema], state: &State, goal: &Fact) -> Option<(Fact, Vec<Fact>)> {
+    let cost = relaxed_costs(schemas, state);
+    let reachable = |f: &Fact| holds(state, f) || cost.contains_key(f);
+    let mut wanted = goal.clone();
+    let mut seen: BTreeSet<Fact> = BTreeSet::new();
+    let mut found = None;
+    for _ in 0..MAX_PLAN_LENGTH {
+        if reachable(&wanted) || !seen.insert(wanted.clone()) {
+            return found;
+        }
+        // The step toward `wanted` that misses the fewest facts.
+        let step = schemas
+            .iter()
+            .filter(|s| s.effects.contains(&wanted))
+            .min_by_key(|s| s.preconditions.iter().filter(|f| !reachable(f)).count())?;
+        let missing: Vec<&Fact> = step.preconditions.iter().filter(|f| !reachable(f)).collect();
+        let first = (*missing.first()?).clone();
+        let context: Vec<Fact> = step.preconditions.iter().filter(|f| reachable(f)).cloned().collect();
+        if !schemas.iter().any(|s| s.effects.contains(&first)) {
+            return Some((first, context));
+        }
+        found = Some((first.clone(), context));
+        wanted = first;
+    }
+    found
 }
 
 /// Whether the engine plans on a none impasse.
@@ -440,6 +533,8 @@ pub(crate) struct ActivePlan {
     plan: Plan,
     next: usize,
     taken: Vec<Taken>,
+    /// Made assuming something out of view: planned again every cycle, as Sigma sees more.
+    assuming: bool,
 }
 
 impl SigmaEngine {
@@ -450,10 +545,56 @@ impl SigmaEngine {
     }
 
     /// The facts of working memory that planning reasons over: observed, discrete, not actions,
-    /// knowledge or internal predicates, with a value other than 0.
+    /// knowledge or internal predicates, with a value other than 0. An atom out of view counts
+    /// as what it last held, for [`BELIEF_CYCLES`] cycles after it went out of view (the cup is
+    /// still in the kitchen after Sigma left it). Atoms nothing is known of hold what the user
+    /// told Sigma, once it has linked the told words to them (see [`crate::told_plans`]).
     pub fn planning_state(&self) -> State {
-        let evidence: Vec<Option<usize>> = self.vars.iter().map(|n| n.evidence).collect();
-        self.state_of(&evidence)
+        let evidence: Vec<Option<usize>> = self
+            .vars
+            .iter()
+            .enumerate()
+            .map(|(v, n)| {
+                n.evidence.or_else(|| {
+                    let (x, when) = self.remembered.get(&v)?;
+                    (self.belief_clock.saturating_sub(*when) < BELIEF_CYCLES).then_some(*x)
+                })
+            })
+            .collect();
+        let mut state = self.state_of(&evidence);
+        // What the user told Sigma, where nothing is observed (see [`crate::told_plans`]).
+        let observed = |atom: &str| self.index.get(atom).and_then(|&v| evidence[v]);
+        for atom in self.told_facts(observed) {
+            let v = self.index[&atom];
+            if self.plannable(&atom, self.vars[v].schema.role) {
+                state.insert(atom, 1);
+            }
+        }
+        state
+    }
+
+    /// The atoms planning may assume something of: out of view, and either never seen or not
+    /// seen for [`LOOK_CYCLES`] cycles (an atom seen not to hold a moment ago is not worth
+    /// going back for), or with `recent_too`, every atom out of view (things move).
+    fn unknown_atoms(&self, recent_too: bool) -> BTreeSet<String> {
+        self.vars
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.evidence.is_none() && n.range.is_none() && n.schema.domain_size == 2)
+            .filter(|(_, n)| self.plannable(&n.schema.name, n.schema.role))
+            .filter(|(v, _)| {
+                recent_too
+                    || self.remembered.get(v).is_none_or(|(x, when)| {
+                        let age = self.belief_clock.saturating_sub(*when);
+                        if *x == 0 {
+                            age >= LOOK_CYCLES
+                        } else {
+                            age >= BELIEF_CYCLES
+                        }
+                    })
+            })
+            .map(|(_, n)| n.schema.name.clone())
+            .collect()
     }
 
     pub(crate) fn state_of(&self, evidence: &[Option<usize>]) -> State {
@@ -469,23 +610,56 @@ impl SigmaEngine {
         role != PredicateRole::Action && !graph_memory::internal(name) && !self.is_knowledge(name)
     }
 
-    /// Learns `action`'s schema from what changed since `before` (evidence by variable).
+    /// Learns `action`'s schema from what changed since `before` (a planning state).
+    #[cfg(test)]
     pub(crate) fn learn_schema(&mut self, action: &str, before: &State) {
         let after = self.planning_state();
         self.schemas.observe(action, before, &after);
     }
 
+    /// What is observed now, atom by atom (`None`: not observed), to learn from an action
+    /// taken next (see [`SigmaEngine::learn_action`]).
+    pub fn snapshot(&self) -> Vec<Option<usize>> {
+        self.vars.iter().map(|n| n.evidence).collect()
+    }
+
+    /// Learns `action`'s schema from what changed since `before` (a [`SigmaEngine::snapshot`]
+    /// taken just before it). Only atoms observed both before and after count: one that came
+    /// into view or went out of it did not change because of the action, and one observed
+    /// neither time holds what Sigma believes of it, or was told.
+    pub fn learn_action(&mut self, action: &str, before: &[Option<usize>]) {
+        let now = self.snapshot();
+        let (b, a): (Vec<Option<usize>>, Vec<Option<usize>>) = before
+            .iter()
+            .zip(&now)
+            .map(|(&b, &a)| match (b, a) {
+                (Some(_), Some(_)) => (b, a),
+                _ => (b.or(a), b.or(a)),
+            })
+            .unzip();
+        let (mut before, mut after) = (self.state_of(&b), self.state_of(&a));
+        // What was observed neither time holds what Sigma believes or was told, both times.
+        let believed = self.planning_state();
+        for (n, _) in self.vars.iter().zip(&b).filter(|(_, x)| x.is_none()) {
+            if let Some(&x) = believed.get(&n.schema.name) {
+                before.insert(n.schema.name.clone(), x);
+                after.insert(n.schema.name.clone(), x);
+            }
+        }
+        self.schemas.observe(action, &before, &after);
+    }
+
     /// Remembers what held when the user's own request `action` was taken, to learn from it
     /// at the start of the next cycle.
     pub(crate) fn note_requested(&mut self, action: &str) {
-        let before = self.planning_state();
+        let before = self.snapshot();
         self.requested.push((action.to_string(), before));
     }
 
     /// Learns from the user's requested actions since the last cycle.
     pub(crate) fn learn_requested(&mut self) {
         for (action, before) in std::mem::take(&mut self.requested) {
-            self.learn_schema(&action, &before);
+            self.learn_action(&action, &before);
         }
     }
 
@@ -521,17 +695,30 @@ impl SigmaEngine {
         if general.is_empty() {
             return;
         }
+        let state = self.planning_state();
         for var in &self.vars {
             let name = &var.schema.name;
             if var.schema.role != PredicateRole::Action || self.decompositions.contains_key(name) || !usable(name) {
                 continue;
             }
             let Some((call, args)) = crate::lifted::split_call(name) else { continue };
-            let Some(g) = general.iter().find(|g| g.name == call && g.arity == args.len()) else { continue };
-            let Some(instance) = g.instantiate(name) else { continue };
-            if !instance.preconditions.iter().chain(&instance.effects).all(|(a, _)| self.index.contains_key(a)) {
-                continue;
-            }
+            // Of the general schemas for this action, the most demanding one for this kind
+            // of argument (the one for every kind when its kind is not known).
+            let instance = general
+                .iter()
+                .filter(|g| g.name == call && g.arity == args.len())
+                .filter_map(|g| {
+                    let instance = g.instantiate(name)?;
+                    let known =
+                        instance.preconditions.iter().chain(&instance.effects).all(|(a, _)| self.index.contains_key(a));
+                    let of_kind = match &g.kind {
+                        None => true,
+                        Some(k) => crate::lifted::instantiate_fact(k, &args).is_some_and(|f| holds(&state, &f)),
+                    };
+                    (known && of_kind).then_some(instance)
+                })
+                .max_by_key(|i| i.preconditions.len());
+            let Some(instance) = instance else { continue };
             match out.iter_mut().find(|s| s.action == *name) {
                 Some(own) if own.declared => {}
                 Some(own) => own.preconditions = instance.preconditions,
@@ -585,9 +772,14 @@ impl SigmaEngine {
             return None;
         }
         self.switch_plans(top);
-        let state = self.planning_state();
+        let mut state = self.planning_state();
+        // A goal is reached when it is seen to hold, not when it is only believed to.
+        if self.vars[top].evidence.is_none() {
+            state.remove(&self.vars[top].schema.name);
+        }
         let reusable = self.plan.as_ref().is_some_and(|p| {
             p.goal == top
+                && !p.assuming
                 && p.plan.steps.get(p.next).is_some_and(|s| {
                     s.preconditions.iter().all(|f| holds(&state, f)) && self.step_allowed(&s.action, &state)
                 })
@@ -605,8 +797,22 @@ impl SigmaEngine {
                 return None;
             }
             let refs: Vec<&ActionSchema> = schemas.iter().collect();
-            let found = plan_where(&refs, &state, &[(name, 1)], |s, at| self.step_allowed(&s.action, at))
+            let goal = [(name, 1)];
+            let known = plan_where(&refs, &state, &goal, |s, at| self.step_allowed(&s.action, at))
                 .filter(|p| !p.steps.is_empty());
+            let assuming = known.is_none();
+            let found = known.or_else(|| {
+                // Nothing known leads there: perhaps something out of view does, so plan to go
+                // and find out; first where Sigma has not looked lately, then anywhere.
+                [false, true].into_iter().find_map(|recent_too| {
+                    let unknown = self.unknown_atoms(recent_too);
+                    if unknown.is_empty() {
+                        return None;
+                    }
+                    plan_assuming(&refs, &state, &goal, &unknown, |s, at| self.step_allowed(&s.action, at))
+                        .filter(|p| !p.steps.is_empty())
+                })
+            });
             self.plan_failed = if found.is_none() { Some(attempt) } else { None };
             // A plan for the same goal that was cut short keeps the steps taken so far, which
             // still count towards its chunks.
@@ -614,7 +820,7 @@ impl SigmaEngine {
                 Some(p) if p.goal == top => p.taken,
                 _ => Vec::new(),
             };
-            self.plan = Some(ActivePlan { goal: top, plan: found?, next: 0, taken });
+            self.plan = Some(ActivePlan { goal: top, plan: found?, next: 0, taken, assuming });
         }
         let p = self.plan.as_ref().expect("a plan");
         let step = p.plan.steps[p.next].clone();
@@ -645,6 +851,57 @@ impl SigmaEngine {
             planned,
         });
         Some(action)
+    }
+
+    /// Trying something new, when no plan reaches `top` even assuming what is out of view: a
+    /// step toward it is blocked by a fact no known action achieves (the door to the garage is
+    /// not unlocked), so Sigma gets to where that step's other needs hold (the hall) and tries
+    /// an action it has never taken that is about the same things (`unlock(hall,garage)`).
+    /// Each untried action is tried once in a given state; what it did is learned as any
+    /// action is, and the next cycle plans with it. An action that needs the user's
+    /// confirmation is never tried this way. `None` when there is nothing to try.
+    pub(crate) fn explore_step(&mut self, top: usize) -> Option<usize> {
+        if self.planning == Planning::Off || !self.explore {
+            return None;
+        }
+        let name = self.vars[top].schema.name.clone();
+        let state = self.planning_state();
+        let schemas = self.usable_schemas();
+        let refs: Vec<&ActionSchema> = schemas.iter().collect();
+        let (blocked, context) = blocked_fact(&refs, &state, &(name, 1))?;
+        let (_, wanted) = crate::lifted::split_call(&blocked.0)?;
+        if !context.iter().all(|f| holds(&state, f)) {
+            // First get to where the blocked step's other needs hold.
+            let p = plan_where(&refs, &state, &context, |s, at| self.step_allowed(&s.action, at))?;
+            return p.steps.first().and_then(|s| self.index.get(&s.action)).copied();
+        }
+        let known: BTreeSet<&str> = schemas.iter().map(|s| s.action.as_str()).collect();
+        // What holds about an action's own arguments: trying it again is only worth it once
+        // that has changed (the keys are in hand now), not when a clock ticked.
+        let about = |action: &str| -> State {
+            let args = crate::lifted::split_call(action).map(|c| c.1).unwrap_or_default();
+            state
+                .iter()
+                .filter(|(atom, _)| {
+                    crate::lifted::split_call(atom).is_some_and(|(_, own)| own.iter().any(|a| args.contains(a)))
+                        || crate::lifted::split_call(atom).is_none_or(|(_, own)| own.len() == 1)
+                })
+                .map(|(a, x)| (a.clone(), *x))
+                .collect()
+        };
+        let fresh = self.vars.iter().enumerate().find(|(_, n)| {
+            let a = n.schema.name.as_str();
+            n.schema.role == PredicateRole::Action
+                && !known.contains(a)
+                && !self.needs_confirmation(a)
+                && !self.operator_blocked(a)
+                && crate::lifted::split_call(a).is_some_and(|(_, args)| wanted.iter().all(|w| args.contains(w)))
+                && !self.explored.contains(&(a.to_string(), about(a)))
+        });
+        let (v, n) = fresh?;
+        let tried = (n.schema.name.clone(), about(&n.schema.name));
+        self.explored.insert(tried);
+        Some(v)
     }
 
     /// Planning for `top`: sets the plan of another goal aside while that goal is still
