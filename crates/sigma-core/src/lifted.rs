@@ -20,6 +20,10 @@
 //!   actions behind it, and every effect must be about the action's arguments: an effect that
 //!   names a fixed object (`desktop.open(Notepad)` brings `desktop.app.notepad` to the front)
 //!   cannot be carried over to other arguments, so such an action is not generalized at all.
+//! * **From one case.** An action seen for one ground action only is still generalized by the
+//!   planner ([`generalize_with`]), keeping only the preconditions about its own arguments and
+//!   those an earlier action had just brought about (the teacher switched the printer on, then
+//!   printed): the rest held by chance as far as one case can tell.
 //! * **Using it.** For a ground action of the node's with no schema of its own, or with a
 //!   learned schema built on fewer observations, the planner takes the general schema with
 //!   this action's arguments put in ([`GeneralSchema::instantiate`]). A learned ground schema
@@ -136,6 +140,28 @@ fn functor(atom: &str) -> &str {
 
 /// The general schemas the learned ground `schemas` support (see the module docs).
 pub fn generalize<'a>(schemas: impl IntoIterator<Item = &'a ActionSchema>) -> Vec<GeneralSchema> {
+    generalize_from(schemas, None)
+}
+
+/// [`generalize`], also learning from one case: an action seen for only one ground action is
+/// generalized when `supported(action)` names preconditions an earlier action brought about
+/// (the printer was switched on just before printing), or when it needs something of its own
+/// arguments. Only those preconditions carry over; what else held then is taken as chance.
+pub fn generalize_with<'a>(
+    schemas: impl IntoIterator<Item = &'a ActionSchema>,
+    supported: impl Fn(&str) -> Vec<Fact>,
+) -> Vec<GeneralSchema> {
+    generalize_from(schemas, Some(&supported))
+}
+
+/// What earlier actions brought about of an action's preconditions (see [`generalize_with`]).
+type Supported<'s> = &'s dyn Fn(&str) -> Vec<Fact>;
+
+/// [`generalize`], and from one case too when `supported` is given.
+fn generalize_from<'a>(
+    schemas: impl IntoIterator<Item = &'a ActionSchema>,
+    supported: Option<Supported>,
+) -> Vec<GeneralSchema> {
     let schemas: Vec<&ActionSchema> = schemas.into_iter().collect();
     // What no action is ever seen to change is static: what kind of thing a thing is.
     let changing: BTreeSet<&str> = schemas.iter().flat_map(|s| &s.effects).map(|(a, _)| functor(a)).collect();
@@ -147,9 +173,6 @@ pub fn generalize<'a>(schemas: impl IntoIterator<Item = &'a ActionSchema>) -> Ve
     }
     let mut out = Vec::new();
     for ((name, arity), group) in groups {
-        if group.len() < MIN_GROUNDINGS {
-            continue;
-        }
         let lift = |s: &ActionSchema, facts: &[Fact]| -> Vec<Fact> {
             let args = split_call(&s.action).map(|c| c.1).unwrap_or_default();
             let mut v: Vec<Fact> = facts.iter().map(|(a, x)| (variablize(a, &args), *x)).collect();
@@ -181,6 +204,12 @@ pub fn generalize<'a>(schemas: impl IntoIterator<Item = &'a ActionSchema>) -> Ve
                 successes: members.iter().map(|&i| group[i].successes).sum(),
             })
         };
+        if group.len() < MIN_GROUNDINGS {
+            if let Some(supported) = supported {
+                out.extend(one_case(group[0], &lifted[0], supported, lift, &name, arity));
+            }
+            continue;
+        }
         let all: Vec<usize> = (0..group.len()).collect();
         let whole = join(&all, None);
         // One schema per kind of argument: a static property of one argument that some cases
@@ -221,4 +250,33 @@ pub fn generalize<'a>(schemas: impl IntoIterator<Item = &'a ActionSchema>) -> Ve
         out.extend(variants);
     }
     out
+}
+
+/// The general schema of an action seen for one ground action only, `s`, whose lifted
+/// preconditions and effects are `lifted` (see [`generalize_with`]).
+fn one_case(
+    s: &ActionSchema,
+    (preconditions, effects): &(Vec<Fact>, Vec<Fact>),
+    supported: Supported,
+    lift: impl Fn(&ActionSchema, &[Fact]) -> Vec<Fact>,
+    name: &str,
+    arity: usize,
+) -> Option<GeneralSchema> {
+    if s.successes == 0 || !effects.iter().any(|(a, _)| mentions_variable(a)) {
+        return None;
+    }
+    let supported = lift(s, &supported(&s.action));
+    let mut preconditions: Vec<Fact> =
+        preconditions.iter().filter(|f| only_variables(&f.0) || supported.contains(f)).cloned().collect();
+    preconditions.sort();
+    Some(GeneralSchema {
+        name: name.to_string(),
+        arity,
+        preconditions,
+        effects: effects.clone(),
+        groundings: vec![s.action.clone()],
+        kind: None,
+        trials: s.trials,
+        successes: s.successes,
+    })
 }
