@@ -227,8 +227,7 @@ impl SigmaEngine {
             }
             // Otherwise plan: a sequence of actions whose known preconditions and effects lead
             // to the goal, combined in a way no skill describes (see [`crate::planner`]).
-            // When nothing plans its way there, try something new.
-            if let Some(a) = self.plan_step(e.top).or_else(|| self.explore_step(e.top)) {
+            if let Some(a) = self.plan_step(e.top) {
                 self.substates.clear();
                 return Decision {
                     selected: Some(a),
@@ -249,7 +248,20 @@ impl SigmaEngine {
                 }
             }
             let scored: Vec<(usize, f32)> = actions.iter().map(|&a| (a, 0.0)).collect();
-            let actions = self.apply_preferences(&scored).ranked.into_iter().map(|c| c.0).collect();
+            let actions: Vec<usize> = self.apply_preferences(&scored).ranked.into_iter().map(|c| c.0).collect();
+            // When nothing plans its way there and nothing known bears on it, try something
+            // new.
+            if actions.is_empty() {
+                if let Some(a) = self.explore_step(e.top) {
+                    self.substates.clear();
+                    return Decision {
+                        selected: Some(a),
+                        impasse: Some((ImpasseKind::None, vec![a], true)),
+                        substate: None,
+                        operators: vec![(a, 1.0)],
+                    };
+                }
+            }
             (ImpasseKind::None, actions, None)
         } else {
             match self.select_operator(&preferred) {

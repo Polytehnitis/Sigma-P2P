@@ -260,3 +260,68 @@ fn sigma_tries_an_action_it_never_took_when_nothing_else_leads_on() {
     quiet.cognitive_cycle();
     assert!(quiet.take_motor_commands().is_empty());
 }
+
+#[test]
+fn sigma_tries_a_new_action_once_its_thing_is_as_far_along_as_known_actions_bring_it() {
+    let mut e = SigmaEngine::new();
+    let atoms = ["saved(memo)", "printed(memo)", "sent(memo)", "running(mailer)"];
+    for a in atoms {
+        e.register_predicate(&PredicateSchema::binary(a, Context)).unwrap();
+    }
+    for a in ["save(memo)", "print(memo)", "send(memo)"] {
+        e.register_predicate(&PredicateSchema::binary(a, Action)).unwrap();
+    }
+    // Saving and printing are known; sending was never shown, and no known action sends.
+    e.declare_action_schema(ActionSchema::new("save(memo)", &[], &[("saved(memo)", 1)])).unwrap();
+    e.declare_action_schema(ActionSchema::new("print(memo)", &[("saved(memo)", 1)], &[("printed(memo)", 1)])).unwrap();
+    let mut world = state(&["running(mailer)"]);
+    let show = |e: &mut SigmaEngine, w: &State| {
+        for a in atoms {
+            e.set_evidence(a, w.get(a).copied().unwrap_or(0)).unwrap();
+        }
+    };
+    show(&mut e, &world);
+    e.push_goal("sent(memo)");
+    let mut taken = Vec::new();
+    for _ in 0..4 {
+        e.cognitive_cycle();
+        for a in e.take_motor_commands() {
+            match a.as_str() {
+                "save(memo)" => {
+                    world.insert("saved(memo)".into(), 1);
+                }
+                "send(memo)" if world.contains_key("saved(memo)") => {
+                    world.insert("sent(memo)".into(), 1);
+                }
+                _ => {}
+            }
+            taken.push(a);
+        }
+        show(&mut e, &world);
+    }
+    // Printing needs the memo saved, so sending likely does too: save first, then try.
+    assert_eq!(taken, ["save(memo)", "send(memo)"]);
+    assert!(e.schemas.get("send(memo)").is_some(), "and learned what sending does");
+}
+
+#[test]
+fn a_near_miss_narrows_down_what_one_case_needed() {
+    // Sending the memo worked once, with the memo just saved, and the mail app and the printer
+    // on from the start: as far as one case tells, only the saved memo was needed.
+    let mut s = ActionSchemas::default();
+    let before = state(&["saved(memo)", "running(mailer)", "on(printer)"]);
+    let mut after = before.clone();
+    after.insert("sent(memo)".into(), 1);
+    s.observe_after_actions("send(memo)", &before, &after, &["saved(memo)".to_string()].into());
+    let needs =
+        |s: &ActionSchemas| crate::lifted::generalize_with(s.iter(), |a| s.supported(a))[0].preconditions.clone();
+    assert_eq!(needs(&s), [fact("saved(?1)", 1)]);
+    // Sending the letter then did nothing, with neither on: one of the two is needed after
+    // all. It tries the printer first.
+    let lacked = vec![fact("on(printer)", 1), fact("running(mailer)", 1)];
+    s.near_miss("send(memo)", lacked, |_| true);
+    assert_eq!(needs(&s), [fact("on(printer)", 1), fact("saved(?1)", 1)]);
+    // With the printer on, it still did nothing: so it is the mail app.
+    s.near_miss("send(memo)", vec![fact("running(mailer)", 1)], |_| true);
+    assert_eq!(needs(&s), [fact("on(printer)", 1), fact("running(mailer)", 1), fact("saved(?1)", 1)]);
+}
