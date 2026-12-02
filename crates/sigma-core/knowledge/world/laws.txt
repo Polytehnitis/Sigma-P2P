@@ -1,0 +1,14 @@
+# Laws of space Sigma starts with (sigma_core::world): what holds whenever other things do.
+#
+# `head :- body, body.` says the head holds in every state where the body does; `?x` is a
+# variable. A predicate that heads a law is *derived*: it is never what an action does, only
+# what follows from what actions did, so the world model recomputes it after every step.
+#
+# Where a thing is, inside things and on things. `in(x,r)`: x lies in room r (or place r) of
+# itself; `inside(x,c)`: x is in container c; `on(x,s)`: x stands on s; `holding(x)` and
+# `at(r)`: what the agent holds and where it is. `within(x,r)`: x is somewhere in r, however
+# deep it is packed.
+within(?x,?r) :- in(?x,?r).
+within(?x,?r) :- inside(?x,?c), within(?c,?r).
+within(?x,?r) :- on(?x,?s), within(?s,?r).
+within(?x,?r) :- holding(?x), at(?r).

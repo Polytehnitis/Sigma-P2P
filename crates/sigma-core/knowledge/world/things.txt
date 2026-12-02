@@ -1,0 +1,165 @@
+# What everyday things are like, written for Sigma (sigma_core::world).
+#
+# Each line names a kind of thing, as a WordNet noun, and properties that kind has. A thing
+# that is not listed takes the properties of the nearest kind above it in WordNet (a goblet is
+# a glass, so it is fragile); a nearer kind can take a property back with "-" (plastic is not
+# fragile even where its kind is). Words are WordNet lemmas, spaces written as `_`.
+#
+# The properties: fragile (breaks when dropped or knocked), liquid (spills unless closed in),
+# sharp (cuts), container (holds other things), edible, perishable (spoils unless kept cold),
+# electric (needs power to work), heavy (too heavy to carry by hand), hot (gives off heat),
+# flammable (catches fire), soft, absorbent (soaks up liquid), waterproof.
+
+# Things that break.
+glass: fragile
+glassware: fragile
+drinking_vessel: fragile container
+crockery: fragile container
+china: fragile
+porcelain: fragile
+pottery: fragile
+ceramic: fragile
+vase: fragile container
+mirror: fragile
+light_bulb: fragile electric
+egg: fragile edible perishable
+plate: fragile
+dish: fragile
+cup: fragile container
+mug: fragile container
+teapot: fragile container
+window: fragile
+screen: fragile
+plastic: -fragile
+paper_cup: -fragile
+
+# Liquids.
+liquid: liquid
+fluid: liquid
+beverage: liquid edible
+milk: liquid edible perishable
+juice: liquid edible
+oil: liquid flammable
+vinegar: liquid edible
+sauce: liquid edible
+soup: liquid edible
+honey: liquid edible
+syrup: liquid edible
+shampoo: liquid
+soap: -liquid
+paint: liquid
+ink: liquid
+gasoline: liquid flammable
+water: liquid
+
+# Things that cut.
+edge_tool: sharp
+cutter: sharp
+blade: sharp
+knife: sharp
+scissors: sharp
+shears: sharp
+razor: sharp
+saw: sharp
+sword: sharp
+dagger: sharp
+needle: sharp
+pin: sharp
+nail: sharp
+skewer: sharp
+broken_glass: sharp
+spoon: -sharp
+
+# Things that hold things.
+container: container
+vessel: container
+box: container
+bag: container
+basket: container
+bottle: container
+jar: container
+can: container
+pot: container
+pan: container
+bowl: container fragile
+bucket: container
+drawer: container
+cupboard: container
+cabinet: container heavy
+refrigerator: container electric heavy
+oven: container electric hot heavy
+kettle: container electric
+suitcase: container
+backpack: container
+
+# Food.
+food: edible
+foodstuff: edible
+fruit: edible perishable
+vegetable: edible perishable
+meat: edible perishable
+fish: edible perishable
+dairy_product: edible perishable
+cheese: edible perishable
+bread: edible
+baked_goods: edible
+cake: edible perishable
+sandwich: edible perishable
+butter: edible perishable
+
+# Things that need power.
+electrical_device: electric
+electronic_device: electric
+electric_lamp: electric
+lamp: electric
+computer: electric
+laptop: electric
+television: electric
+radio: electric
+telephone: electric
+toaster: electric hot
+microwave: electric hot
+heater: electric hot
+iron: electric hot heavy
+fan: electric
+candle: -electric hot flammable
+oil_lamp: -electric hot flammable
+
+# Things too heavy to carry by hand.
+furniture: heavy
+piano: heavy
+sofa: heavy
+bed: heavy
+wardrobe: heavy container
+table: heavy
+desk: heavy
+bookcase: heavy
+anvil: heavy
+safe: heavy container
+boulder: heavy
+car: heavy
+washer: heavy electric
+dishwasher: heavy electric
+stool: -heavy
+chair: -heavy
+
+# Things that burn, give off heat, or soak things up.
+paper: flammable
+book: flammable
+wood: flammable
+match: flammable
+cardboard: flammable
+fire: hot
+stove: hot heavy
+fabric: soft absorbent flammable
+cloth: soft absorbent flammable
+towel: soft absorbent
+sponge: soft absorbent
+pillow: soft
+cushion: soft
+blanket: soft flammable
+clothing: soft flammable
+garment: soft flammable
+umbrella: waterproof
+raincoat: waterproof
+boot: waterproof

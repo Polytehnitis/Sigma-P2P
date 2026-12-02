@@ -47,6 +47,7 @@
 //! through the same confirmations and undo as any other.
 
 use crate::program::Skill;
+use crate::world::Dynamics;
 use crate::{graph_memory, PredicateRole, SigmaEngine};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -68,6 +69,9 @@ pub const BELIEF_CYCLES: u64 = 64;
 pub const LOOK_CYCLES: u64 = 16;
 /// Extra cost of a step for each precondition it only assumes (an unknown fact).
 const ASSUME_COST: f32 = 2.0;
+/// Extra cost of a step whose effects already hold (it only lets time pass, see
+/// [`crate::world`]), so that waiting is preferred to doing something again.
+const IDLE_COST: f32 = 0.01;
 /// The value of an unknown atom in a search state: any precondition on it may be assumed.
 const UNKNOWN: usize = usize::MAX;
 
@@ -473,7 +477,7 @@ impl Plan {
 
 /// Cheapest cost of each fact in the relaxed problem (deletes ignored), from `state`: the
 /// additive heuristic. Facts that hold already cost 0.
-fn relaxed_costs(schemas: &[&ActionSchema], state: &State) -> HashMap<Fact, f32> {
+fn relaxed_costs(schemas: &[&ActionSchema], state: &State, dynamics: &Dynamics) -> HashMap<Fact, f32> {
     let mut cost: HashMap<Fact, f32> = state.iter().map(|(a, x)| ((a.clone(), *x), 0.0)).collect();
     let of = |cost: &HashMap<Fact, f32>, f: &Fact| {
         if holds(state, f) {
@@ -501,18 +505,20 @@ fn relaxed_costs(schemas: &[&ActionSchema], state: &State) -> HashMap<Fact, f32>
                 }
             }
         }
+        // What laws and processes bring about from what is reachable (see [`crate::world`]).
+        changed |= dynamics.relax(&mut cost);
         if !changed {
             return cost;
         }
     }
 }
 
-fn heuristic(schemas: &[&ActionSchema], state: &State, goal: &[Fact]) -> Option<f32> {
+fn heuristic(schemas: &[&ActionSchema], state: &State, goal: &[Fact], dynamics: &Dynamics) -> Option<f32> {
     let unmet: Vec<&Fact> = goal.iter().filter(|f| !holds(state, f)).collect();
     if unmet.is_empty() {
         return Some(0.0);
     }
-    let cost = relaxed_costs(schemas, state);
+    let cost = relaxed_costs(schemas, state, dynamics);
     unmet.iter().try_fold(0.0, |acc, f| cost.get(*f).map(|c| acc + c))
 }
 
@@ -566,12 +572,27 @@ pub fn plan_assuming(
     unknown_atoms: &BTreeSet<String>,
     allowed: impl Fn(&ActionSchema, &State) -> bool,
 ) -> Option<Plan> {
+    plan_in(schemas, start, goal, unknown_atoms, &Dynamics::default(), allowed)
+}
+
+/// [`plan_assuming`] in a world with `dynamics` (see [`crate::world`]): after each step, laws
+/// recompute what they derive and processes under way run on (their timers are atoms of
+/// `start`, see [`crate::world::WorldModel::with_timers`]), so a step can be letting time pass.
+pub fn plan_in(
+    schemas: &[&ActionSchema],
+    start: &State,
+    goal: &[Fact],
+    unknown_atoms: &BTreeSet<String>,
+    dynamics: &Dynamics,
+    allowed: impl Fn(&ActionSchema, &State) -> bool,
+) -> Option<Plan> {
     let mut start = start.clone();
+    dynamics.close(&mut start);
     for atom in unknown_atoms {
         start.entry(atom.clone()).or_insert(UNKNOWN);
     }
     let start = &start;
-    let h0 = heuristic(schemas, start, goal)?;
+    let h0 = heuristic(schemas, start, goal, dynamics)?;
     // Nodes: state, parent, schema taken, cost so far, depth.
     let mut nodes: Vec<(State, usize, usize, f32, usize)> = vec![(start.clone(), usize::MAX, usize::MAX, 0.0, 0)];
     let mut best: HashMap<State, f32> = HashMap::from([(start.clone(), 0.0)]);
@@ -617,15 +638,17 @@ pub fn plan_assuming(
                     assumed += 1;
                 }
             }
-            let next = s.apply(&next);
+            let next = dynamics.advance(&state, s.apply(&next));
             if next == state {
                 continue;
             }
-            let g2 = g + s.cost() + ASSUME_COST * assumed as f32;
+            // A step that does nothing but let time pass is better taken as waiting.
+            let idle = !s.effects.is_empty() && s.effects.iter().all(|f| holds(&state, f));
+            let g2 = g + s.cost() + ASSUME_COST * assumed as f32 + if idle { IDLE_COST } else { 0.0 };
             if best.get(&next).is_some_and(|&b| b <= g2 + 1e-6) {
                 continue;
             }
-            let Some(h) = heuristic(schemas, &next, goal) else { continue };
+            let Some(h) = heuristic(schemas, &next, goal, dynamics) else { continue };
             best.insert(next.clone(), g2);
             nodes.push((next, node, i, g2, depth + 1));
             open.push(Open { f: g2 + h, g: g2, node: nodes.len() - 1 });
@@ -638,8 +661,13 @@ pub fn plan_assuming(
 /// schema achieves, and the step's other needs. Regresses through the achievers that miss the
 /// fewest facts, as means-ends analysis does. When nothing known leads toward the goal at
 /// all, the goal itself is blocked, with nothing else needed. `None` when it is reachable.
-fn blocked_fact(schemas: &[&ActionSchema], state: &State, goal: &Fact) -> Option<(Fact, Vec<Fact>)> {
-    let cost = relaxed_costs(schemas, state);
+fn blocked_fact(
+    schemas: &[&ActionSchema],
+    state: &State,
+    goal: &Fact,
+    dynamics: &Dynamics,
+) -> Option<(Fact, Vec<Fact>)> {
+    let cost = relaxed_costs(schemas, state, dynamics);
     let reachable = |f: &Fact| holds(state, f) || cost.contains_key(f);
     let mut wanted = goal.clone();
     let mut seen: BTreeSet<Fact> = BTreeSet::new();
@@ -773,7 +801,42 @@ impl SigmaEngine {
                 state.insert(atom, 1);
             }
         }
+        // What the world model knows of what things are like, where nothing is observed or
+        // told (see [`crate::world`]); then what its laws derive, and the processes under way.
+        if self.world.on {
+            for (v, n) in self.vars.iter().enumerate() {
+                let name = &n.schema.name;
+                if evidence[v].is_some() || state.contains_key(name) || n.schema.domain_size != 2 || n.range.is_some() {
+                    continue;
+                }
+                if self.plannable(name, n.schema.role) && self.world.knows(name) == Some(true) {
+                    state.insert(name.clone(), 1);
+                }
+            }
+            let dynamics = self.world.dynamics();
+            dynamics.close(&mut state);
+            self.world.with_timers(&mut state);
+        }
         state
+    }
+
+    /// The world model's laws and processes, for planning (see [`crate::world`]).
+    fn dynamics(&self) -> Dynamics {
+        self.world.dynamics()
+    }
+
+    /// `schemas` and, when a process is known and the host has a [`crate::world::WAIT`]
+    /// action, a step that only lets time pass.
+    fn with_wait(&self, mut schemas: Vec<ActionSchema>, dynamics: &Dynamics) -> Vec<ActionSchema> {
+        let wait = crate::world::WAIT;
+        let has_wait = self
+            .index
+            .get(wait)
+            .is_some_and(|&v| self.vars[v].schema.role == PredicateRole::Action && !self.operator_blocked(wait));
+        if !dynamics.processes.is_empty() && has_wait && !schemas.iter().any(|s| s.action == wait) {
+            schemas.push(ActionSchema::new(wait, &[], &[]));
+        }
+        schemas
     }
 
     /// The atoms planning may assume something of: out of view, and either never seen or not
@@ -862,6 +925,24 @@ impl SigmaEngine {
             if let Some(&x) = believed.get(&n.schema.name) {
                 before.insert(n.schema.name.clone(), x);
                 after.insert(n.schema.name.clone(), x);
+            }
+        }
+        // What laws derive, or processes brought about, is not the action's doing (see
+        // [`crate::world`]).
+        if self.world.on {
+            let dynamics = self.dynamics();
+            dynamics.close(&mut before);
+            dynamics.close(&mut after);
+            for atom in self.world.observe(action, &before, &after) {
+                if dynamics.derived(&atom) {
+                    before.remove(&atom);
+                    after.remove(&atom);
+                } else {
+                    match before.get(&atom) {
+                        Some(&x) => after.insert(atom, x),
+                        None => after.remove(&atom),
+                    };
+                }
             }
         }
         self.learn_blockers(action, &before, &after);
@@ -1039,10 +1120,13 @@ impl SigmaEngine {
     /// Plans from the current working memory to a state where every fact of `goal` holds.
     pub fn plan_for(&self, goal: &[(&str, usize)]) -> Option<Plan> {
         let goal: Vec<Fact> = goal.iter().map(|(a, x)| (a.to_string(), *x)).collect();
-        let mut schemas = self.usable_schemas();
+        let dynamics = self.dynamics();
+        let mut schemas = self.with_wait(self.usable_schemas(), &dynamics);
         self.add_building_blocks(&mut schemas);
         let refs: Vec<&ActionSchema> = schemas.iter().collect();
-        let p = plan_where(&refs, &self.planning_state(), &goal, |s, state| self.step_allowed(&s.action, state))?;
+        let p = plan_in(&refs, &self.planning_state(), &goal, &BTreeSet::new(), &dynamics, |s, state| {
+            self.step_allowed(&s.action, state)
+        })?;
         crate::blocks::unfold(p, &refs).map(|(p, _)| p)
     }
 
@@ -1138,7 +1222,8 @@ impl SigmaEngine {
         let planned = !reusable;
         if planned {
             let name = self.vars[top].schema.name.clone();
-            let mut schemas = self.usable_schemas();
+            let dynamics = self.dynamics();
+            let mut schemas = self.with_wait(self.usable_schemas(), &dynamics);
             // A goal's own learned skill is no way to reach it.
             schemas.retain(|s| self.decompositions.get(&s.action) != Some(&name));
             self.add_building_blocks(&mut schemas);
@@ -1150,8 +1235,9 @@ impl SigmaEngine {
             }
             let refs: Vec<&ActionSchema> = schemas.iter().collect();
             let goal = [(name, 1)];
-            let known = plan_where(&refs, &state, &goal, |s, at| self.step_allowed(&s.action, at))
-                .filter(|p| !p.steps.is_empty());
+            let known =
+                plan_in(&refs, &state, &goal, &BTreeSet::new(), &dynamics, |s, at| self.step_allowed(&s.action, at))
+                    .filter(|p| !p.steps.is_empty());
             let assuming = known.is_none();
             let found = known.or_else(|| {
                 // Nothing known leads there: perhaps something out of view does, so plan to go
@@ -1161,7 +1247,7 @@ impl SigmaEngine {
                     if unknown.is_empty() {
                         return None;
                     }
-                    plan_assuming(&refs, &state, &goal, &unknown, |s, at| self.step_allowed(&s.action, at))
+                    plan_in(&refs, &state, &goal, &unknown, &dynamics, |s, at| self.step_allowed(&s.action, at))
                         .filter(|p| !p.steps.is_empty())
                 })
             });
@@ -1200,7 +1286,10 @@ impl SigmaEngine {
         }
         let root = self.goal_stack.first().and_then(|g| self.index.get(g)).copied().unwrap_or(top);
         let p = self.plan.as_mut().expect("a plan");
-        p.taken.push(Taken { root, conditions, action });
+        // Letting time pass is no rule to learn: it is what the plan needed then.
+        if step.action != crate::world::WAIT {
+            p.taken.push(Taken { root, conditions, action });
+        }
         p.next += 1;
         self.plan_report = Some(PlanReport {
             goal: self.vars[top].schema.name.clone(),
@@ -1227,7 +1316,7 @@ impl SigmaEngine {
         let state = self.planning_state();
         let schemas = self.usable_schemas();
         let refs: Vec<&ActionSchema> = schemas.iter().collect();
-        let (blocked, context) = blocked_fact(&refs, &state, &(name, 1))?;
+        let (blocked, context) = blocked_fact(&refs, &state, &(name, 1), &self.dynamics())?;
         let (_, wanted) = crate::lifted::split_call(&blocked.0)?;
         if !context.iter().all(|f| holds(&state, f)) {
             // First get to where the blocked step's other needs hold.
