@@ -20,6 +20,10 @@ const FLOORS: &[(&str, Split, f32)] = &[
 const WITHOUT: &[(&str, Split, f32)] =
     &[("packing", Split::Known, 0.5), ("moving", Split::Inside, 0.0), ("breakfast", Split::Timed, 0.0)];
 
+/// (domain, split, most actions Sigma takes over the teacher's, on the tasks it solves). Tea and
+/// toast are made together: the toast while the kettle heats, not one after the other.
+const STEP_CEILINGS: &[(&str, Split, f32)] = &[("breakfast", Split::Timed, 1.1)];
+
 fn domain(name: &str) -> Domain {
     beyond::all().into_iter().find(|d| d.name == name).expect("a domain")
 }
@@ -46,6 +50,10 @@ fn at_least_as_well_as_before(name: &str) {
             100.0 * got,
             100.0 * floor
         );
+    }
+    for &(_, split, most) in STEP_CEILINGS.iter().filter(|c| c.0 == name) {
+        let got = report.step_ratio(split).expect("tasks solved");
+        assert!(got <= most + 1e-6, "{name}, {}: {got:.2}x the teacher's steps, above {most:.2}x", split.label());
     }
     let without = run_settings(&domain, Settings { world_model: false, ..Settings::default() });
     println!("without the world model:\n{without}");
