@@ -109,10 +109,15 @@ fn schemas_are_learned_from_what_actions_change() {
     let m = s.get("Mount").unwrap();
     assert_eq!((m.trials, m.successes), (3, 2));
     assert!(m.reliability() < 1.0);
-    // A change that came along once but not again is not the action's doing.
+    // A change that came along once but not in most of the times it worked is not the
+    // action's doing; one undone once by something else (an app that crashed) still is.
     s.observe("Wave", &State::new(), &state(&[("Waved", 1), ("Noise", 1)]));
     s.observe("Wave", &State::new(), &state(&[("Waved", 1)]));
+    assert_eq!(s.get("Wave").unwrap().effects.len(), 2, "one time each: undecided");
+    s.observe("Wave", &State::new(), &state(&[("Waved", 1)]));
     assert_eq!(s.get("Wave").unwrap().effects, [("Waved".to_string(), 1)]);
+    s.observe("Wave", &State::new(), &state(&[("Noise", 1)]));
+    assert_eq!(s.get("Wave").unwrap().effects, [("Waved".to_string(), 1)], "3 of 4 times");
     // Stored and read back; garbage reads as nothing.
     assert_eq!(ActionSchemas::decode(&postcard::to_allocvec(&s).unwrap()), s);
     assert!(ActionSchemas::decode(b"garbage").is_empty());

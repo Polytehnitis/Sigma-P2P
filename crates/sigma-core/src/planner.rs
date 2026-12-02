@@ -174,6 +174,22 @@ impl ActionSchema {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ActionSchemas {
     schemas: BTreeMap<String, ActionSchema>,
+    /// For each learned schema, how often each of its effects followed, of the times it
+    /// worked. Kept on this device only (not stored or synced); a schema without counts starts
+    /// from its effects.
+    #[serde(skip)]
+    counts: EffectCounts,
+}
+
+/// How often each effect of a learned schema followed: (times it worked, count by effect).
+#[derive(Clone, Debug, Default)]
+struct EffectCounts(BTreeMap<String, (u32, BTreeMap<Fact, u32>)>);
+
+impl PartialEq for EffectCounts {
+    // Counts are bookkeeping: two sets of schemas are equal when their schemas are.
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 impl ActionSchemas {
@@ -205,6 +221,7 @@ impl ActionSchemas {
     }
 
     pub fn remove(&mut self, action: &str) -> Option<ActionSchema> {
+        self.counts.0.remove(action);
         self.schemas.remove(action)
     }
 
@@ -247,14 +264,24 @@ impl ActionSchemas {
             return;
         }
         if worked {
-            // Only what held every time it worked is needed, and only what followed every
-            // time is its doing.
+            // Only what held every time it worked is needed. Its doing is what followed at
+            // at least half the times it worked: something else that happened to change at the
+            // time (a clock ticked) drops out, and an effect undone at once by something else
+            // (the app crashed) stays.
             s.preconditions.retain(|f| holds(before, f));
-            s.effects.retain(|f| holds(after, f));
+            let (times, counts) = self.counts.0.entry(action.to_string()).or_insert_with(|| {
+                (s.successes.max(1), s.effects.iter().map(|f| (f.clone(), s.successes.max(1))).collect())
+            });
+            *times += 1;
+            for (f, n) in counts.iter_mut() {
+                *n += u32::from(holds(after, f) && changed.contains(f));
+            }
+            s.effects = counts.iter().filter(|(_, &n)| 2 * n >= *times).map(|(f, _)| f.clone()).collect();
             s.trials += 1;
             s.successes += 1;
             if s.effects.is_empty() {
                 self.schemas.remove(action);
+                self.counts.0.remove(action);
             }
         } else if s.applicable(before) {
             // Nothing it is known for happened, though everything it needs held.
