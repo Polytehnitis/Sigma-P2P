@@ -111,6 +111,10 @@ pub struct ActionSchema {
     pub trials: u32,
     /// Of those, the times its effects followed.
     pub successes: u32,
+    /// Cost of a step beyond its expected tries: a building block's step costs what the steps
+    /// it stands for cost (see [`crate::blocks`]). Never stored.
+    #[serde(skip)]
+    pub extra_cost: f32,
 }
 
 impl ActionSchema {
@@ -129,6 +133,7 @@ impl ActionSchema {
             declared: true,
             trials: 0,
             successes: 0,
+            extra_cost: 0.0,
         }
     }
 
@@ -141,9 +146,9 @@ impl ActionSchema {
         (self.successes as f32 + 1.0) / (self.trials as f32 + 2.0)
     }
 
-    /// Cost of a step: the expected number of tries.
-    fn cost(&self) -> f32 {
-        1.0 / self.reliability().max(0.05)
+    /// Cost of a step: the expected number of tries (and a block's extra cost).
+    pub(crate) fn cost(&self) -> f32 {
+        1.0 / self.reliability().max(0.05) + self.extra_cost
     }
 
     pub fn applicable(&self, state: &State) -> bool {
@@ -299,6 +304,7 @@ impl ActionSchemas {
                 declared: false,
                 trials: 1,
                 successes: 1,
+                extra_cost: 0.0,
             };
             if schema.validate().is_ok() {
                 let supported = schema.preconditions.iter().filter(|(a, _)| produced.contains(a));
@@ -840,6 +846,8 @@ impl SigmaEngine {
         let produced: BTreeSet<String> =
             self.produced.iter().filter_map(|&v| self.vars.get(v)).map(|n| n.schema.name.clone()).collect();
         self.schemas.observe_after_actions(action, &before, &after, &produced);
+        // What it did joins the trace building blocks are found on (see [`crate::blocks`]).
+        self.action_trace.push(action, before != after);
         // What changed now holds because of an action.
         for (v, (b, a)) in b.iter().zip(&a).enumerate() {
             if b != a {
@@ -855,6 +863,24 @@ impl SigmaEngine {
     fn learn_from_near_miss(&mut self, action: &str, before: &State, after: &State) {
         let Some((name, args)) = crate::lifted::split_call(action) else { return };
         let general = crate::lifted::generalize_with(self.schemas.iter(), |a| self.schemas.supported(a));
+        // An action's own schema can know better than the general one: `cook(chili)` needs the
+        // beans in the pot, which `cook(soup)` does not, so the general `cook(?1)` leaves it out.
+        // When the action did nothing where the general preconditions held and its own did not,
+        // its own preconditions are what planning uses for it from now on. Both have to rest on
+        // more than one case: a general schema from one case is corrected below instead.
+        if before == after && !self.own_preconditions.contains(action) {
+            let own = self.schemas.get(action).filter(|s| !s.declared && s.successes >= 2 && !s.applicable(before));
+            let general_held = general
+                .iter()
+                .filter(|g| {
+                    g.name == name && g.arity == args.len() && g.groundings.len() >= crate::lifted::MIN_GROUNDINGS
+                })
+                .filter_map(|g| g.instantiate(action))
+                .any(|i| i.applicable(before));
+            if own.is_some() && general_held {
+                self.own_preconditions.insert(action.to_string());
+            }
+        }
         let mut missing: Vec<(String, Vec<Fact>)> = Vec::new();
         for g in general.iter().filter(|g| g.name == name && g.arity == args.len()) {
             let ([source], None) = (g.groundings.as_slice(), &g.kind) else { continue };
@@ -952,7 +978,7 @@ impl SigmaEngine {
                 .max_by_key(|i| i.preconditions.len());
             let Some(instance) = instance else { continue };
             match out.iter_mut().find(|s| s.action == *name) {
-                Some(own) if own.declared => {}
+                Some(own) if own.declared || self.own_preconditions.contains(name) => {}
                 Some(own) => own.preconditions = instance.preconditions,
                 None => out.push(instance),
             }
@@ -963,16 +989,55 @@ impl SigmaEngine {
     pub fn plan_for(&self, goal: &[(&str, usize)]) -> Option<Plan> {
         let goal: Vec<Fact> = goal.iter().map(|(a, x)| (a.to_string(), *x)).collect();
         let dynamics = self.dynamics();
-        let schemas = self.with_wait(self.usable_schemas(), &dynamics);
+        let mut schemas = self.with_wait(self.usable_schemas(), &dynamics);
+        self.add_building_blocks(&mut schemas);
         let refs: Vec<&ActionSchema> = schemas.iter().collect();
-        plan_in(&refs, &self.planning_state(), &goal, &BTreeSet::new(), &dynamics, |s, state| {
+        let p = plan_in(&refs, &self.planning_state(), &goal, &BTreeSet::new(), &dynamics, |s, state| {
             self.step_allowed(&s.action, state)
-        })
+        })?;
+        crate::blocks::unfold(p, &refs).map(|(p, _)| p)
     }
 
-    /// Whether no failure context rules `action` out in `state` (see [`crate::failures`]).
+    /// The building blocks Sigma has invented from what it keeps doing (see [`crate::blocks`]),
+    /// most steps saved first.
+    pub fn building_blocks(&self) -> Vec<crate::blocks::Block> {
+        crate::blocks::mine(&self.action_trace, |a| self.schemas.get(a))
+    }
+
+    /// The actions building blocks are found on.
+    pub fn action_trace(&self) -> &crate::blocks::ActionTrace {
+        &self.action_trace
+    }
+
+    /// Takes over a stored action trace (on restore).
+    pub fn load_action_trace(&mut self, trace: crate::blocks::ActionTrace) {
+        self.action_trace = trace;
+    }
+
+    /// Steps of the plans made so far that came from building blocks.
+    pub fn block_steps(&self) -> usize {
+        self.block_steps
+    }
+
+    /// Adds a step for each grounding of each building block over `schemas` (see
+    /// [`crate::blocks`]), unless blocks are off.
+    fn add_building_blocks(&self, schemas: &mut Vec<ActionSchema>) {
+        if self.building_blocks_off {
+            return;
+        }
+        let blocks = self.building_blocks();
+        let refs: Vec<&ActionSchema> = schemas.iter().collect();
+        let steps: Vec<ActionSchema> = blocks.iter().flat_map(|b| crate::blocks::instances(b, &refs)).collect();
+        schemas.extend(steps);
+    }
+
+    /// Whether no failure context rules `action` out in `state` (see [`crate::failures`]); for a
+    /// building block's step, none of its actions.
     fn step_allowed(&self, action: &str, state: &State) -> bool {
-        self.failures.ruling_out(&self.goal_stack, action, state).is_none()
+        match crate::blocks::unfold_name(action) {
+            Some(actions) => actions.iter().all(|a| self.step_allowed(a, state)),
+            None => self.failures.ruling_out(&self.goal_stack, action, state).is_none(),
+        }
     }
 
     /// Records a failure of `action`, taken for `goal` in `before`, when its schema says what
@@ -1026,6 +1091,7 @@ impl SigmaEngine {
             let mut schemas = self.with_wait(self.usable_schemas(), &dynamics);
             // A goal's own learned skill is no way to reach it.
             schemas.retain(|s| self.decompositions.get(&s.action) != Some(&name));
+            self.add_building_blocks(&mut schemas);
             // The same search that failed last time would fail again.
             let attempt = (top, state.clone(), schemas.clone(), self.failures.contexts().to_vec());
             if self.plan_failed.as_ref() == Some(&attempt) {
@@ -1051,6 +1117,12 @@ impl SigmaEngine {
                 })
             });
             self.plan_failed = if found.is_none() { Some(attempt) } else { None };
+            // A building block's step is carried out as the actions it stands for.
+            let found = found.and_then(|p| crate::blocks::unfold(p, &refs));
+            let found = found.map(|(p, n)| {
+                self.block_steps += n;
+                p
+            });
             // A plan for the same goal that was cut short keeps the steps taken so far, which
             // still count towards its chunks.
             let taken = match self.plan.take() {

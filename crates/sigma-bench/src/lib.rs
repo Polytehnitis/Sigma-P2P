@@ -67,6 +67,10 @@ pub enum Split {
     Told,
     /// The plan needs an action that was never demonstrated: Sigma has to try it to learn it.
     Untaught,
+    /// One goal whose plan repeats a demonstrated routine on things it was never shown on, more
+    /// times over than the planner plans in one go: reaching it takes making the routine one
+    /// step (see [`sigma_core::blocks`]).
+    Routine,
     /// New objects whose kind is never shown: only knowing what such things are like (a
     /// wineglass is fragile) tells what an action needs for them.
     Known,
@@ -77,7 +81,7 @@ pub enum Split {
 }
 
 impl Split {
-    pub const ALL: [Split; 11] = [
+    pub const ALL: [Split; 12] = [
         Split::Seen,
         Split::UnseenObjects,
         Split::Longer,
@@ -86,6 +90,7 @@ impl Split {
         Split::Hidden,
         Split::Told,
         Split::Untaught,
+        Split::Routine,
         Split::Known,
         Split::Inside,
         Split::Timed,
@@ -101,6 +106,7 @@ impl Split {
             Split::Hidden => "out of view",
             Split::Told => "told, not shown",
             Split::Untaught => "never shown",
+            Split::Routine => "reused routine",
             Split::Known => "known, not shown",
             Split::Inside => "packed inside",
             Split::Timed => "takes time",
@@ -233,6 +239,10 @@ pub struct Report {
     pub schemas_after_demos: usize,
     /// Action schemas Sigma knew at the end.
     pub schemas_at_end: usize,
+    /// Building blocks Sigma had invented by the end (see [`sigma_core::blocks`]).
+    pub blocks: Vec<String>,
+    /// Actions of Sigma's plans that came from building blocks.
+    pub block_steps: usize,
     pub outcomes: Vec<Outcome>,
     pub elapsed: Duration,
 }
@@ -273,6 +283,15 @@ impl fmt::Display for Report {
             self.schemas_at_end,
             self.elapsed.as_secs_f32()
         )?;
+        if !self.blocks.is_empty() {
+            writeln!(
+                f,
+                "  {} building blocks invented, {} steps of its plans came from them; first: {}",
+                self.blocks.len(),
+                self.block_steps,
+                self.blocks[0]
+            )?;
+        }
         for split in Split::ALL {
             let (solved, of) = self.solved(split);
             if of == 0 {
@@ -420,11 +439,19 @@ pub fn run_with(domain: &Domain, ground_only: bool) -> Report {
     run_settings(domain, Settings { ground_only, ..Settings::default() })
 }
 
+/// [`run_with`], and without the building blocks Sigma invents from what it keeps doing when
+/// `no_blocks` (see [`sigma_core::blocks`]), for comparison.
+pub fn run_options(domain: &Domain, ground_only: bool, no_blocks: bool) -> Report {
+    run_settings(domain, Settings { ground_only, no_blocks, ..Settings::default() })
+}
+
 /// What Sigma may use in a run, to compare with what it does without.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
     /// Only each action's own schema, no general action models (see [`sigma_core::lifted`]).
     pub ground_only: bool,
+    /// Without the building blocks Sigma invents (see [`sigma_core::blocks`]).
+    pub no_blocks: bool,
     /// Sigma's world model: what everyday things are like, laws of space and the processes it
     /// learns (see [`sigma_core::world`]).
     pub world_model: bool,
@@ -432,7 +459,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { ground_only: false, world_model: true }
+        Settings { ground_only: false, no_blocks: false, world_model: true }
     }
 }
 
@@ -441,6 +468,7 @@ pub fn run_settings(domain: &Domain, settings: Settings) -> Report {
     let t0 = Instant::now();
     let mut e = engine_for(domain);
     e.ground_schemas_only = settings.ground_only;
+    e.building_blocks_off = settings.no_blocks;
     e.world.on = settings.world_model;
     let truth: Vec<&ActionSchema> = domain.actions.iter().collect();
     let mut world = World::new(domain);
@@ -513,6 +541,12 @@ pub fn run_settings(domain: &Domain, settings: Settings) -> Report {
         demonstrated,
         schemas_after_demos,
         schemas_at_end: e.schemas.len(),
+        blocks: if settings.no_blocks {
+            Vec::new()
+        } else {
+            e.building_blocks().iter().map(|b| b.to_string()).collect()
+        },
+        block_steps: e.block_steps(),
         outcomes,
         elapsed: t0.elapsed(),
     }

@@ -1,14 +1,14 @@
 //! The harder worlds run, and Sigma does at least as well in them as it did when the floors were
 //! set. Raise a floor when Sigma gets better; a run that falls below one is a regression.
 
-use sigma_bench::{harder, run, Domain, Split};
+use sigma_bench::{harder, run, run_options, Domain, Split};
 
 /// (domain, split, least fraction of tasks solved).
 const FLOORS: &[(&str, Split, f32)] = &[
     ("long", Split::Seen, 1.0),
     ("long", Split::Longer, 1.0),
     ("one hand", Split::Seen, 1.0),
-    ("one hand", Split::Composed, 11.0 / 12.0),
+    ("one hand", Split::Composed, 1.0),
     ("devices", Split::Seen, 1.0),
     ("devices", Split::ByKind, 1.0),
     ("hidden", Split::Seen, 1.0),
@@ -23,6 +23,9 @@ const FLOORS: &[(&str, Split, f32)] = &[
     ("office, 3 demos", Split::Seen, 1.0),
     ("office, 3 demos", Split::UnseenObjects, 1.0),
     ("office, 3 demos", Split::Longer, 1.0),
+    ("kitchen", Split::Seen, 1.0),
+    ("kitchen", Split::UnseenObjects, 1.0),
+    ("kitchen", Split::Routine, 1.0),
 ];
 
 fn domain(name: &str) -> Domain {
@@ -133,4 +136,28 @@ fn hidden_and_told_facts_are_really_not_shown() {
     for s in &told.told {
         e.tell(s).unwrap_or_else(|err| panic!("{s}: {err}"));
     }
+}
+
+#[test]
+fn kitchen_tasks() {
+    at_least_as_well_as_before("kitchen");
+}
+
+#[test]
+fn a_dish_is_one_goal_beyond_one_plan_of_single_actions() {
+    let d = domain("kitchen");
+    let truth: Vec<_> = d.actions.iter().collect();
+    for t in d.tasks.iter().filter(|t| t.split == Split::Routine) {
+        assert_eq!(t.goal.len(), 1);
+        let n = sigma_bench::teacher_plan(&truth, &t.start, &t.goal).expect("solvable").len();
+        assert!(n > sigma_core::planner::MAX_PLAN_LENGTH, "{:?} takes {n} steps", t.goal);
+    }
+}
+
+#[test]
+fn without_building_blocks_no_dish_is_cooked() {
+    let report = run_options(&domain("kitchen"), false, true);
+    println!("{report}");
+    assert_eq!(report.solved(Split::Routine).0, 0);
+    assert!(report.blocks.is_empty() && report.block_steps == 0);
 }

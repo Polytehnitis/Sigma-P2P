@@ -11,6 +11,8 @@
 //! * [`noisy`]: distractors flip at random after every action, and apps crash.
 //! * [`locked`]: the plan needs an action no demonstration ever took (unlocking a door).
 //! * [`few`]: the office world with 3 demonstrations instead of 14.
+//! * [`kitchen`]: one goal whose plan repeats a routine three or four times, on ingredients the
+//!   routine was never shown on: 14 to 18 steps for a single goal.
 //!
 //! [`MAX_PLAN_LENGTH`]: sigma_core::planner::MAX_PLAN_LENGTH
 
@@ -23,7 +25,7 @@ use sigma_core::planner::{ActionSchema, Fact, State};
 
 /// Every harder domain, in report order.
 pub fn all() -> Vec<Domain> {
-    vec![long(), one_hand(), devices(), hidden(), told(), noisy(), locked(), few()]
+    vec![long(), one_hand(), devices(), hidden(), told(), noisy(), locked(), few(), kitchen()]
 }
 
 /// The house of [`crate::domains::rooms`]: eight rooms, a tree of doors.
@@ -458,4 +460,113 @@ pub fn few() -> Domain {
     d.name = "office, 3 demos";
     d.demos.truncate(3);
     d
+}
+
+/// Cooking: every ingredient goes through the same routine before it is in the pot (take it from
+/// the pantry, wash it, chop it, add it to the pot), and a dish cooks once the stove is lit and
+/// all of its ingredients are in the pot.
+///
+/// The routine is demonstrated on the carrot and the potato only. Each dish is demonstrated
+/// cooking from a pot that already holds its ingredients, so Sigma learns what each dish needs
+/// but never sees the routine on the other ingredients. [`Split::Seen`] tasks put a carrot or
+/// potato in the pot; [`Split::Routine`] tasks cook a dish from scratch, one goal that takes
+/// the routine three or four times over on ingredients it was never shown on (14 to 18 steps,
+/// beyond the planner's [`MAX_PLAN_LENGTH`]); [`Split::UnseenObjects`] tasks, last, put one
+/// such ingredient in the pot.
+///
+/// [`MAX_PLAN_LENGTH`]: sigma_core::planner::MAX_PLAN_LENGTH
+pub fn kitchen() -> Domain {
+    let seen = ["carrot", "potato"];
+    let unseen = ["onion", "leek", "bean", "kale"];
+    let all: Vec<&str> = seen.iter().chain(&unseen).copied().collect();
+    let dishes: [(&str, &[&str]); 4] = [
+        ("chili", &["bean", "onion", "kale"]),
+        ("soup", &["leek", "kale", "onion"]),
+        ("stew", &["carrot", "onion", "leek", "bean"]),
+        ("curry", &["potato", "bean", "leek", "kale"]),
+    ];
+    // How far along the routine an ingredient is, in order.
+    let stages = ["held", "washed", "chopped"];
+    let mut actions = vec![schema("light(stove)".into(), vec![], vec![fact("on(stove)".into())])];
+    let mut fluents = vec!["on(stove)".to_string()];
+    for i in &all {
+        actions.push(schema(format!("take({i})"), vec![], vec![fact(format!("held({i})"))]));
+        actions.push(schema(
+            format!("wash({i})"),
+            vec![fact(format!("held({i})"))],
+            vec![fact(format!("washed({i})"))],
+        ));
+        actions.push(schema(
+            format!("chop({i})"),
+            vec![fact(format!("held({i})")), fact(format!("washed({i})"))],
+            vec![fact(format!("chopped({i})"))],
+        ));
+        actions.push(schema(
+            format!("add({i},pot)"),
+            vec![fact(format!("held({i})")), fact(format!("chopped({i})"))],
+            vec![(format!("held({i})"), 0), fact(format!("in({i},pot)"))],
+        ));
+        for f in stages {
+            fluents.push(format!("{f}({i})"));
+        }
+        fluents.push(format!("in({i},pot)"));
+    }
+    for (dish, needs) in dishes {
+        let mut pre: Vec<Fact> = needs.iter().map(|i| fact(format!("in({i},pot)"))).collect();
+        pre.push(fact("on(stove)".into()));
+        actions.push(schema(format!("cook({dish})"), pre, vec![fact(format!("cooked({dish})"))]));
+        fluents.push(format!("cooked({dish})"));
+    }
+
+    let mut rng = StdRng::seed_from_u64(0x5167_C00C);
+    // Everything in the pantry, the stove perhaps lit; `ahead` ingredients some way along the
+    // routine (`progress` stages, at random when `None`), and `in_pot` ones in the pot. (Being
+    // in the pantry is no fact of its own: what is always true while Sigma watches would look
+    // like something every action needs.)
+    let start = |rng: &mut StdRng, ahead: &[&str], progress: Option<usize>, in_pot: &[&str]| -> State {
+        let mut s = State::new();
+        if rng.gen_bool(0.4) {
+            s.insert("on(stove)".into(), 1);
+        }
+        for i in &all {
+            if in_pot.contains(i) {
+                s.insert(format!("in({i},pot)"), 1);
+                for f in &stages[1..] {
+                    s.insert(format!("{f}({i})"), 1);
+                }
+            } else if ahead.contains(i) {
+                let n = progress.unwrap_or_else(|| rng.gen_range(0..=3));
+                for f in stages.iter().take(n) {
+                    s.insert(format!("{f}({i})"), 1);
+                }
+            }
+        }
+        s
+    };
+    // Putting `i` in the pot. Only the seen ingredients are ever part way along.
+    let routine = |rng: &mut StdRng, split: Split, i: &str, progress: Option<usize>| -> Task {
+        let s = if split == Split::Seen { start(rng, &seen, progress, &[]) } else { start(rng, &[], None, &[]) };
+        Task { split, start: s, goal: vec![fact(format!("in({i},pot)"))] }
+    };
+    // The routine from the pantry, on each seen ingredient twice; then a few from part way.
+    let mut demos: Vec<Task> =
+        seen.iter().cycle().take(4).map(|i| routine(&mut rng, Split::Seen, i, Some(0))).collect();
+    demos.extend(seen.iter().cycle().take(4).map(|i| routine(&mut rng, Split::Seen, i, None)));
+    // Each dish twice, from a pot that already holds its ingredients and the stove off.
+    for _ in 0..2 {
+        for (dish, needs) in dishes {
+            let mut s = start(&mut rng, &[], None, needs);
+            s.remove("on(stove)");
+            demos.push(Task { split: Split::Seen, start: s, goal: vec![fact(format!("cooked({dish})"))] });
+        }
+    }
+    let mut tasks: Vec<Task> =
+        (0..12).map(|k| routine(&mut rng, Split::Seen, seen[k % 2], if k < 6 { Some(0) } else { None })).collect();
+    for k in 0..12 {
+        let (dish, _) = dishes[k % dishes.len()];
+        let s = start(&mut rng, &[], None, &[]);
+        tasks.push(Task { split: Split::Routine, start: s, goal: vec![fact(format!("cooked({dish})"))] });
+    }
+    tasks.extend(unseen.iter().cycle().take(8).map(|i| routine(&mut rng, Split::UnseenObjects, i, None)));
+    Domain { name: "kitchen", actions, statics: State::new(), fluents, demos, tasks, ..Domain::default() }
 }
