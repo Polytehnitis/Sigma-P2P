@@ -144,6 +144,12 @@ impl Engine {
         self.engine.answer_text(question)
     }
 
+    /// Talks to Sigma: a statement, a question, small talk or a follow-up, in a conversation
+    /// that remembers what was said (see `sigma_core::conversation`). Returns Sigma's reply.
+    fn converse(&mut self, text: &str) -> String {
+        self.engine.converse(text).text
+    }
+
     /// A console command (see `help`).
     fn command(&mut self, line: &str) -> String {
         self.console.execute(&mut self.engine, line)

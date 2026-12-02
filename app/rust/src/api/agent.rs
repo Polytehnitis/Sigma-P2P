@@ -5,9 +5,9 @@ use anyhow::{anyhow, Context, Result};
 use sigma_backup::BackupPlan;
 use sigma_core::substate::offered_to_peers;
 use sigma_core::{
-    code, commonsense, crypto, desktop, files, folders, language, routines, web, ActionManifest, ActionSpec,
-    ConfirmationGate, DesktopAction, Emotion as CoreEmotion, FactorStore, ImpasseKind, NodeIdentity, PredicateRole,
-    PredicateSchema, SigmaEngine, SkillPackage, QUARANTINE,
+    code, commonsense, conversation, crypto, desktop, files, folders, language, routines, web, ActionManifest,
+    ActionSpec, ConfirmationGate, DesktopAction, Emotion as CoreEmotion, FactorStore, ImpasseKind, NodeIdentity,
+    PredicateRole, PredicateSchema, SigmaEngine, SkillPackage, QUARANTINE,
 };
 use sigma_desktop::{ActionReport, DesktopControl, OpenMethod, Outcome, StopSwitch};
 use sigma_net::{EndpointId, SkillMeshNode};
@@ -252,6 +252,8 @@ pub fn init_agent(storage_dir: String, swarm_passphrase: String, bootstrap_peers
     let _ = store.install_ontologies(&mut engine).map_err(err)?;
     // What the user told Sigma in plain English, here or on a paired device (sigma_core::told).
     let _ = engine.load_told(&store.load_told().map_err(err)?);
+    // What the user said in conversation (sigma_core::conversation).
+    let _ = engine.load_said(&store.load_said().map_err(err)?);
     // Sigma's first skill: back up the user's files to reach GoalBackup (see sigma_core::files).
     // Saved like a taught skill, so what it learns persists and follows the user's devices.
     if engine.export_skill(files::BACKUP_SKILL).is_none() {
@@ -1112,16 +1114,23 @@ pub fn answer_question(text: String) -> Result<Option<String>> {
     if let Some(query) = web::lookup_request(&text) {
         return Ok(Some(look_up(a, &text, &query)));
     }
-    let (answer, search) = {
-        let engine = a.engine.lock().unwrap();
-        (engine.answer_text(&text), engine.should_search_web(&text))
+    // In conversation: "where does she live?" is about whoever "she" was, "what about Bob?"
+    // asks the last question again, and what the user said answers first (see
+    // sigma_core::conversation).
+    let said = text.clone();
+    let (text, answer, search) = {
+        let mut engine = a.engine.lock().unwrap();
+        let text = engine.resolve_in_conversation(&text);
+        let answer = engine.answer_in_conversation(&text);
+        let search = engine.should_search_web(&text);
+        (text, answer, search)
     };
     // Sigma's own knowledge first; a factual question it cannot answer is looked up on the
     // web (no language model, no key), and what is found is learned.
-    if search && web::is_unknown(answer.as_deref()) {
-        return Ok(Some(look_up(a, &text, &text)));
-    }
-    Ok(answer)
+    let answer = if search && web::is_unknown(answer.as_deref()) { Some(look_up(a, &text, &text)) } else { answer };
+    // What is still unknown is said exactly ("I don't know where Mary went."), with what is
+    // known about it and a question about a word Sigma never met.
+    Ok(a.engine.lock().unwrap().finish_question(&said, &text, answer))
 }
 
 /// Looks `query` up on the web (DuckDuckGo's instant answers, then Wikipedia; see
@@ -1287,10 +1296,12 @@ pub fn tell_sigma(text: String) -> Result<Option<String>> {
     let forget = trimmed.get(..12).filter(|p| p.eq_ignore_ascii_case("forget that "));
     if forget.is_some() {
         let original = &trimmed[12..];
-        let stored = a.store.delete_told(original).map_err(err)? | a.store.delete_routine(original).map_err(err)?;
+        let stored = a.store.delete_told(original).map_err(err)?
+            | a.store.delete_routine(original).map_err(err)?
+            | a.store.delete_said(original).map_err(err)?;
         let known = {
             let mut engine = a.engine.lock().unwrap();
-            engine.forget_told(original) | engine.remove_routine(original)
+            engine.forget_told(original) | engine.remove_routine(original) | engine.forget_said(original)
         };
         return Ok(Some(if stored || known {
             "OK, I forgot that.".to_string()
@@ -1298,48 +1309,83 @@ pub fn tell_sigma(text: String) -> Result<Option<String>> {
             "You never told me that.".to_string()
         }));
     }
-    Ok(match tell_one(a, &text)? {
-        Told::Routine(reply) | Told::Fact(reply) => Some(reply),
-        Told::Not(why) => why,
+    // "When the NAS is mounted, back up my files": a routine over the agent's own predicates.
+    let routine = parse_routine(a, &text);
+    if let Ok(r) = routine {
+        return Ok(Some(keep_routine(a, r)?));
+    }
+    // Everything else is conversation (sigma_core::conversation): a fact or rule (told, for
+    // deduction), anything else the user says about the world or themselves, small talk, the
+    // answer to what Sigma asked, with pronouns resolved against what was said.
+    let r = a.engine.lock().unwrap().converse(&text);
+    for sentence in &r.replaced {
+        let _ = a.store.delete_said(sentence);
+    }
+    for sentence in &r.told {
+        if let Err(e) = a.store.save_told(sentence) {
+            a.engine.lock().unwrap().forget_told(sentence);
+            return Err(err(e));
+        }
+    }
+    for sentence in &r.said {
+        if let Err(e) = a.store.save_said(sentence) {
+            a.engine.lock().unwrap().forget_said(sentence);
+            return Err(err(e));
+        }
+    }
+    Ok(match r.act {
+        // Not understood: the caller may still offer "did you mean…?" readings. Said like a
+        // routine whose part is not known: say which.
+        conversation::Act::NotUnderstood if !r.text.ends_with('?') => {
+            routine.err().filter(|e| e.starts_with("I don't know"))
+        }
+        _ => Some(r.text),
     })
 }
 
-/// What telling one sentence did.
+/// What telling one sentence (from a file, or found on the web) did.
 enum Told {
-    Routine(String),
-    Fact(String),
-    /// Not a statement; the reason when it was said like a routine.
-    Not(Option<String>),
+    Routine,
+    Fact,
+    /// Not a statement.
+    Not,
+}
+
+/// "When the NAS is mounted, back up my files": a routine, if its parts are the agent's own
+/// predicates and goals (sigma_core::routines).
+fn parse_routine(a: &Agent, text: &str) -> std::result::Result<routines::Routine, String> {
+    let engine = a.engine.lock().unwrap();
+    let predicates: Vec<PredicateSchema> =
+        engine.variables().iter().map(|v| v.schema.clone()).filter(|p| !p.name.starts_with('@')).collect();
+    routines::parse_routine(text, &predicates, &a.phrases.lock().unwrap())
+}
+
+/// Keeps a routine; returns how Sigma acknowledges it.
+fn keep_routine(a: &Agent, r: routines::Routine) -> Result<String> {
+    a.store.save_routine(&r.sentence).map_err(err)?;
+    let reply = routines::describe(&r);
+    a.engine.lock().unwrap().add_routine(r).map_err(err)?;
+    Ok(reply)
 }
 
 fn tell_one(a: &Agent, text: &str) -> Result<Told> {
-    // "When the NAS is mounted, back up my files": a routine, if its parts are the agent's
-    // own predicates and goals (sigma_core::routines); otherwise maybe a rule to remember.
-    let routine = {
-        let engine = a.engine.lock().unwrap();
-        let predicates: Vec<PredicateSchema> =
-            engine.variables().iter().map(|v| v.schema.clone()).filter(|p| !p.name.starts_with('@')).collect();
-        routines::parse_routine(text, &predicates, &a.phrases.lock().unwrap())
-    };
-    if let Ok(r) = routine {
-        a.store.save_routine(&r.sentence).map_err(err)?;
-        let reply = routines::describe(&r);
-        a.engine.lock().unwrap().add_routine(r).map_err(err)?;
-        return Ok(Told::Routine(reply));
+    // A routine, if its parts are the agent's own predicates and goals; otherwise maybe a
+    // rule to remember.
+    if let Ok(r) = parse_routine(a, text) {
+        keep_routine(a, r)?;
+        return Ok(Told::Routine);
     }
     let mut engine = a.engine.lock().unwrap();
-    let reply = match engine.tell(text) {
-        Ok(reply) => reply,
-        // Said like a routine, but a part of it is not understood: say which.
-        Err(_) => return Ok(Told::Not(routine.err().filter(|e| e.starts_with("I don't know")))),
-    };
+    if engine.tell(text).is_err() {
+        return Ok(Told::Not);
+    }
     let sentence = engine.told().entries().last().map(|e| e.sentence.clone()).unwrap_or_default();
     drop(engine);
     if let Err(e) = a.store.save_told(&sentence) {
         a.engine.lock().unwrap().forget_told(&sentence);
         return Err(err(e));
     }
-    Ok(Told::Fact(reply))
+    Ok(Told::Fact)
 }
 
 /// What reading a text file of sentences did.
@@ -1360,9 +1406,9 @@ pub fn tell_file(contents: Vec<u8>) -> Result<TellFileReport> {
     let mut report = TellFileReport { told: 0, routines: 0, failed: Vec::new() };
     for sentence in sigma_core::told::split_sentences(&text) {
         match tell_one(a, &sentence)? {
-            Told::Routine(_) => report.routines += 1,
-            Told::Fact(_) => report.told += 1,
-            Told::Not(_) => report.failed.push(sentence),
+            Told::Routine => report.routines += 1,
+            Told::Fact => report.told += 1,
+            Told::Not => report.failed.push(sentence),
         }
     }
     Ok(report)
@@ -1401,8 +1447,11 @@ pub fn told_sentences() -> Result<Vec<String>> {
 /// Forgets a told sentence, on all of the user's paired devices. False if it was not told.
 pub fn forget_told(sentence: String) -> Result<bool> {
     let a = agent()?;
-    let stored = a.store.delete_told(&sentence).map_err(err)?;
-    let known = a.engine.lock().unwrap().forget_told(&sentence);
+    let stored = a.store.delete_told(&sentence).map_err(err)? | a.store.delete_said(&sentence).map_err(err)?;
+    let known = {
+        let mut engine = a.engine.lock().unwrap();
+        engine.forget_told(&sentence) | engine.forget_said(&sentence)
+    };
     Ok(stored || known)
 }
 

@@ -314,6 +314,23 @@ impl FactorStore {
         self.load_sentences(keys::TOLD, crate::told::MAX_SENTENCE, crate::told::MAX_TOLD)
     }
 
+    /// Keeps a statement the user said in conversation (see [`crate::conversation`]). It is a
+    /// register, so it reaches the user's paired devices and nowhere else.
+    pub fn save_said(&self, sentence: &str) -> StoreResult<()> {
+        self.save_sentence(&keys::said(sentence), sentence, crate::conversation::MAX_UTTERANCE)
+    }
+
+    /// Forgets a said statement, on all of the user's paired devices. Returns whether it was
+    /// kept.
+    pub fn delete_said(&self, sentence: &str) -> StoreResult<bool> {
+        self.delete_sentence(&keys::said(sentence))
+    }
+
+    /// Every statement said in conversation, this device's and those synced, oldest first.
+    pub fn load_said(&self) -> StoreResult<Vec<String>> {
+        self.load_sentences(keys::SAID, crate::conversation::MAX_UTTERANCE, crate::conversation::MAX_SAID)
+    }
+
     /// Keeps a "when X, do Y" routine (see [`crate::routines`]), as its sentence. It is a
     /// register, so it reaches the user's paired devices and nowhere else.
     pub fn save_routine(&self, sentence: &str) -> StoreResult<()> {
@@ -550,6 +567,7 @@ impl FactorStore {
         let mut compiled = Vec::new();
         // A paired device told (or forgot) something: everything told is read again, in order.
         let mut told = false;
+        let mut said = false;
         let mut learned = false;
         let mut routines = false;
         for key in &report.changed {
@@ -584,6 +602,8 @@ impl FactorStore {
                 }
             } else if key.starts_with(keys::TOLD) {
                 told = true;
+            } else if key.starts_with(keys::SAID) {
+                said = true;
             } else if key.starts_with(keys::ROUTINE) {
                 routines = true;
             } else if key.starts_with(keys::LEARNED) {
@@ -623,6 +643,9 @@ impl FactorStore {
             let (episodic, semantic) = self.write(read_memories)?;
             engine.episodic.merge(&episodic);
             engine.semantic.merge(&semantic);
+        }
+        if said {
+            engine.load_said(&self.load_said()?);
         }
         if told {
             engine.load_told(&self.load_told()?);

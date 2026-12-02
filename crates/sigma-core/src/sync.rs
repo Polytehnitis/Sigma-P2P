@@ -166,6 +166,14 @@ pub mod keys {
         format!("{TOLD}{}", crate::language::normalize(sentence))
     }
 
+    /// A statement the user said in conversation (see [`crate::conversation`]), by its
+    /// normalized text.
+    pub const SAID: &str = "said/";
+
+    pub fn said(sentence: &str) -> String {
+        format!("{SAID}{}", crate::language::normalize(sentence))
+    }
+
     /// An answer Sigma looked up on the web (see [`crate::web`]), by its question's key.
     pub const LEARNED: &str = "learned/";
 
