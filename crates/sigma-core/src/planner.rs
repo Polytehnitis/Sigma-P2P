@@ -678,6 +678,50 @@ pub(crate) struct ActivePlan {
     taken: Vec<Taken>,
     /// Made assuming something out of view: planned again every cycle, as Sigma sees more.
     assuming: bool,
+    /// For each step, whether it is taken toward `goal` itself rather than toward another goal
+    /// the plan reaches meanwhile (see [`serving`]). Only those steps are learned from as ways
+    /// to reach `goal`.
+    serves: Vec<bool>,
+}
+
+/// Which steps of `plan` lead to `goal`: going back from the end, a step leads there when it
+/// brings about the goal, or something a later step leading there needs, or what makes a
+/// process or law bring one of those about (the kettle switched on, for tea). A plan made
+/// for several goals at once interleaves steps toward each (the toaster switched on while the
+/// kettle heats); the others lead elsewhere. Every step leads there when it is not known what
+/// some fact needs.
+pub fn serving(plan: &Plan, goal: &Fact, dynamics: &Dynamics) -> Vec<bool> {
+    let all = vec![true; plan.steps.len()];
+    let mut needed: BTreeSet<Fact> = BTreeSet::new();
+    let add = |f: Fact, needed: &mut BTreeSet<Fact>| -> bool {
+        let mut todo = vec![f];
+        while let Some(f) = todo.pop() {
+            if !needed.insert(f.clone()) {
+                continue;
+            }
+            match dynamics.causes(&f) {
+                Some(more) => todo.extend(more),
+                None => return false,
+            }
+        }
+        true
+    };
+    if !add(goal.clone(), &mut needed) {
+        return all;
+    }
+    let mut serves = vec![false; plan.steps.len()];
+    for (i, step) in plan.steps.iter().enumerate().rev() {
+        if !step.effects.iter().any(|f| needed.contains(f)) {
+            continue;
+        }
+        serves[i] = true;
+        for f in &step.preconditions {
+            if !add(f.clone(), &mut needed) {
+                return all;
+            }
+        }
+    }
+    serves
 }
 
 impl SigmaEngine {
@@ -1099,10 +1143,19 @@ impl SigmaEngine {
                 return None;
             }
             let refs: Vec<&ActionSchema> = schemas.iter().collect();
-            let goal = [(name, 1)];
-            let known =
-                plan_in(&refs, &state, &goal, &BTreeSet::new(), &dynamics, |s, at| self.step_allowed(&s.action, at))
-                    .filter(|p| !p.steps.is_empty());
+            let goal = [(name.clone(), 1)];
+            let plan = |state: &State, goal: &[Fact]| {
+                plan_in(&refs, state, goal, &BTreeSet::new(), &dynamics, |s, at| self.step_allowed(&s.action, at))
+                    .filter(|p| !p.steps.is_empty())
+            };
+            // The other goals Sigma was given are planned for too, so that steps toward them
+            // are taken while this one waits on something (the toaster put on while the kettle
+            // heats); when no plan reaches them all within bounds, this goal alone.
+            let mut joint_state = state.clone();
+            let joint = self.joint_goal(top, &mut joint_state);
+            let together = (joint.len() > 1).then(|| plan(&joint_state, &joint)).flatten();
+            let interleaved = together.is_some();
+            let known = together.or_else(|| plan(&state, &goal));
             let assuming = known.is_none();
             let found = known.or_else(|| {
                 // Nothing known leads there: perhaps something out of view does, so plan to go
@@ -1129,7 +1182,9 @@ impl SigmaEngine {
                 Some(p) if p.goal == top => p.taken,
                 _ => Vec::new(),
             };
-            self.plan = Some(ActivePlan { goal: top, plan: found?, next: 0, taken, assuming });
+            let found = found?;
+            let serves = if interleaved { serving(&found, &goal[0], &dynamics) } else { vec![true; found.steps.len()] };
+            self.plan = Some(ActivePlan { goal: top, plan: found, next: 0, taken, assuming, serves });
         }
         let p = self.plan.as_ref().expect("a plan");
         let step = p.plan.steps[p.next].clone();
@@ -1151,8 +1206,9 @@ impl SigmaEngine {
         }
         let root = self.goal_stack.first().and_then(|g| self.index.get(g)).copied().unwrap_or(top);
         let p = self.plan.as_mut().expect("a plan");
-        // Letting time pass is no rule to learn: it is what the plan needed then.
-        if step.action != crate::world::WAIT {
+        // Letting time pass is no rule to learn: it is what the plan needed then. Nor is a
+        // step toward another goal a way to reach this one.
+        if step.action != crate::world::WAIT && p.serves.get(p.next).copied().unwrap_or(true) {
             p.taken.push(Taken { root, conditions, action });
         }
         p.next += 1;
@@ -1221,6 +1277,32 @@ impl SigmaEngine {
         let tried = (n.schema.name.clone(), about(&n.schema.name));
         self.explored.insert(tried);
         Some(v)
+    }
+
+    /// The facts a plan for `top` reaches: `top`, and, when `top` is one of the goals Sigma was
+    /// given (not a subgoal of one, nor the goal of an operator under way), every other such
+    /// goal still open, nearest the top of the stack first. Each is taken out of `state` when
+    /// it is only believed to hold, as `top` is.
+    fn joint_goal(&self, top: usize, state: &mut State) -> Vec<Fact> {
+        let mut goal = vec![(self.vars[top].schema.name.clone(), 1)];
+        let given = |v: usize| {
+            let name = &self.vars[v].schema.name;
+            self.vars[v].schema.role != PredicateRole::Subgoal && !self.operator_stack.iter().any(|f| f.goal == *name)
+        };
+        if !given(top) {
+            return goal;
+        }
+        for g in self.goal_stack.iter().rev() {
+            let Some(&v) = self.index.get(g) else { continue };
+            if v == top || !given(v) || self.satisfied(v) {
+                continue;
+            }
+            if self.vars[v].evidence.is_none() {
+                state.remove(g);
+            }
+            goal.push((g.clone(), 1));
+        }
+        goal
     }
 
     /// Planning for `top`: sets the plan of another goal aside while that goal is still

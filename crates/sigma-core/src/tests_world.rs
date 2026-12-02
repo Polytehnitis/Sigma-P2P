@@ -255,3 +255,63 @@ fn the_host_can_declare_laws() {
     w.on = false;
     assert!(w.dynamics().is_empty());
 }
+
+/// Tea and toast: the kettle, and the toaster, which toasts what is in it two steps after it
+/// is switched on.
+fn breakfast_schemas() -> Vec<ActionSchema> {
+    vec![
+        ActionSchema::new("fill(kettle)", &[], &[("full(kettle)", 1)]),
+        ActionSchema::new("switch_on(kettle)", &[("full(kettle)", 1)], &[("on(kettle)", 1)]),
+        ActionSchema::new("add_teabag(cup)", &[], &[("teabag(cup)", 1)]),
+        ActionSchema::new("pour(kettle,cup)", &[("boiled(kettle)", 1), ("teabag(cup)", 1)], &[("tea(cup)", 1)]),
+        ActionSchema::new("load(bread)", &[], &[("in(bread,toaster)", 1)]),
+        ActionSchema::new("switch_on(toaster)", &[], &[("on(toaster)", 1)]),
+        ActionSchema::new("butter(bread)", &[("toasted(bread)", 1)], &[("buttered(bread)", 1)]),
+        ActionSchema::new(WAIT, &[], &[]),
+    ]
+}
+
+fn breakfast_dynamics() -> Dynamics {
+    let f = |a: &str| (a.to_string(), 1);
+    let mut d = kettle();
+    d.processes.push(Process {
+        conditions: vec![f("in(?1,toaster)"), f("on(toaster)")],
+        effect: f("toasted(?1)"),
+        duration: 2,
+    });
+    d
+}
+
+#[test]
+fn what_brings_a_fact_about_without_an_action() {
+    let d = breakfast_dynamics();
+    let f = |a: &str| (a.to_string(), 1);
+    assert_eq!(d.causes(&f("boiled(kettle)")), Some(vec![f("on(kettle)"), f("full(kettle)")]));
+    assert_eq!(d.causes(&f("toasted(bagel)")), Some(vec![f("in(bagel,toaster)"), f("on(toaster)")]));
+    assert_eq!(d.causes(&f("tea(cup)")), Some(Vec::new()));
+    // A law that chains through something its head does not name: what it needs is unknown.
+    let laws = Dynamics { laws: world::parse_laws("within(?x,?r) :- inside(?x,?c), within(?c,?r)."), ..d };
+    assert_eq!(laws.causes(&f("within(ring,hall)")), None);
+}
+
+#[test]
+fn two_goals_are_reached_together_while_each_waits() {
+    let d = breakfast_dynamics();
+    let schemas = breakfast_schemas();
+    let refs: Vec<&ActionSchema> = schemas.iter().collect();
+    let plan = |goal: &[&str]| {
+        let goal: Vec<(String, usize)> = goal.iter().map(|g| (g.to_string(), 1)).collect();
+        plan_in(&refs, &State::new(), &goal, &BTreeSet::new(), &d, |_, _| true).expect("a plan")
+    };
+    let tea = plan(&["tea(cup)"]);
+    let toast = plan(&["buttered(bread)"]);
+    let both = plan(&["buttered(bread)", "tea(cup)"]);
+    // The toast is made while the kettle heats: fewer steps than one after the other.
+    assert!(both.steps.len() < tea.steps.len() + toast.steps.len(), "{:?}", both.actions());
+    // Which steps lead to the toast, and which to the tea.
+    let serves = crate::planner::serving(&both, &("buttered(bread)".to_string(), 1), &d);
+    for (step, toward) in both.steps.iter().zip(&serves) {
+        let for_toast = ["load(bread)", "switch_on(toaster)", "butter(bread)"].contains(&step.action.as_str());
+        assert_eq!(*toward, for_toast, "{} in {:?}", step.action, both.actions());
+    }
+}
