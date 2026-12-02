@@ -190,6 +190,8 @@ impl FactorStore {
             // And the skills learned from solved plans (see [`crate::hierarchy`]).
             let hierarchy = postcard::to_allocvec(engine.learned_skills())?;
             tx.open_table(MEMORIES)?.insert("hierarchy", hierarchy.as_slice())?;
+            // And the actions building blocks are found on (see [`crate::blocks`]).
+            tx.open_table(MEMORIES)?.insert("trace", postcard::to_allocvec(engine.action_trace())?.as_slice())?;
             // And explanation patterns and learned precursors (see [`crate::autonomy`]).
             tx.open_table(MEMORIES)?.insert("autonomy", postcard::to_allocvec(&engine.autonomy)?.as_slice())?;
             for action in engine.models.actions() {
@@ -661,6 +663,9 @@ impl FactorStore {
             engine.schemas = crate::planner::ActionSchemas::decode(g.value());
         }
         let hierarchy = memories.get("hierarchy")?.map(|g| crate::hierarchy::SkillHierarchy::decode(g.value()));
+        if let Some(g) = memories.get("trace")? {
+            engine.load_action_trace(crate::blocks::ActionTrace::decode(g.value()));
+        }
         if let Some(g) = memories.get("autonomy")? {
             engine.autonomy = crate::autonomy::Autonomy::decode(g.value());
         }
