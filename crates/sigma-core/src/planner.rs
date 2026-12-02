@@ -189,6 +189,38 @@ pub struct ActionSchemas {
     /// needs (see [`ActionSchemas::near_miss`]).
     #[serde(skip)]
     suspects: EffectCounts,
+    /// What stops an action from working, learned from the times it should have and did not
+    /// (see [`ActionSchemas::blocked`]). On this device only.
+    #[serde(skip)]
+    blockers: Blockers,
+}
+
+/// Facts that stop actions of a kind from working (a pop-up in front stops every
+/// `desktop.open`), by action name without arguments.
+#[derive(Clone, Debug, Default)]
+struct Blockers {
+    /// The facts that held at some time an action of the kind worked.
+    worked: BTreeMap<String, BTreeSet<String>>,
+    /// The facts that held every time one failed though all it needs held, and never when one
+    /// worked, and how many such failures there were.
+    suspects: BTreeMap<String, (u32, BTreeSet<String>)>,
+}
+
+impl PartialEq for Blockers {
+    // Bookkeeping, as the effect counts are.
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// Failures with the same suspects before they are taken to stop actions of a kind.
+pub const BLOCKED_FAILURES: u32 = 2;
+/// Facts remembered per kind of action as having held when one worked, at most.
+const MAX_WORKED_FACTS: usize = 1024;
+
+/// An action's name without its arguments (`desktop.open` for `desktop.open(notepad)`).
+fn kind_of(action: &str) -> &str {
+    crate::lifted::split_call(action).map_or(action, |c| c.0)
 }
 
 /// How often each effect of a learned schema followed: (times it worked, count by effect).
@@ -248,6 +280,62 @@ impl ActionSchemas {
         let Some(s) = self.schemas.get(action) else { return Vec::new() };
         let Some((_, facts)) = self.supported.0.get(action) else { return Vec::new() };
         facts.keys().filter(|f| s.preconditions.contains(f)).cloned().collect()
+    }
+
+    /// Learns from `action` having worked in `before`: nothing that held then stops actions of
+    /// its kind.
+    pub fn worked(&mut self, action: &str, before: &State) {
+        let kind = kind_of(action).to_string();
+        let worked = self.blockers.worked.entry(kind.clone()).or_default();
+        for atom in before.keys() {
+            if worked.len() < MAX_WORKED_FACTS {
+                worked.insert(atom.clone());
+            }
+        }
+        if let Some((_, suspects)) = self.blockers.suspects.get_mut(&kind) {
+            suspects.retain(|a| !before.contains_key(a));
+        }
+    }
+
+    /// Learns from `action` having done nothing in `before`, though everything its schema says
+    /// it needs held: something that held then, and never when an action of its kind worked,
+    /// stops it (a pop-up in front). The suspects are the facts every such failure had; the
+    /// next failure narrows them, the next success clears the ones it had.
+    pub fn blocked(&mut self, action: &str, before: &State) {
+        let kind = kind_of(action).to_string();
+        let worked = self.blockers.worked.get(&kind);
+        let now: BTreeSet<String> = before.keys().filter(|a| worked.is_none_or(|w| !w.contains(*a))).cloned().collect();
+        if now.is_empty() {
+            return;
+        }
+        let (failures, suspects) = self.blockers.suspects.entry(kind).or_default();
+        let narrowed: BTreeSet<String> = suspects.intersection(&now).cloned().collect();
+        if narrowed.is_empty() {
+            *failures = 1;
+            *suspects = now;
+        } else {
+            *failures += 1;
+            *suspects = narrowed;
+        }
+    }
+
+    /// What held in `before` that never held when an action of `action`'s kind worked (nothing
+    /// before one has worked).
+    pub fn unusual(&self, action: &str, before: &State) -> Vec<String> {
+        let Some(worked) = self.blockers.worked.get(kind_of(action)) else { return Vec::new() };
+        before.keys().filter(|a| !worked.contains(*a)).cloned().collect()
+    }
+
+    /// What stops actions like `action`, as a fact that has to not hold first: one of the
+    /// suspects (see [`Self::blocked`]) that an action can undo (`achievable`), so a plan can
+    /// clear the way (dismiss the pop-up) before it. A failure can be bad luck, so only once
+    /// the suspects have been there at [`BLOCKED_FAILURES`] failures.
+    pub fn blocker(&self, action: &str, achievable: impl Fn(&Fact) -> bool) -> Option<Fact> {
+        let (failures, suspects) = self.blockers.suspects.get(kind_of(action))?;
+        if *failures < BLOCKED_FAILURES {
+            return None;
+        }
+        suspects.iter().map(|a| (a.clone(), 0)).find(|f| achievable(f))
     }
 
     /// Learns from a near miss: what `action`'s schema generalizes to failed in a case that
@@ -715,8 +803,14 @@ impl SigmaEngine {
             .collect()
     }
 
+    /// Whether an atom is part of the states plans go through. A percept that lasts one cycle
+    /// (not persistent: "the screen just changed") is about a moment, not a state an action
+    /// leaves the world in, so it is neither needed by an action nor brought about by one.
     fn plannable(&self, name: &str, role: PredicateRole) -> bool {
-        role != PredicateRole::Action && !graph_memory::internal(name) && !self.is_knowledge(name)
+        role != PredicateRole::Action
+            && !graph_memory::internal(name)
+            && !self.is_knowledge(name)
+            && self.predicate_options(name).persistent
     }
 
     /// Learns `action`'s schema from what changed since `before` (a planning state).
@@ -735,9 +829,18 @@ impl SigmaEngine {
     /// Learns `action`'s schema from what changed since `before` (a [`SigmaEngine::snapshot`]
     /// taken just before it). Only atoms observed both before and after count: one that came
     /// into view or went out of it did not change because of the action, and one observed
-    /// neither time holds what Sigma believes of it, or was told.
+    /// neither time holds what Sigma believes of it, or was told. A fact Sigma first came to
+    /// know of after `before` was taken (a window seen for the first time) did not hold before.
     pub fn learn_action(&mut self, action: &str, before: &[Option<usize>]) {
         let now = self.snapshot();
+        // A fact Sigma had never seen before the action, and sees now, was not there before it:
+        // a window that just opened is a new fact on the screen, one the action brought about.
+        let new_facts = self.vars.iter().zip(&now).skip(before.len()).map(|(n, x)| {
+            let new_fact = n.schema.role == PredicateRole::Context && n.schema.domain_size == 2 && x.is_some();
+            new_fact.then_some(0)
+        });
+        let before: Vec<Option<usize>> = before.iter().copied().chain(new_facts).collect();
+        let before = before.as_slice();
         let (b, a): (Vec<Option<usize>>, Vec<Option<usize>>) = before
             .iter()
             .zip(&now)
@@ -755,6 +858,7 @@ impl SigmaEngine {
                 after.insert(n.schema.name.clone(), x);
             }
         }
+        self.learn_blockers(action, &before, &after);
         self.learn_from_near_miss(action, &before, &after);
         let produced: BTreeSet<String> =
             self.produced.iter().filter_map(|&v| self.vars.get(v)).map(|n| n.schema.name.clone()).collect();
@@ -764,6 +868,21 @@ impl SigmaEngine {
             if b != a {
                 self.produced.insert(v);
             }
+        }
+    }
+
+    /// Learns what stops actions (see [`ActionSchemas::blocked`]): `action` worked when
+    /// something its schema says it does followed (anything at all, with no schema yet), and
+    /// failed when its schema said it would work and nothing it does followed.
+    fn learn_blockers(&mut self, action: &str, before: &State, after: &State) {
+        let schema = self.usable_schemas().into_iter().find(|s| s.action == action);
+        let happened = |f: &Fact| holds(after, f) && !holds(before, f);
+        match schema {
+            Some(s) if s.effects.iter().any(happened) => self.schemas.worked(action, before),
+            Some(s) if s.applicable(before) => self.schemas.blocked(action, before),
+            Some(_) => {}
+            None if before != after => self.schemas.worked(action, before),
+            None => {}
         }
     }
 
@@ -832,6 +951,19 @@ impl SigmaEngine {
         for (op, goal) in &self.decompositions {
             if usable(op) && !out.iter().any(|s| s.action == *op) {
                 out.push(ActionSchema::new(op, &[], &[(goal, 1)]));
+            }
+        }
+        // What stops an action has to be cleared first, when some action clears it.
+        let blockers: Vec<Option<Fact>> = out
+            .iter()
+            .map(|s| {
+                self.schemas.blocker(&s.action, |f| out.iter().any(|o| o.action != s.action && o.effects.contains(f)))
+            })
+            .collect();
+        for (s, b) in out.iter_mut().zip(blockers) {
+            if let Some(b) = b.filter(|b| !s.preconditions.iter().any(|p| p.0 == b.0)) {
+                s.preconditions.push(b);
+                s.preconditions.sort();
             }
         }
         out
@@ -905,6 +1037,9 @@ impl SigmaEngine {
         }
         let mut when = schema.preconditions.clone();
         when.extend(schema.effects.iter().map(|(atom, _)| (atom.clone(), before.get(atom).copied().unwrap_or(0))));
+        // What held that never did when an action of its kind worked (a pop-up in front) is
+        // part of what the failure was: without it, the action is worth trying again.
+        when.extend(self.schemas.unusual(action, before).into_iter().map(|a| (a, 1)));
         let goal = self.vars[goal].schema.name.clone();
         if let Some(c) = self.failures.record(&goal, action, when) {
             self.ruled_out.push(c);

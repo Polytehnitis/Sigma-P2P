@@ -47,6 +47,27 @@ pub const USER_MOVED_MOUSE: &str = "desktop.user_moved_mouse";
 pub const APP_PREFIX: &str = "desktop.app.";
 /// The predicates perception reports (the focused app's comes on top).
 pub const PERCEPTS: [&str; 2] = [SCREEN_CHANGED, USER_MOVED_MOUSE];
+/// Percepts about a moment rather than a lasting state ("the screen just changed"): hosts
+/// register them as lasting one cycle (not persistent), so no plan takes them for a state an
+/// action needs or leaves behind.
+pub const MOMENTARY: [&str; 2] = [SCREEN_CHANGED, USER_MOVED_MOUSE];
+/// `desktop.window(notepad)`: a window of the app is open. Screen facts name the app in
+/// parentheses, as actions name their arguments (`desktop.open(notepad)`), so what Sigma
+/// learns an action does to one app carries over to others (see `sigma_core::lifted`).
+pub const WINDOW: &str = "desktop.window";
+/// `desktop.front(notepad)`: the app's window is in front (it has the focus).
+pub const FRONT: &str = "desktop.front";
+/// `desktop.edited(notepad)`: the app's window shows unsaved changes (`*memo.txt - Notepad`).
+pub const EDITED: &str = "desktop.edited";
+/// `desktop.saved(notepad)`: the app's window shows a named document with no unsaved changes.
+pub const SAVED: &str = "desktop.saved";
+/// `desktop.shows(later)`: the front window offers a button by that name (a pop-up's "Later").
+pub const SHOWS: &str = "desktop.shows";
+/// Screen facts Sigma keeps track of, at most: the ones it saw before and no longer sees are
+/// reported as not holding, so it learns what an action ended as well as what it started.
+const MAX_SCREEN_FACTS: usize = 256;
+/// Buttons of the front window reported, at most.
+const MAX_BUTTONS: usize = 16;
 
 /// Thumbnail size the screen is reduced to before it is compared.
 const THUMB_W: usize = 32;
@@ -61,8 +82,6 @@ pub const MIN_INTERVAL: Duration = Duration::from_millis(100);
 const MOVE_HISTORY: usize = 32;
 /// Characters typed between two checks of the stop switch.
 const TYPE_CHUNK: usize = 4;
-/// How long `desktop.open` waits for the system's search to open, and then to find the name.
-const OPEN_SEARCH_WAIT: Duration = Duration::from_millis(400);
 /// A look at the screen is reused for this long, unless Sigma acted since.
 const SCENE_FRESH: Duration = Duration::from_millis(1500);
 
@@ -162,6 +181,12 @@ pub trait Screen: Send {
     fn windows(&mut self) -> Result<Vec<WindowInfo>, String> {
         Err("I can't list the open windows here".into())
     }
+    /// Brings the window called `name` (title or app) to the front, so keys and text go to
+    /// it. Returns its title.
+    fn focus_window(&mut self, name: &str) -> Result<String, String> {
+        let _ = name;
+        Err("I can only bring a window to the front on Windows for now".into())
+    }
     /// Presses the thing on screen called `name` through the accessibility interface instead
     /// of the mouse (UI Automation's Invoke on Windows): another way when a click did nothing.
     /// Returns its name.
@@ -226,8 +251,12 @@ pub fn find_item<'a>(items: &'a [ScreenItem], name: &str) -> Option<&'a ScreenIt
     }
     let names: Vec<String> = items.iter().map(|i| clean(&i.name)).collect();
     let pick = |f: &dyn Fn(&str) -> bool| names.iter().position(|n| f(n)).map(|k| &items[k]);
+    // "dont_save" (a screen fact's argument) is "Don't Save": only letters and digits compared.
+    let letters = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    let want_letters = letters(&want);
     pick(&|n| n == want)
         .or_else(|| pick(&|n| n.strip_suffix(".lnk").or(n.strip_suffix(".exe")) == Some(want.as_str())))
+        .or_else(|| if want_letters.is_empty() { None } else { pick(&|n| letters(n) == want_letters) })
         .or_else(|| pick(&|n| n.starts_with(&want)))
         .or_else(|| if want.chars().count() >= 3 { pick(&|n| n.contains(&want)) } else { None })
 }
@@ -284,6 +313,8 @@ pub struct DesktopControl {
     timing: CheckTiming,
     /// How each name was last opened successfully (lowercase name), tried first next time.
     open_methods: std::collections::BTreeMap<String, OpenMethod>,
+    /// Every screen fact seen since perception was turned on (see [`screen_facts`]).
+    known_facts: std::collections::BTreeSet<String>,
 }
 
 impl DesktopControl {
@@ -304,6 +335,7 @@ impl DesktopControl {
             seen: None,
             timing: CheckTiming::default(),
             open_methods: Default::default(),
+            known_facts: Default::default(),
         }
     }
 
@@ -376,6 +408,7 @@ impl DesktopControl {
         if !on {
             self.thumbnail = None;
             self.app = None;
+            self.known_facts.clear();
         }
     }
 
@@ -607,6 +640,14 @@ impl DesktopControl {
                 Ok(())
             }
             DesktopAction::Close(name) => self.screen.close_window(name.as_deref()).map(|_| ()),
+            DesktopAction::TypeIn { app, text } => {
+                self.screen.focus_window(app)?;
+                self.run(&DesktopAction::TypeText(text.clone()), here, bounds)
+            }
+            DesktopAction::KeyIn { app, keys } => {
+                self.screen.focus_window(app)?;
+                self.run(&DesktopAction::KeyChord(keys.clone()), here, bounds)
+            }
             DesktopAction::Wait(ms) => {
                 // In slices, so Stop still works while Sigma waits.
                 let until = Instant::now() + Duration::from_millis(u64::from(*ms));
@@ -656,12 +697,12 @@ impl DesktopControl {
         } else {
             input.key(Key::Meta, Press::Click)?;
         }
-        std::thread::sleep(OPEN_SEARCH_WAIT);
+        std::thread::sleep(self.timing.search);
         if !self.control.is_on() {
             return Err("stopped while opening".into());
         }
         self.input.text(name)?;
-        std::thread::sleep(OPEN_SEARCH_WAIT);
+        std::thread::sleep(self.timing.search);
         if !self.control.is_on() {
             return Err("stopped while opening".into());
         }
@@ -697,8 +738,91 @@ impl DesktopControl {
             evidence.push((a.clone(), 1));
         }
         self.app = app;
+        // What is on the screen: which apps have windows, which is in front, unsaved changes,
+        // the front window's buttons. A platform that can't list windows gives none of these.
+        if let Ok(windows) = self.screen.windows() {
+            let items = self.screen.items().unwrap_or_default();
+            let now = screen_facts(&windows, &items);
+            for fact in &now {
+                if self.known_facts.len() < MAX_SCREEN_FACTS {
+                    self.known_facts.insert(fact.clone());
+                }
+            }
+            evidence.extend(self.known_facts.iter().map(|f| (f.clone(), usize::from(now.contains(f)))));
+        }
         Ok(Observation { evidence, changed, focused_app: self.focused_app(), width: frame.width, height: frame.height })
     }
+}
+
+/// `name` as a screen fact's argument: lowercase letters and digits, anything else one `_`,
+/// at most 32 characters ("Don't Save" is `don_t_save`). Empty when nothing is left.
+pub fn fact_arg(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.trim().trim_end_matches(".exe").trim_end_matches(".EXE").chars().flat_map(char::to_lowercase) {
+        if c.is_alphanumeric() {
+            out.push(c);
+        } else if !out.is_empty() && !out.ends_with('_') {
+            out.push('_');
+        }
+        if out.chars().count() >= 32 {
+            break;
+        }
+    }
+    out.trim_end_matches('_').to_string()
+}
+
+/// The app a window belongs to, as people name it: the last part of a title such as
+/// `memo.txt - Notepad`, else the platform's name for the app.
+pub fn window_app(w: &WindowInfo) -> String {
+    let named = w.title.rsplit_once(" - ").map(|(_, app)| app.trim()).filter(|a| !a.is_empty());
+    fact_arg(named.unwrap_or(&w.app))
+}
+
+/// Whether a window's title marks unsaved changes: `*memo.txt - Notepad`, `memo.txt* - Paint`,
+/// `● memo.txt - Code`, `memo.txt (modified)`.
+fn marks_unsaved(title: &str) -> bool {
+    let t = title.trim();
+    let document = t.rsplit_once(" - ").map_or(t, |(d, _)| d).trim();
+    t.starts_with('*') || t.starts_with('●') || document.ends_with('*') || t.to_lowercase().contains("(modified)")
+}
+
+/// Whether a window's title names a document of its own (`memo.txt - Notepad`, not
+/// `Untitled - Notepad` or a bare `Calculator`).
+fn names_document(title: &str) -> bool {
+    let Some((document, _)) = title.rsplit_once(" - ") else { return false };
+    let d = document.trim().trim_start_matches(['*', '●']).trim().to_lowercase();
+    !d.is_empty() && !d.starts_with("untitled") && !d.starts_with("new ") && d != "new"
+}
+
+/// The screen facts that `windows` (front first) and the front window's `items` show:
+/// [`WINDOW`], [`FRONT`], [`EDITED`], [`SAVED`] and [`SHOWS`], each about one app or button.
+pub fn screen_facts(windows: &[WindowInfo], items: &[ScreenItem]) -> std::collections::BTreeSet<String> {
+    let mut facts = std::collections::BTreeSet::new();
+    let fact = |p: &str, arg: &str| format!("{p}({arg})");
+    let mut edited = std::collections::BTreeSet::new();
+    for (k, w) in windows.iter().enumerate() {
+        let app = window_app(w);
+        if app.is_empty() {
+            continue;
+        }
+        facts.insert(fact(WINDOW, &app));
+        if k == 0 {
+            facts.insert(fact(FRONT, &app));
+        }
+        if marks_unsaved(&w.title) {
+            edited.insert(app.clone());
+            facts.insert(fact(EDITED, &app));
+        } else if names_document(&w.title) {
+            facts.insert(fact(SAVED, &app));
+        }
+    }
+    // One unsaved window of an app is enough for it not to be saved.
+    facts.retain(|f| !edited.iter().any(|a| *f == fact(SAVED, a)));
+    let buttons = items.iter().filter(|i| i.kind == "button").map(|i| fact_arg(&i.name)).filter(|b| !b.is_empty());
+    for b in buttons.take(MAX_BUTTONS) {
+        facts.insert(fact(SHOWS, &b));
+    }
+    facts
 }
 
 fn points(action: &DesktopAction) -> Vec<(i32, i32)> {

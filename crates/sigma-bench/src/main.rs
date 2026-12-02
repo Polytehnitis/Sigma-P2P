@@ -1,7 +1,7 @@
 //! Runs the benchmark and prints each domain's report, the first worlds' and the harder ones'.
 //! `--failures` also lists the tasks Sigma did not solve; `--ground-only` plans with each
 //! action's own schema only, without general action models, for comparison. Any other argument
-//! runs only the worlds whose names start with it (`one`, `office`).
+//! runs only the worlds whose names start with it (`one`, `office`, `screen`).
 
 fn main() {
     let failures = std::env::args().any(|a| a == "--failures");
@@ -19,6 +19,20 @@ fn main() {
                 println!("  not solved ({}): {:?} from {:?}", task.split.label(), task.goal, task.start);
             }
             println!();
+        }
+    }
+    // The desktop seen only through the screen, as Sigma saw it before screen facts, looking
+    // once per task, and looking after every action.
+    if only.is_empty() || only.iter().any(|o| "screen".starts_with(o.as_str())) {
+        for seeing in sigma_bench::screen::Seeing::ALL {
+            let report = sigma_bench::screen::run(seeing);
+            println!("{report}");
+            if failures {
+                for o in report.outcomes.iter().filter(|o| !o.solved) {
+                    println!("  not solved ({}): {:?}", o.split.label(), o.goal);
+                }
+                println!();
+            }
         }
     }
 }

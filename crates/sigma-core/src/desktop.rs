@@ -158,6 +158,19 @@ pub enum DesktopAction {
     TypeText(String),
     /// Presses the keys together (modifiers first) and releases them in reverse order.
     KeyChord(Vec<Key>),
+    /// Brings the window of `app` to the front, then types `text` into it: the text goes
+    /// where it is meant to, even if something else had the focus. Named after the app, so
+    /// what it does is learned about that app (and carries over to others, see
+    /// [`crate::lifted`]), not about whatever happened to be in front.
+    TypeIn {
+        app: String,
+        text: String,
+    },
+    /// Brings the window of `app` to the front, then presses the keys (`ctrl+s` in Notepad).
+    KeyIn {
+        app: String,
+        keys: Vec<Key>,
+    },
     /// Clicks `count` times on the thing on screen called `name` (a desktop icon, a folder
     /// in Explorer, a button), found by its name (see `sigma_desktop`'s screen reading).
     ClickOn {
@@ -217,6 +230,24 @@ impl DesktopAction {
             Ok(name.to_string())
         };
         let click_on = |button, count| Ok(DesktopAction::ClickOn { button, count, name: name(args)? });
+        let text = |args: Option<&str>| -> Result<DesktopAction, &'static str> {
+            let text = args.ok_or("type needs text")?;
+            let n = text.chars().count();
+            if n == 0 || n > MAX_TEXT {
+                return Err("text empty or too long");
+            }
+            if text.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+                return Err("text has control characters");
+            }
+            Ok(DesktopAction::TypeText(text.to_string()))
+        };
+        let chord = |chord: &str| -> Result<Vec<Key>, &'static str> {
+            let keys = chord.split('+').map(|k| Key::parse(k).ok_or("unknown key")).collect::<Result<Vec<_>, _>>()?;
+            if keys.is_empty() || keys.len() > MAX_CHORD {
+                return Err("too many keys");
+            }
+            Ok(keys)
+        };
         match verb {
             "move" => {
                 let (x, y) = point(args)?.ok_or("move needs x,y")?;
@@ -238,17 +269,7 @@ impl DesktopAction {
                 [_] => Err("scroll lines out of range"),
                 _ => Err("expected one line count"),
             },
-            "type" => {
-                let text = args.ok_or("type needs text")?;
-                let n = text.chars().count();
-                if n == 0 || n > MAX_TEXT {
-                    return Err("text empty or too long");
-                }
-                if text.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
-                    return Err("text has control characters");
-                }
-                Ok(DesktopAction::TypeText(text.to_string()))
-            }
+            "type" => text(args),
             "open" => Ok(DesktopAction::Open(name(args)?)),
             "wait" => match numbers(args.ok_or("wait needs milliseconds")?)?.as_slice() {
                 [ms] if *ms > 0 && *ms as u32 <= MAX_WAIT_MS => Ok(DesktopAction::Wait(*ms as u32)),
@@ -257,14 +278,17 @@ impl DesktopAction {
             },
             "close" if args.is_none() => Ok(DesktopAction::Close(None)),
             "close" => Ok(DesktopAction::Close(Some(name(args)?))),
-            "key" => {
-                let chord = args.ok_or("key needs a key")?;
-                let keys =
-                    chord.split('+').map(|k| Key::parse(k).ok_or("unknown key")).collect::<Result<Vec<_>, _>>()?;
-                if keys.is_empty() || keys.len() > MAX_CHORD {
-                    return Err("too many keys");
+            "key" => Ok(DesktopAction::KeyChord(chord(args.ok_or("key needs a key")?)?)),
+            "type_in" | "key_in" => {
+                let (app, rest) = args.and_then(|a| a.split_once(',')).ok_or("needs an app, then what to do in it")?;
+                let app = name(Some(app))?;
+                if verb == "key_in" {
+                    return Ok(DesktopAction::KeyIn { app, keys: chord(rest)? });
                 }
-                Ok(DesktopAction::KeyChord(keys))
+                match text(Some(rest))? {
+                    DesktopAction::TypeText(text) => Ok(DesktopAction::TypeIn { app, text }),
+                    _ => unreachable!("text gives typed text"),
+                }
             }
             _ => Err("unknown desktop action"),
         }
@@ -312,9 +336,9 @@ impl DesktopAction {
             DesktopAction::Scroll { dy } if *dy > 0 => format!("scroll down {dy} line(s)"),
             DesktopAction::Scroll { dy } => format!("scroll up {} line(s)", -dy),
             DesktopAction::TypeText(t) => format!("type \"{t}\""),
-            DesktopAction::KeyChord(keys) => {
-                format!("press {}", keys.iter().map(|k| k.name()).collect::<Vec<_>>().join("+"))
-            }
+            DesktopAction::KeyChord(keys) => format!("press {}", chord_name(keys)),
+            DesktopAction::TypeIn { app, text } => format!("type \"{text}\" in {app}"),
+            DesktopAction::KeyIn { app, keys } => format!("press {} in {app}", chord_name(keys)),
             DesktopAction::ClickOn { button, count, name } => {
                 let what = match (button, count) {
                     (MouseButton::Left, 2) => "double-click",
@@ -355,9 +379,9 @@ impl fmt::Display for DesktopAction {
             DesktopAction::Drag { from, to } => write!(f, "{PREFIX}drag({},{},{},{})", from.0, from.1, to.0, to.1),
             DesktopAction::Scroll { dy } => write!(f, "{PREFIX}scroll({dy})"),
             DesktopAction::TypeText(t) => write!(f, "{PREFIX}type({t})"),
-            DesktopAction::KeyChord(keys) => {
-                write!(f, "{PREFIX}key({})", keys.iter().map(|k| k.name()).collect::<Vec<_>>().join("+"))
-            }
+            DesktopAction::KeyChord(keys) => write!(f, "{PREFIX}key({})", chord_name(keys)),
+            DesktopAction::TypeIn { app, text } => write!(f, "{PREFIX}type_in({app},{text})"),
+            DesktopAction::KeyIn { app, keys } => write!(f, "{PREFIX}key_in({app},{})", chord_name(keys)),
             DesktopAction::ClickOn { button, count, name } => {
                 let verb = match (button, count) {
                     (MouseButton::Left, 2) => "double_click_on",
@@ -372,6 +396,11 @@ impl fmt::Display for DesktopAction {
             DesktopAction::Wait(ms) => write!(f, "{PREFIX}wait({ms})"),
         }
     }
+}
+
+/// `ctrl+s`: the keys' names joined by `+`.
+fn chord_name(keys: &[Key]) -> String {
+    keys.iter().map(|k| k.name()).collect::<Vec<_>>().join("+")
 }
 
 fn numbers(args: &str) -> Result<Vec<i32>, &'static str> {

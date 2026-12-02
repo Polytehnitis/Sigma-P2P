@@ -624,3 +624,60 @@ fn a_screen_that_cannot_be_captured_is_said_plainly() {
     assert!(m.ends_with("(The handle is invalid. (0x80070006))"), "{m}");
     assert_eq!(cannot_see("no monitor found"), "I can't see the screen right now (no monitor found)");
 }
+
+#[test]
+fn the_screen_as_facts() {
+    let windows = [
+        win(1, "*memo.txt - Notepad"),
+        win(2, "sketch.png - Paint"),
+        win(3, "Untitled - WordPad"),
+        WindowInfo { id: 4, title: "Calculator".into(), app: "CalculatorApp".into() },
+    ];
+    let button = |name: &str| ScreenItem { name: name.into(), kind: "button".into(), center: (0, 0), size: (0, 0) };
+    let item = ScreenItem { name: "Projects".into(), kind: "item".into(), center: (0, 0), size: (0, 0) };
+    let facts = screen_facts(&windows, &[button("Don't Save"), item]);
+    let want = [
+        "desktop.window(notepad)",
+        "desktop.front(notepad)",
+        "desktop.edited(notepad)",
+        "desktop.window(paint)",
+        "desktop.saved(paint)",
+        "desktop.window(wordpad)",
+        "desktop.window(calculatorapp)",
+        "desktop.shows(don_t_save)",
+    ];
+    assert_eq!(facts, want.iter().map(|s| s.to_string()).collect(), "untitled is not saved; items are not buttons");
+    assert_eq!(fact_arg("Restart now!"), "restart_now");
+    assert_eq!(fact_arg("notepad.exe"), "notepad");
+}
+
+#[test]
+fn a_fact_argument_finds_its_button() {
+    let items = vec![ScreenItem { name: "Don't Save".into(), kind: "button".into(), center: (5, 6), size: (0, 0) }];
+    assert_eq!(find_item(&items, "dont_save").map(|i| i.center), Some((5, 6)));
+    assert_eq!(find_item(&items, "don_t_save").map(|i| i.center), Some((5, 6)));
+}
+
+/// Perception reports screen facts, and a fact it saw before and no longer sees as not holding.
+#[test]
+fn perception_sees_windows_come_and_go() {
+    let (mut c, f) = control();
+    c.set_perception(true);
+    f.0.lock().unwrap().windows = vec![win(1, "memo.txt - Notepad")];
+    let first = c.observe().unwrap().unwrap().evidence;
+    assert!(first.contains(&("desktop.window(notepad)".into(), 1)));
+    f.0.lock().unwrap().windows.clear();
+    let then = c.observe().unwrap().unwrap().evidence;
+    assert!(then.contains(&("desktop.window(notepad)".into(), 0)), "{then:?}");
+}
+
+/// Keys meant for an app are not pressed when its window can't be brought to the front: they
+/// would go to whatever has the focus.
+#[test]
+fn keys_for_an_app_wait_for_its_window() {
+    let (mut c, f) = control();
+    c.set_control(true);
+    let report = c.perform_checked("desktop.key_in(notepad,ctrl+s)").unwrap();
+    assert_eq!(report.outcome, Outcome::Failed, "{report:?}");
+    assert!(!events(&f).iter().any(|e| e.contains("Ctrl") || e.contains("Char")), "{:?}", events(&f));
+}
