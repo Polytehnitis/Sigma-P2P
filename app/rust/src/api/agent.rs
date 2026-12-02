@@ -1343,9 +1343,8 @@ pub fn tell_sigma(text: String) -> Result<Option<String>> {
         }
     }
     Ok(match r.act {
-        // Not understood: the caller may still offer "did you mean…?" readings. Said like a
-        // routine whose part is not known: say which.
-        conversation::Act::NotUnderstood if !r.text.ends_with('?') => None,
+        // Not understood: the caller may still offer "did you mean…?" readings, unless Sigma asked about a word it never met ("What is a blork?").
+        conversation::Act::NotUnderstood if a.engine.lock().unwrap().conversation().pending().is_none() => None,
         _ => Some(r.text),
     })
 }
