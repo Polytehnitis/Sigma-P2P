@@ -184,6 +184,11 @@ pub struct ActionSchemas {
     /// case says it needs beyond its own arguments. On this device only.
     #[serde(skip)]
     supported: EffectCounts,
+    /// For a schema whose general form failed where its one case had worked: the facts that
+    /// case had and every failure since lacked, one of which is still missing from what it
+    /// needs (see [`ActionSchemas::near_miss`]).
+    #[serde(skip)]
+    suspects: EffectCounts,
 }
 
 /// How often each effect of a learned schema followed: (times it worked, count by effect).
@@ -228,6 +233,7 @@ impl ActionSchemas {
     pub fn remove(&mut self, action: &str) -> Option<ActionSchema> {
         self.counts.0.remove(action);
         self.supported.0.remove(action);
+        self.suspects.0.remove(action);
         self.schemas.remove(action)
     }
 
@@ -242,6 +248,26 @@ impl ActionSchemas {
         let Some(s) = self.schemas.get(action) else { return Vec::new() };
         let Some((_, facts)) = self.supported.0.get(action) else { return Vec::new() };
         facts.keys().filter(|f| s.preconditions.contains(f)).cloned().collect()
+    }
+
+    /// Learns from a near miss: what `action`'s schema generalizes to failed in a case that
+    /// lacked the facts `lacked` its one case had. One of them is needed after all. The
+    /// suspects are the facts every such failure lacked; one at a time is taken as needed,
+    /// first one `achievable` (so the next try can bring it about), and dropped from the
+    /// suspects. When the next try fails with it in place, the search goes on.
+    pub fn near_miss(&mut self, action: &str, lacked: Vec<Fact>, achievable: impl Fn(&Fact) -> bool) {
+        let Some(s) = self.schemas.get(action) else { return };
+        let lacked: BTreeSet<Fact> = lacked.into_iter().filter(|f| s.preconditions.contains(f)).collect();
+        let (_, suspects) = self.suspects.0.entry(action.to_string()).or_insert_with(|| (0, BTreeMap::new()));
+        if suspects.is_empty() {
+            suspects.extend(lacked.iter().map(|f| (f.clone(), 1)));
+        } else {
+            suspects.retain(|f, _| lacked.contains(f));
+        }
+        let pick = suspects.keys().find(|f| achievable(f)).or_else(|| suspects.keys().next()).cloned();
+        let Some(pick) = pick else { return };
+        suspects.remove(&pick);
+        self.supported.0.entry(action.to_string()).or_default().1.insert(pick, 1);
     }
 
     /// [`ActionSchemas::observe`], where the atoms of `produced` hold what earlier actions made
@@ -516,8 +542,8 @@ pub fn plan_assuming(
 
 /// Why `goal` cannot be reached from `state`: a fact some step toward it needs that no
 /// schema achieves, and the step's other needs. Regresses through the achievers that miss the
-/// fewest facts, as means-ends analysis does. `None` when the goal is reachable, or nothing
-/// is known to lead toward it at all.
+/// fewest facts, as means-ends analysis does. When nothing known leads toward the goal at
+/// all, the goal itself is blocked, with nothing else needed. `None` when it is reachable.
 fn blocked_fact(schemas: &[&ActionSchema], state: &State, goal: &Fact) -> Option<(Fact, Vec<Fact>)> {
     let cost = relaxed_costs(schemas, state);
     let reachable = |f: &Fact| holds(state, f) || cost.contains_key(f);
@@ -528,11 +554,15 @@ fn blocked_fact(schemas: &[&ActionSchema], state: &State, goal: &Fact) -> Option
         if reachable(&wanted) || !seen.insert(wanted.clone()) {
             return found;
         }
-        // The step toward `wanted` that misses the fewest facts.
-        let step = schemas
+        // The step toward `wanted` that misses the fewest facts. When no known action gives
+        // it at all, `wanted` itself is what is blocked.
+        let Some(step) = schemas
             .iter()
             .filter(|s| s.effects.contains(&wanted))
-            .min_by_key(|s| s.preconditions.iter().filter(|f| !reachable(f)).count())?;
+            .min_by_key(|s| s.preconditions.iter().filter(|f| !reachable(f)).count())
+        else {
+            return found.or_else(|| Some((wanted, Vec::new())));
+        };
         let missing: Vec<&Fact> = step.preconditions.iter().filter(|f| !reachable(f)).collect();
         let first = (*missing.first()?).clone();
         let context: Vec<Fact> = step.preconditions.iter().filter(|f| reachable(f)).cloned().collect();
@@ -543,6 +573,34 @@ fn blocked_fact(schemas: &[&ActionSchema], state: &State, goal: &Fact) -> Option
         wanted = first;
     }
     found
+}
+
+/// The first step toward the state where every fact about `action`'s arguments that known
+/// actions bring about and need holds (`saved(memo)` for `send(memo)`: saving gives it and
+/// printing needs it). `None` when that already holds, or cannot be reached.
+fn prepare_step(
+    schemas: &[&ActionSchema],
+    state: &State,
+    action: &str,
+    allowed: impl Fn(&ActionSchema, &State) -> bool,
+) -> Option<String> {
+    let (_, args) = crate::lifted::split_call(action)?;
+    let about =
+        |atom: &str| crate::lifted::split_call(atom).is_some_and(|(_, own)| own.iter().all(|a| args.contains(a)));
+    let needed: BTreeSet<&Fact> = schemas.iter().flat_map(|s| &s.preconditions).collect();
+    let mut goal: Vec<Fact> = schemas
+        .iter()
+        .flat_map(|s| &s.effects)
+        .filter(|f| f.1 == 1 && about(&f.0) && needed.contains(f) && !holds(state, f))
+        .cloned()
+        .collect();
+    goal.sort();
+    goal.dedup();
+    if goal.is_empty() {
+        return None;
+    }
+    let p = plan_where(schemas, state, &goal, allowed)?;
+    p.steps.first().map(|s| s.action.clone())
 }
 
 /// Whether the engine plans on a none impasse.
@@ -697,6 +755,7 @@ impl SigmaEngine {
                 after.insert(n.schema.name.clone(), x);
             }
         }
+        self.learn_from_near_miss(action, &before, &after);
         let produced: BTreeSet<String> =
             self.produced.iter().filter_map(|&v| self.vars.get(v)).map(|n| n.schema.name.clone()).collect();
         self.schemas.observe_after_actions(action, &before, &after, &produced);
@@ -705,6 +764,39 @@ impl SigmaEngine {
             if b != a {
                 self.produced.insert(v);
             }
+        }
+    }
+
+    /// Learning from a near miss, as Winston's arch learner does: `action` was expected to work
+    /// by a general schema learned from one case, yet did nothing. Something about fixed
+    /// objects that case had and this one lacks (the mail app was open then, by chance it
+    /// seemed) is needed after all (see [`ActionSchemas::near_miss`]).
+    fn learn_from_near_miss(&mut self, action: &str, before: &State, after: &State) {
+        let Some((name, args)) = crate::lifted::split_call(action) else { return };
+        let general = crate::lifted::generalize_with(self.schemas.iter(), |a| self.schemas.supported(a));
+        let mut missing: Vec<(String, Vec<Fact>)> = Vec::new();
+        for g in general.iter().filter(|g| g.name == name && g.arity == args.len()) {
+            let ([source], None) = (g.groundings.as_slice(), &g.kind) else { continue };
+            let Some(expected) = g.instantiate(action) else { continue };
+            let happened = expected.effects.iter().any(|f| holds(after, f) && !holds(before, f));
+            if happened || !expected.applicable(before) {
+                continue;
+            }
+            let Some((s, own)) = self.schemas.get(source).zip(crate::lifted::split_call(source).map(|c| c.1)) else {
+                continue;
+            };
+            let fixed =
+                |atom: &str| crate::lifted::split_call(atom).is_none_or(|(_, a)| !a.iter().any(|x| own.contains(x)));
+            let lacked = s.preconditions.iter().filter(|f| fixed(&f.0) && !holds(before, f)).cloned().collect();
+            missing.push((source.clone(), lacked));
+        }
+        if missing.is_empty() {
+            return;
+        }
+        let schemas = self.usable_schemas();
+        let achievable = |f: &Fact| schemas.iter().any(|s| s.effects.contains(f));
+        for (source, lacked) in missing {
+            self.schemas.near_miss(&source, lacked, achievable);
         }
     }
 
@@ -916,7 +1008,8 @@ impl SigmaEngine {
     /// step toward it is blocked by a fact no known action achieves (the door to the garage is
     /// not unlocked), so Sigma gets to where that step's other needs hold (the hall) and tries
     /// an action it has never taken that is about the same things (`unlock(hall,garage)`).
-    /// Each untried action is tried once in a given state; what it did is learned as any
+    /// Before trying it, Sigma brings those things as far along as known actions bring them
+    /// (see [`prepare_step`]). Each untried action is tried once in a given state; what it did is learned as any
     /// action is, and the next cycle plans with it. An action that needs the user's
     /// confirmation is never tried this way. `None` when there is nothing to try.
     pub(crate) fn explore_step(&mut self, top: usize) -> Option<usize> {
@@ -958,6 +1051,12 @@ impl SigmaEngine {
                 && !self.explored.contains(&(a.to_string(), about(a)))
         });
         let (v, n) = fresh?;
+        // First bring its arguments as far along as known actions can (the memo saved, as
+        // it is before it is printed): a new action on a thing most likely needs what other
+        // actions on it need.
+        if let Some(step) = prepare_step(&refs, &state, &n.schema.name, |s, at| self.step_allowed(&s.action, at)) {
+            return self.index.get(&step).copied();
+        }
         let tried = (n.schema.name.clone(), about(&n.schema.name));
         self.explored.insert(tried);
         Some(v)

@@ -19,10 +19,10 @@ const FLOORS: &[(&str, Split, f32)] = &[
     ("noisy office", Split::UnseenObjects, 1.0),
     ("noisy office", Split::Longer, 1.0),
     ("locked", Split::Seen, 1.0),
-    ("locked", Split::Untaught, 11.0 / 12.0),
-    ("office, 3 demos", Split::Seen, 7.0 / 12.0),
-    ("office, 3 demos", Split::UnseenObjects, 7.0 / 12.0),
-    ("office, 3 demos", Split::Longer, 0.0),
+    ("locked", Split::Untaught, 1.0),
+    ("office, 3 demos", Split::Seen, 1.0),
+    ("office, 3 demos", Split::UnseenObjects, 1.0),
+    ("office, 3 demos", Split::Longer, 1.0),
 ];
 
 fn domain(name: &str) -> Domain {
