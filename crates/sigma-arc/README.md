@@ -14,6 +14,9 @@ No language model, and nothing written for a particular game. See `src/agent.rs`
 * **Clicks are aimed at objects.** One click candidate per one-color region, at the cell nearest its center, ranked first by how salient it looks (small or middling, rare color) and then by what Sigma has learned.
 * **It learns what does anything.** For every kind of action (a key, or a click on an object of a given color and size), how often it changed something is counted across the whole game, so what level 1 taught (gray walls do nothing) holds in level 5.
 * **Losing.** An action that lost the game is not taken again from there. Two losses at the same step of a try mean the try has a fixed length (an energy bar): those actions are cleared, and Sigma only walks to frontiers it can reach in the steps it has left, starting again when it can't.
+* **What actions do to objects** (`src/effects.rs`). After a key press, each object that changed is looked for again up to 8 cells away; if it reappears whole, that key moves objects of that color by that offset. A color two or more keys move, each always the same way, is the *avatar*.
+* **What a win looked like.** At the step that completes a level, Sigma notes the colors the avatar moved onto, or the color it clicked. In later levels those are goal colors: keys predicted to bring the avatar nearer the nearest goal-colored object are tried first, frontier states nearer one are preferred, and clicks on goal-colored objects come first.
+* **Never two resets in a row.** A `RESET` with no action since the last one restarts the whole game and loses every level completed, so Sigma does something else instead.
 * **Hidden state.** If every reachable state has been tried without winning, the screen can't be all there is, so states are told apart by the last action that led to them too (then the last two, then three).
 
 ## Running
@@ -32,7 +35,7 @@ The first run downloads the public games into `environment_files/` (with an anon
 
 | game | levels | score % | Sigma's actions vs people's, per level completed |
 |---|---|---|---|
-| ar25 | 1/8 | 0.04 | 280 vs 32 |
+| ar25 | 2/8 | 0.05 | 280 vs 32, 871 vs 50 |
 | bp35 | 1/9 | 0.14 | 85 vs 21 |
 | cd82 | 1/6 | 0.01 | 1344 vs 55 |
 | cn04 | 0/6 | 0 | |
@@ -54,17 +57,17 @@ The first run downloads the public games into `environment_files/` (with an anon
 | su15 | 1/9 | 0.00 | 557 vs 22 |
 | tn36 | 1/7 | 3.57 | 10 vs 32 |
 | tr87 | 0/6 | 0 | |
-| tu93 | 2/9 | 0.84 | 247 vs 19, 37 vs 16 |
+| tu93 | 2/9 | 2.86 | 247 vs 19, 20 vs 16 |
 | vc33 | 2/7 | 0.20 | 31 vs 7, 417 vs 18 |
 | wa30 | 0/9 | 0 | |
-| **total** | **19/183** | **0.43** | |
+| **total** | **20/183** | **0.51** | |
 
-For comparison, random play completes 3 levels (0.01%). With 10,000 actions per game Sigma completes 22 levels; the score barely moves, because extra levels come at hundreds of actions each.
+Steering by what won before is what took tu93's second level from 37 actions to 20 (people take 16) and found ar25's second level. For comparison, random play completes 3 levels (0.01%). With 10,000 actions per game Sigma completes 22 levels; the score barely moves, because extra levels come at hundreds of actions each.
 
 ## What is missing
 
 Exploring every state finds the first level of many games, but people finish a level in tens of actions because they guess what the game wants. Sigma does not yet:
 
 * **Guess a goal.** It has no idea of what winning looks like (fill a pattern, reach a marked place, match two shapes), so it searches blind. This is where almost all of the gap to people is.
-* **Carry rules between levels.** It carries over which kinds of actions do something, not what they do (this key moves that sprite one step; this click recolors its object), so every level is a fresh search.
+* **Carry richer rules between levels.** It now knows which key moves the avatar which way and which colors a win involved, but not other effects (this click recolors its object, pushing a box moves it), and a goal guessed from one win is often wrong or incomplete.
 * **Model objects.** States are whole frames; a game where a sprite walks over a large board has more frames than Sigma can try, though the rule ("up moves the blue square up unless a wall is there") is one fact.

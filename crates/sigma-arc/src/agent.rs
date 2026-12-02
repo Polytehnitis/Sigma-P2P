@@ -18,6 +18,7 @@
 //!   from its own experience as its transition models are.
 //! * **Losing teaches too.** An action that ended the game is never taken again from that state.
 
+use crate::effects::Effects;
 use crate::frame::{Frame, Mask, Segment};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
@@ -89,6 +90,8 @@ struct Node {
     /// Actions open here, with what they are, untried ones included.
     options: Vec<(Act, Kind, f32)>,
     edges: BTreeMap<Act, Outcome>,
+    /// How far the avatar is from the nearest goal-colored object here, once both are known.
+    goal_distance: Option<f32>,
 }
 
 impl Node {
@@ -120,6 +123,7 @@ pub enum GameState {
 #[derive(Default)]
 pub struct Player {
     mask: Mask,
+    effects: Effects,
     tallies: HashMap<Kind, Tally>,
     nodes: Vec<Node>,
     index: HashMap<u64, usize>,
@@ -159,7 +163,13 @@ impl Player {
 
     /// The next action, given what the last one led to.
     pub fn act(&mut self, obs: &Observation) -> Act {
-        let act = self.decide(obs);
+        let fresh = self.since_start == 0 && obs.state == GameState::NotFinished;
+        let mut act = self.decide(obs);
+        if act == Act::Reset && fresh {
+            // A reset with nothing done since the last one restarts the whole game, losing every
+            // level completed. Do something instead.
+            act = self.any_action(obs);
+        }
         if act != Act::Reset {
             self.since_start += 1;
             self.history.push(act);
@@ -173,6 +183,14 @@ impl Player {
 
     fn decide(&mut self, obs: &Observation) -> Act {
         if obs.levels_completed > self.level {
+            // The step that completed the level shows what the game wanted.
+            if let (Some((_, prev)), Some((a, _))) = (&self.here, self.last) {
+                let click = match a {
+                    Act::Click(x, y) => Some((x as usize, y as usize)),
+                    _ => None,
+                };
+                self.effects.observe_win(prev, a.id(), click);
+            }
             // A new level: a new map, but what Sigma learned about actions stays.
             self.level = obs.levels_completed;
             self.level_actions = 0;
@@ -204,6 +222,9 @@ impl Player {
                 self.forget_map();
             }
             let visible = self.mask.visible(&changed);
+            if let (Some((Act::Key(k), _)), true) = (self.last, visible > 0) {
+                self.effects.observe_key(k, &prev_frame, &obs.frame, &self.mask);
+            }
             if let Some((a, kind)) = self.last {
                 if let Some(kind) = kind {
                     let t = self.tallies.entry(kind).or_default();
@@ -326,6 +347,19 @@ impl Player {
         self.nodes[h].edges.insert(a, Outcome::Lost);
     }
 
+    /// Some open action, in turn, for when there is nothing better to do.
+    fn any_action(&mut self, obs: &Observation) -> Act {
+        let here = self.locate(obs);
+        self.here = Some((here, obs.frame.clone()));
+        let options = &self.nodes[here].options;
+        if options.is_empty() {
+            return Act::Key(obs.available.first().copied().unwrap_or(1));
+        }
+        let (a, kind, _) = options[self.actions as usize % options.len()];
+        self.last = Some((a, Some(kind)));
+        a
+    }
+
     fn follow(&mut self, here: usize, path: Vec<Act>) -> Act {
         self.plan = path.into();
         let a = self.plan.pop_front().expect("a path to elsewhere has a step");
@@ -359,31 +393,55 @@ impl Player {
         if let Some(&n) = self.index.get(&key) {
             return n;
         }
-        let options = self.options(obs);
-        self.nodes.push(Node { options, edges: BTreeMap::new() });
+        let segments = obs.frame.segments();
+        let options = self.options(obs, &segments);
+        let goal_distance = self.effects.goal_distance(&obs.frame, &segments);
+        self.nodes.push(Node { options, edges: BTreeMap::new(), goal_distance });
         let n = self.nodes.len() - 1;
         self.index.insert(key, n);
         n
     }
 
     /// Every action open in this frame, with how promising it looks before learning.
-    fn options(&self, obs: &Observation) -> Vec<(Act, Kind, f32)> {
+    fn options(&self, obs: &Observation, segments: &[Segment]) -> Vec<(Act, Kind, f32)> {
         let mut out = Vec::new();
+        let now = self.effects.goal_distance(&obs.frame, segments);
+        let avatar = self.effects.avatar();
         for &k in &obs.available {
             match k {
                 6 => {}
                 // Undo only leads back; it is the last thing worth trying.
                 7 => out.push((Act::Key(7), Kind::Key(7), 0.05)),
-                _ => out.push((Act::Key(k), Kind::Key(k), 1.0)),
+                _ => {
+                    // Toward what won before, first; away from it, later.
+                    let mut prior = 1.0;
+                    if let (Some(now), Some(color)) = (now, avatar) {
+                        if let Some(shift) = self.effects.shift(k, color) {
+                            if let Some(after) = self.effects.goal_distance_after(&obs.frame, segments, shift) {
+                                prior = if after < now - 0.5 {
+                                    1.0
+                                } else if after > now + 0.5 {
+                                    0.45
+                                } else {
+                                    0.7
+                                };
+                            }
+                        }
+                    }
+                    out.push((Act::Key(k), Kind::Key(k), prior))
+                }
             }
         }
         if obs.available.contains(&6) {
-            let segments = obs.frame.segments();
             let counts = obs.frame.color_counts();
             let total = (obs.frame.width * obs.frame.height) as f32;
             for s in segments.iter().filter(|s| !self.mask.hides(s.click.0, s.click.1)) {
                 let kind = Kind::Click { color: s.color, size: size_class(s.size) };
-                out.push((Act::Click(s.click.0 as u8, s.click.1 as u8), kind, salience(s, &counts, total)));
+                let mut prior = salience(s, &counts, total);
+                if self.effects.is_click_goal(s.color) {
+                    prior = (prior * 3.0).min(1.0);
+                }
+                out.push((Act::Click(s.click.0 as u8, s.click.1 as u8), kind, prior));
             }
         }
         out
@@ -416,7 +474,8 @@ impl Player {
             if n != from && horizon.is_none_or(|h| d < h) {
                 if let Some((_, k)) = self.best_untried(n, anything) {
                     let prior = self.nodes[n].options.iter().find(|o| o.1 == k).map(|o| o.2).unwrap_or(1.0);
-                    let value = self.score(k, prior) / (1.0 + d as f32 * 0.15);
+                    let near = self.nodes[n].goal_distance.map_or(1.0, |g| 1.0 / (1.0 + g / 16.0));
+                    let value = self.score(k, prior) * near / (1.0 + d as f32 * 0.15);
                     if best.is_none_or(|(b, _)| value > b) {
                         best = Some((value, n));
                     }
@@ -454,8 +513,8 @@ impl Player {
         kinds.sort_by_key(|(k, _)| **k);
         let kinds: Vec<String> = kinds.iter().map(|(k, t)| format!("{k:?}={}/{}", t.changed, t.tried)).collect();
         format!(
-            "level {} memory {} | {} actions this level | {} states, {} edges, {} lost | masked rows {:?} cols {:?} | {}",
-            self.level, self.memory, self.level_actions, self.nodes.len(), edges, lost, self.mask.rows(), self.mask.cols(),
+            "{} | level {} memory {} | {} actions this level | {} states, {} edges, {} lost | masked rows {:?} cols {:?} | {}",
+            self.effects.summary(), self.level, self.memory, self.level_actions, self.nodes.len(), edges, lost, self.mask.rows(), self.mask.cols(),
             kinds.join(" ")
         )
     }
