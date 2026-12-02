@@ -76,6 +76,7 @@ pub mod told;
 pub mod told_plans;
 pub mod web;
 pub mod wordnet;
+pub mod world;
 
 use ndarray::{ArrayD, Dimension, IxDyn};
 use serde::{Deserialize, Serialize};
@@ -553,6 +554,8 @@ pub struct SigmaEngine {
     produced: HashSet<usize>,
     /// Actions tried that way, and what held of their arguments then.
     explored: HashSet<(String, planner::State)>,
+    /// What everyday things are like, laws of space, and processes learned (see [`world`]).
+    pub world: world::WorldModel,
     /// The plan being carried out.
     plan: Option<planner::ActivePlan>,
     /// What planning did in this cycle's decision.
@@ -2308,3 +2311,5 @@ mod tests_v2;
 mod tests_web;
 #[cfg(test)]
 mod tests_wordnet;
+#[cfg(test)]
+mod tests_world;

@@ -279,6 +279,11 @@ impl WordNet {
         Pos::ALL.into_iter().map(|p| self.same_meaning(a, b, p)).fold(0.0, f32::max)
     }
 
+    /// The words of `synset`, most common first.
+    pub fn lemmas(&self, synset: usize) -> &[String] {
+        self.synsets.get(synset).map_or(&[], |s| s.lemmas.as_slice())
+    }
+
     /// Every synset above `synset` (its hypernyms, theirs, and so on), nearest first.
     pub fn ancestors(&self, synset: usize) -> Vec<usize> {
         let mut out = Vec::new();
