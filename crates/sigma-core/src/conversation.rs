@@ -37,10 +37,13 @@
 use crate::wordnet::{wordnet, Pos};
 use std::collections::{BTreeMap, VecDeque};
 
+mod rich;
+pub use rich::{read_rich, Ambiguity};
+
 /// Most statements kept in the memory of what was said.
 pub const MAX_SAID: usize = 2000;
 /// Longest utterance read (characters).
-pub const MAX_UTTERANCE: usize = 400;
+pub const MAX_UTTERANCE: usize = 1000;
 /// Entities kept in the discourse focus.
 const MAX_FOCUS: usize = 12;
 /// Turns kept.
@@ -236,6 +239,7 @@ const FILLER: &[&str] = &[
     "uh",
     "hmm",
     "anyway",
+    "then",
 ];
 const MANNER_SKIP: &[&str] = &["not", "never", "also", "too", "really", "just", "very", "so"];
 
@@ -268,6 +272,8 @@ const GOOD_FEELINGS: &[&str] = &[
     "confident",
     "rested",
     "better",
+    "energetic",
+    "relieved",
 ];
 const BAD_FEELINGS: &[&str] = &[
     "sad",
@@ -297,6 +303,7 @@ const BAD_FEELINGS: &[&str] = &[
     "miserable",
     "terrible",
     "awful",
+    "desperate",
     "bad",
     "down",
     "overwhelmed",
@@ -592,7 +599,17 @@ fn tokenize(text: &str) -> Vec<Tok> {
     let text = text.replace(['’', '‘'], "'");
     let mut out: Vec<Tok> = Vec::new();
     for raw in text.split_whitespace() {
-        let comma = raw.trim_end_matches(['.', '!', '?', '"', ')']).ends_with([',', ';', ':']);
+        // Dashes and brackets set an aside off, as commas do.
+        if is(&["-", "--", "–", "—"], raw) {
+            if !out.is_empty() && out.last().is_some_and(|x| x.text != ",") {
+                out.push(Tok::new(","));
+            }
+            continue;
+        }
+        if raw.starts_with('(') && out.last().is_some_and(|x| x.text != ",") {
+            out.push(Tok::new(","));
+        }
+        let comma = raw.trim_end_matches(['.', '!', '?', '"']).ends_with([',', ';', ':', ')']);
         let w = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-').trim_matches('\'');
         if w.is_empty() {
             if comma && !out.is_empty() {
@@ -838,6 +855,10 @@ impl<'a> Reader<'a> {
                 break;
             }
             if !words.is_empty() && (is(TIME_WORDS, w) || adverb_like(w) && !x.cap) {
+                break;
+            }
+            // "a red car last week": the time is not part of the car.
+            if !words.is_empty() && is(TIME_LEAD, w) && is(TIME_NOUNS, self.low(i + 1)) {
                 break;
             }
             // A capitalized word after a common noun starts a new phrase ("gave Alice a book"
@@ -1216,6 +1237,19 @@ impl<'a> Reader<'a> {
         c
     }
 
+    /// Past "and Alice" after a subject ("did Bob and Alice go …?"): a question about several
+    /// is asked of the first; each was said to do it.
+    fn also_named(&self, e: usize) -> usize {
+        if self.low(e) == "and" {
+            if let Some((p, e2)) = self.np(e + 1, true) {
+                if !p.pronoun && e2 < self.t.len() {
+                    return e2;
+                }
+            }
+        }
+        e
+    }
+
     /// A noun phrase that cannot be a verb ("to Paris", not "to visit").
     fn np_start_strict(&self, i: usize) -> bool {
         let w = self.low(i);
@@ -1283,6 +1317,11 @@ fn split_clauses(t: &[Tok]) -> Vec<(Option<Link>, Vec<Tok>)> {
 
 /// Whether the words start a clause of their own: a subject, then a verb.
 fn clause_ahead(t: &[Tok]) -> bool {
+    if t.is_empty() {
+        return false;
+    }
+    let lead = t.iter().take_while(|x| is(FILLER, &x.low) && !can_be_verb(&x.low) || x.text == ",").count();
+    let t = &t[lead..];
     if t.is_empty() {
         return false;
     }
@@ -1379,7 +1418,7 @@ pub fn read_question(text: &str) -> Option<Question> {
         if neg {
             words.push(Tok::new("not"));
         }
-        words.extend_from_slice(&t[e..]);
+        words.extend_from_slice(&t[r.also_named(e)..]);
         let clause = Reader { t: &words }.clause(false)?;
         return Some(Question {
             clause: Clause { text: join(&words), ..clause },
@@ -1470,7 +1509,7 @@ fn read_wh(t: &[Tok]) -> Option<Question> {
     if neg {
         words.push(Tok::new("not"));
     }
-    words.extend_from_slice(&t[e..]);
+    words.extend_from_slice(&t[r.also_named(e)..]);
     let clause = Reader { t: &words }.clause(false)?;
     let gap = gap_for(&wh, &clause);
     // "Who is the boss?" asks for a name: also look for the subject of "X is the boss".
@@ -1583,8 +1622,10 @@ pub fn embedded_question(question: &str) -> Option<String> {
         j += 1;
     }
     let (subject, e) = r.np(j, !is(BE, aux))?;
-    let subject_text = join(&rest[j..e]);
-    let after: Vec<Tok> = rest[e..].to_vec();
+    let e2 = r.also_named(e);
+    let subject_text = join(&rest[j..e2]);
+    let after: Vec<Tok> = rest[e2..].to_vec();
+    let subject = if e2 > e { Phrase { plural: true, ..subject } } else { subject };
     let not = if neg { " not" } else { "" };
     let clause = if is(DO, aux) && !after.is_empty() && can_be_verb(&after[0].low) {
         // Undo do-support: "did Mary go" -> "Mary went".
@@ -1747,6 +1788,8 @@ pub enum Pending {
     Define { phrase: String, person: bool },
     /// "Why are you tired?": the answer is the reason.
     Reason { clause: String },
+    /// "Who do you mean by "he": Bob or Tom?": the answer settles the statement.
+    Pronoun { sentence: String, ambiguity: Ambiguity },
 }
 
 /// One exchange.
@@ -1782,6 +1825,8 @@ pub enum Act {
     Unknown,
     /// The utterance answered what Sigma asked.
     Learned,
+    /// Sigma asked which of two things the user meant ("Who do you mean by "he": Bob or Tom?").
+    Clarify,
     /// Nothing could be made of it.
     #[default]
     NotUnderstood,
@@ -1923,6 +1968,58 @@ const SOCIAL: &[(&str, Social)] = &[
     ("what do you do", Social::WhatCanYouDo),
     ("how can you help me", Social::WhatCanYouDo),
     ("what are you able to do", Social::WhatCanYouDo),
+    // Said in passing, in other words.
+    ("long time no see", Social::Greeting),
+    ("nice to meet you", Social::Greeting),
+    ("pleased to meet you", Social::Greeting),
+    ("good to see you", Social::Greeting),
+    ("what is new", Social::HowAreYou),
+    ("what new", Social::HowAreYou),
+    ("how is life", Social::HowAreYou),
+    ("how life", Social::HowAreYou),
+    ("how it going", Social::HowAreYou),
+    ("what is going on", Social::HowAreYou),
+    ("what going on", Social::HowAreYou),
+    ("what is happening", Social::HowAreYou),
+    ("how are you holding up", Social::HowAreYou),
+    ("thanks a million", Social::Thanks),
+    ("thanks a bunch", Social::Thanks),
+    ("i owe you one", Social::Thanks),
+    ("you are a lifesaver", Social::Thanks),
+    ("catch you later", Social::Farewell),
+    ("talk to you later", Social::Farewell),
+    ("ttyl", Social::Farewell),
+    ("gotta go", Social::Farewell),
+    ("i have to go", Social::Farewell),
+    ("i am off", Social::Farewell),
+    ("i am heading off", Social::Farewell),
+    ("see you around", Social::Farewell),
+    ("see you soon", Social::Farewell),
+    ("my apologies", Social::Apology),
+    ("no worries", Social::Yes),
+    ("no problem", Social::Yes),
+    ("sounds good", Social::Yes),
+    ("fair enough", Social::Yes),
+    ("got it", Social::Yes),
+    ("will do", Social::Yes),
+    ("absolutely", Social::Yes),
+    ("definitely", Social::Yes),
+    ("for sure", Social::Yes),
+    ("you bet", Social::Yes),
+    ("makes sense", Social::Yes),
+    ("that makes sense", Social::Yes),
+    ("all right", Social::Yes),
+    ("alright", Social::Yes),
+    ("no way", Social::No),
+    ("not at all", Social::No),
+    ("absolutely not", Social::No),
+    ("i do not think so", Social::No),
+    ("you rock", Social::Praise),
+    ("nice one", Social::Praise),
+    ("spot on", Social::Praise),
+    ("you nailed it", Social::Praise),
+    ("you are the best", Social::Praise),
+    ("brilliant", Social::Praise),
 ];
 
 /// Words that may come with a social phrase without changing it ("thanks a lot, Sigma").
@@ -2048,7 +2145,7 @@ impl Conversation {
         if sentence.is_empty() || sentence.chars().count() > MAX_UTTERANCE {
             return false;
         }
-        let clauses = read_statement(&sentence);
+        let clauses = read_rich(&sentence);
         if clauses.is_empty() {
             return false;
         }
@@ -2077,7 +2174,7 @@ impl Conversation {
     /// The previous single-valued fact this sentence would replace ("My name is Alice" for
     /// "My name is Bob").
     pub fn replaces(&self, sentence: &str) -> Option<String> {
-        let clauses = read_statement(sentence);
+        let clauses = read_rich(sentence);
         let c = clauses.first().filter(|c| single_valued(c))?;
         self.said
             .iter()
@@ -2093,11 +2190,29 @@ impl Conversation {
     // --- Discourse ------------------------------------------------------------------
 
     fn notice(&mut self, p: &Phrase) {
+        let Some(m) = self.mention_of(p) else { return };
+        self.focus.retain(|x| x.head != m.head);
+        self.focus.push_front(m);
+        self.focus.truncate(MAX_FOCUS);
+    }
+
+    /// People named together ("Bob and Alice"): what "they" stands for next.
+    fn notice_group(&mut self, text: &str) {
+        let head = text.to_lowercase();
+        self.focus.retain(|x| x.head != head);
+        self.focus.push_front(Mention { text: text.to_string(), head, person: true, plural: true, gender: None });
+        self.focus.truncate(MAX_FOCUS);
+    }
+
+    /// What a phrase names, as something a pronoun can stand for. `None` for the user, Sigma,
+    /// a pronoun, a quality, or one's name or age.
+    fn mention_of(&self, p: &Phrase) -> Option<Mention> {
         if p.pronoun || p.head.starts_with('@') || p.head == "?" || p.adjective || p.head.is_empty() {
-            return;
+            return None;
         }
         let capital = p.text.split_whitespace().last().is_some_and(|w| w.starts_with(|c: char| c.is_uppercase()));
-        let person = (p.name || capital) && !wordnet().has(&p.head, Pos::Noun)
+        let person = (p.name || capital)
+            && (!wordnet().has(&p.head, Pos::Noun) || rich::gender(&p.head, &[]).is_some())
             || wordnet().is_a(&p.head, "person")
             || p.mods.iter().any(|m| {
                 wordnet().is_a(m, "person")
@@ -2108,7 +2223,7 @@ impl Conversation {
             });
         if p.mods.iter().any(|m| m.starts_with('@')) && is(SINGLE_VALUED, p.head.as_str()) {
             // "my name", "your age": not something a pronoun stands for.
-            return;
+            return None;
         }
         // "my sister Anna": a name at the end is how to refer to her.
         let words: Vec<&str> = p.text.split_whitespace().collect();
@@ -2122,10 +2237,9 @@ impl Conversation {
         } else {
             lower_first(&definite(&p.text))
         };
-        let gender = self.genders.get(&p.head).copied();
-        self.focus.retain(|m| m.head != p.head);
-        self.focus.push_front(Mention { text, head: p.head.clone(), person, plural: p.plural, gender });
-        self.focus.truncate(MAX_FOCUS);
+        let gender =
+            self.genders.get(&p.head).copied().or_else(|| person.then(|| rich::gender(&p.head, &p.mods)).flatten());
+        Some(Mention { text, head: p.head.clone(), person, plural: p.plural, gender })
     }
 
     fn notice_clause(&mut self, c: &Clause) {
@@ -2161,7 +2275,9 @@ impl Conversation {
     /// The utterance with third-person pronouns replaced by what they stand for, and "what
     /// about X?" asked again in full. The user's own words are kept otherwise.
     pub fn resolve(&mut self, text: &str) -> String {
-        let trimmed = text.trim();
+        // Idioms are read for what they mean ("kicked the bucket" is "died").
+        let plain = rich::literal(text);
+        let trimmed = plain.as_deref().unwrap_or(text).trim();
         if let Some(q) = self.ellipsis(trimmed) {
             return q;
         }
@@ -2174,37 +2290,8 @@ impl Conversation {
         let mut changed = false;
         for (k, x) in t.iter().enumerate() {
             let w = x.low.as_str();
-            let next = t.get(k + 1).map_or("", |n| n.low.as_str());
             // "It is raining", "it's late": no referent.
-            let expletive = w == "it"
-                && (is(BE, next) || next == "seems" || next == "looks")
-                && t.get(k + 2).is_some_and(|n| {
-                    let n = n.low.as_str();
-                    n.ends_with("ing") && !is(DETS, n)
-                        || is(
-                            &[
-                                "late",
-                                "early",
-                                "cold",
-                                "hot",
-                                "warm",
-                                "sunny",
-                                "dark",
-                                "time",
-                                "true",
-                                "possible",
-                                "likely",
-                                "fine",
-                                "ok",
-                                "okay",
-                                "nice",
-                                "important",
-                                "hard",
-                                "easy",
-                            ],
-                            n,
-                        )
-                });
+            let expletive = rich::expletive(&t, k);
             if expletive {
                 out.push(x.clone());
                 continue;
@@ -2356,6 +2443,22 @@ impl Conversation {
         if let Some((a, m, _)) = found.into_iter().next() {
             return Some((a, m));
         }
+        // What someone said or thinks ("Bob told Tom that he had won"): not a fact, so said
+        // back as theirs.
+        for s in self.said.iter().rev() {
+            for m in all_clauses(&s.clauses) {
+                let Some(inner) = m.content.as_deref().filter(|_| is(ATTITUDE, &m.verb) && !m.neg) else {
+                    continue;
+                };
+                let mut used = Vec::new();
+                if inner.neg == q.clause.neg
+                    && clause_match(&q.clause, inner, &mut used)
+                    && self.fill(q, inner, &used).is_some()
+                {
+                    return Some((sentence(&flip_perspective(&plain(&m.text))), m.clone()));
+                }
+            }
+        }
         // "Who is the boss?" also asks "X is the boss".
         if q.gap == Gap::Complement {
             if let Some(subject) = &q.clause.subject {
@@ -2471,8 +2574,11 @@ impl Conversation {
             }
             self.last_question = Some(resolved.to_string());
         } else {
-            for c in read_statement(resolved) {
+            for c in read_rich(resolved) {
                 self.notice_clause(&c);
+            }
+            if let Some(group) = rich::parts(resolved).into_iter().find_map(|p| p.group) {
+                self.notice_group(&group);
             }
         }
         self.turns.push_back(Turn { said: said.into(), resolved: resolved.into(), reply: reply.into(), question });
@@ -2533,6 +2639,10 @@ impl Conversation {
                     body
                 };
                 Some((format!("{} {be} {body}.", capitalize(phrase)), pending))
+            }
+            Pending::Pronoun { sentence, ambiguity } => {
+                let settled = self.settle(sentence, ambiguity, t)?;
+                Some((settled, pending))
             }
             Pending::Reason { clause } => {
                 let body = t.strip_prefix("because ").or_else(|| t.strip_prefix("Because ")).unwrap_or(t);
@@ -2683,7 +2793,8 @@ impl Conversation {
 /// jazz" -> "I like jazz").
 fn plain(text: &str) -> String {
     let t = tokenize(text);
-    let kept: Vec<Tok> = t.into_iter().filter(|x| !is(&["also", "too", "again", "even", "anyway"], &x.low)).collect();
+    let kept: Vec<Tok> =
+        t.into_iter().filter(|x| !is(&["also", "too", "again", "even", "anyway", "then"], &x.low)).collect();
     let mut s = join(&kept);
     if text.starts_with(|c: char| c.is_uppercase()) {
         s = capitalize(&s);
@@ -2699,6 +2810,14 @@ fn lower_first(s: &str) -> String {
             c.next().map(|x| x.to_lowercase().collect::<String>() + c.as_str()).unwrap_or_default()
         }
         _ => s.to_string(),
+    }
+}
+
+fn join_or(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [a] => a.clone(),
+        [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
     }
 }
 
@@ -2887,7 +3006,7 @@ impl crate::SigmaEngine {
     /// Reads a statement the told reader could not take, or that says how the user feels or
     /// what they like, and keeps it. `None` when nothing in it reads as a clause.
     pub fn take_statement(&mut self, text: &str) -> Option<String> {
-        let clauses = read_statement(text);
+        let clauses = read_rich(text);
         let first = clauses.first()?.clone();
         let replaced = self.conversation.replaces(text);
         if !self.conversation.remember(text) {
@@ -2913,6 +3032,27 @@ impl crate::SigmaEngine {
             && is(ATTITUDE, &first.verb)
         {
             return Some(format!("I'll remember that {}", lower_first(&said)));
+        }
+        // A long sentence: the plain sentences it was understood as.
+        let parts = rich::parts(text);
+        if parts.len() > 1 {
+            let mut lines: Vec<String> = Vec::new();
+            for p in &parts {
+                let line = p.shown.clone().unwrap_or_else(|| {
+                    p.swaps.iter().fold(p.text.clone(), |s, (from, to)| s.replacen(from.as_str(), to, 1))
+                });
+                let words: Vec<String> = words_of(&line);
+                let said_before = lines.iter().any(|l| {
+                    let have = words_of(l);
+                    words.iter().all(|w| have.contains(w))
+                });
+                if !said_before {
+                    lines.push(line);
+                }
+            }
+            let lines: Vec<String> =
+                lines.iter().map(|l| lower_first(&flip_perspective(l.trim().trim_end_matches(['.', '!'])))).collect();
+            return Some(format!("Got it: {}.", lines.join("; ")));
         }
         Some(format!("Got it: {}", lower_first(&said)))
     }
@@ -2963,12 +3103,22 @@ impl crate::SigmaEngine {
     fn converse_one(&mut self, text: &str) -> Response {
         let text = text.trim();
         // An answer to what Sigma asked.
-        if let Some((statement, pending)) = self.conversation.complete_pending(text) {
+        let plain_text = rich::literal(text);
+        if let Some((statement, pending)) = self.conversation.complete_pending(plain_text.as_deref().unwrap_or(text)) {
+            if let Pending::Pronoun { .. } = pending {
+                // The statement as the user meant it, taken as if said so.
+                let mut r = self.converse_one(&statement);
+                if let Some(t) = self.conversation.turns.back_mut() {
+                    t.said = text.to_string();
+                }
+                r.resolved = statement;
+                return r;
+            }
             let told = self.tell(&statement).is_ok();
             let kept = self.conversation.remember(&statement);
             let reply = match pending {
                 Pending::Define { .. } => format!("Thanks! Now I know: {}", lower_first(&flip_perspective(&statement))),
-                Pending::Reason { .. } => format!("I see. {}", sentence(&flip_perspective(&statement))),
+                _ => format!("I see. {}", sentence(&flip_perspective(&statement))),
             };
             self.conversation.record(text, &statement, &reply, false);
             return Response {
@@ -3035,8 +3185,63 @@ impl crate::SigmaEngine {
         }
         // A statement: told (for deduction) and kept as said.
         self.conversation.set_pending(None);
-        let told = self.tell(&resolved);
-        let told_sentence = told.is_ok().then(|| self.told().entries().last().map(|e| e.sentence.clone())).flatten();
+        // "Bob told Tom that he had won": who won is asked, not guessed.
+        if let Some(a) = self.conversation.ambiguous_pronoun(&resolved) {
+            let who = if is(&["it", "its"], a.pronoun.as_str()) { "What" } else { "Who" };
+            let options: Vec<String> = a.options.iter().map(|o| flip_perspective(o)).collect();
+            let reply = format!("{who} do you mean by \"{}\": {}?", a.pronoun, join_or(&options));
+            let pending = Pending::Pronoun { sentence: resolved.clone(), ambiguity: a };
+            self.conversation.record(text, &resolved, &reply, false);
+            self.conversation.set_pending(Some(pending));
+            return Response { text: reply, act: Act::Clarify, resolved, ..Default::default() };
+        }
+        let told_before = self.told().entries().len();
+        let mut told = self.tell(&resolved);
+        let mut told_sentences: Vec<String> = told
+            .is_ok()
+            .then(|| self.told().entries().last().map(|e| e.sentence.clone()))
+            .flatten()
+            .into_iter()
+            .collect();
+        // A long sentence is told as the plain sentences it is made of, unless it is a rule, a
+        // command or a request.
+        let parts = rich::parts(&resolved);
+        let whole_rule = told.is_ok()
+            && matches!(self.told().entries().last().map(|e| &e.clause), Some(crate::told::Clause::Rule { .. }));
+        let whole_command = told.as_ref().is_err_and(|e| e.contains("something to do") || e.contains("a request"));
+        if parts.len() > 1 && !whole_rule && !whole_command {
+            if told.is_ok() && self.told().entries().len() > told_before {
+                for s in &told_sentences {
+                    self.forget_told(s);
+                }
+            }
+            told_sentences.clear();
+            let mut request = None;
+            for p in &parts {
+                let before = self.told().entries().len();
+                match self.tell(&p.text) {
+                    Ok(_) if self.told().entries().len() > before => {
+                        told_sentences.extend(self.told().entries().last().map(|e| e.sentence.clone()));
+                    }
+                    Err(e) if e.contains("something to do") || e.contains("a request") || imperative(&p.text) => {
+                        request = Some(if imperative(&p.text) { "That is something to do.".to_string() } else { e });
+                    }
+                    _ => {}
+                }
+            }
+            told = match request {
+                // "I want to open Notepad and close it": a request, part of it or whole.
+                Some(e) => {
+                    for s in &told_sentences {
+                        self.forget_told(s);
+                    }
+                    told_sentences.clear();
+                    Err(e)
+                }
+                None if told_sentences.is_empty() => Err("none of its parts could be told".to_string()),
+                None => Ok(format!("Got it: {}.", told_sentences.join("; "))),
+            };
+        }
         let replaced = self.conversation.replaces(&resolved);
         let before = self.conversation.said.last().map(|s| s.sentence.clone());
         // A rule ("Missiles are weapons.", "When …, …") is the told reader's: deduction uses it.
@@ -3087,7 +3292,7 @@ impl crate::SigmaEngine {
             text: reply,
             act,
             resolved,
-            told: told_sentence.into_iter().collect(),
+            told: told_sentences,
             said: kept.into_iter().collect(),
             replaced: replaced.into_iter().collect(),
         }
@@ -3164,6 +3369,10 @@ fn imperative(text: &str) -> bool {
     let next = t.get(k + 1).map_or("", |x| x.low.as_str());
     let verb_next =
         is(BE, next) || is(HAVE, next) || is(DO, next) || is(MODALS, next) || is(NEG, next) || marked_verb(next);
+    // "Bob and Alice went …": names, not a command to bob.
+    if first.cap && next == "and" && t.get(k + 2).is_some_and(|x| x.cap && !closed(&x.low)) {
+        return false;
+    }
     verb_base(w).is_some_and(|b| b == w) && !is(BE, w) && !verb_next
 }
 
