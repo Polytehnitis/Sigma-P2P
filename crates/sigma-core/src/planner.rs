@@ -12,6 +12,10 @@
 //!   that held is a candidate precondition and every change a candidate effect. Later
 //!   observations keep only the preconditions that held every time the action worked, and
 //!   the effects that followed every time (the version-space learning of OBSERVER and EXPO).
+//!   What only came with an action by coincidence is told apart from what it causes (see
+//!   [`crate::causes`]): an effect hidden the first time is found later, a change that comes
+//!   about as often under other actions is no effect, and an effect that follows only in some
+//!   situations is planned with only there.
 //!   A failure with every precondition holding lowers the schema's reliability, which makes
 //!   its steps cost more. The host can also declare schemas (`declare_action_schema`), and a
 //!   decomposed operator (see [`crate::operators`]) is a step that achieves its completion
@@ -202,6 +206,21 @@ pub struct ActionSchemas {
     /// (see [`ActionSchemas::blocked`]). On this device only.
     #[serde(skip)]
     blockers: Blockers,
+    /// For each learned schema, what tells its effects from what came with them, and the
+    /// situations its effects depend on (see [`crate::causes`]). On this device only.
+    #[serde(skip)]
+    causes: CausesByAction,
+}
+
+/// [`crate::causes::Causes`] by action, and how often their candidates come about anyway.
+#[derive(Clone, Debug, Default)]
+struct CausesByAction(BTreeMap<String, crate::causes::Causes>, crate::causes::Background);
+
+impl PartialEq for CausesByAction {
+    // Bookkeeping, as the effect counts are.
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// Facts that stop actions of a kind from working (a pop-up in front stops every
@@ -275,6 +294,7 @@ impl ActionSchemas {
         self.counts.0.remove(action);
         self.supported.0.remove(action);
         self.suspects.0.remove(action);
+        self.causes.0.remove(action);
         self.schemas.remove(action)
     }
 
@@ -289,6 +309,18 @@ impl ActionSchemas {
         let Some(s) = self.schemas.get(action) else { return Vec::new() };
         let Some((_, facts)) = self.supported.0.get(action) else { return Vec::new() };
         facts.keys().filter(|f| s.preconditions.contains(f)).cloned().collect()
+    }
+
+    /// The effects of `action`'s learned schema that follow only where a fact holds, with that
+    /// fact (see [`crate::causes`]). Plans count on such an effect only where its condition
+    /// holds.
+    pub fn conditions(&self, action: &str) -> BTreeMap<Fact, Fact> {
+        let Some(s) = self.schemas.get(action).filter(|s| !s.declared) else { return BTreeMap::new() };
+        let Some(causes) = self.causes.0.get(action) else { return BTreeMap::new() };
+        let args = crate::lifted::split_call(action).map(|c| c.1).unwrap_or_default();
+        let mut c = causes.conditions(&args);
+        c.retain(|f, g| s.effects.contains(f) && !s.preconditions.iter().any(|p| p.0 == g.0 && p.1 != g.1));
+        c
     }
 
     /// Learns from `action` having worked in `before`: nothing that held then stops actions of
@@ -370,6 +402,8 @@ impl ActionSchemas {
     /// [`ActionSchemas::observe`], where the atoms of `produced` hold what earlier actions made
     /// them hold (not what they held by chance).
     pub fn observe_after_actions(&mut self, action: &str, before: &State, after: &State, produced: &BTreeSet<String>) {
+        // What comes about under every action, whatever it is (see [`crate::causes`]).
+        self.causes.1.observe(action, before, after);
         let mut changed: Vec<Fact> = after
             .keys()
             .chain(before.keys())
@@ -398,6 +432,9 @@ impl ActionSchemas {
                 let supported = schema.preconditions.iter().filter(|(a, _)| produced.contains(a));
                 self.supported.0.insert(action.into(), (1, supported.map(|f| (f.clone(), 1)).collect()));
                 self.counts.0.remove(action);
+                let causes = crate::causes::Causes::first(before, &schema.effects);
+                causes.candidates().for_each(|f| self.causes.1.watch(f));
+                self.causes.0.insert(action.into(), causes);
                 self.schemas.insert(action.into(), schema);
             }
             return;
@@ -423,13 +460,30 @@ impl ActionSchemas {
             for (f, n) in counts.iter_mut() {
                 *n += u32::from(holds(after, f) && changed.contains(f));
             }
-            s.effects = counts.iter().filter(|(_, &n)| 2 * n >= *times).map(|(f, _)| f.clone()).collect();
+            let mut effects: BTreeSet<Fact> =
+                counts.iter().filter(|(_, &n)| 2 * n >= *times).map(|(f, _)| f.clone()).collect();
+            // Telling causes from coincidences (see [`crate::causes`]): an effect hidden the
+            // first time (it held already) is one once it keeps following, and an effect that
+            // only follows in some situations stays, with the fact those situations share.
+            let causes = self
+                .causes
+                .0
+                .entry(action.to_string())
+                .or_insert_with(|| crate::causes::Causes::unwatched(&s.effects, s.successes));
+            causes.worked(before, after, &changed);
+            let background = &mut self.causes.1;
+            causes.candidates().for_each(|f| background.watch(f));
+            effects.extend(causes.effects(|f| background.elsewhere(action, f)));
+            let args = crate::lifted::split_call(action).map(|c| c.1).unwrap_or_default();
+            effects.extend(causes.conditions(&args).into_keys());
+            s.effects = effects.into_iter().take(MAX_FACTS).collect();
             s.trials += 1;
             s.successes += 1;
             if s.effects.is_empty() {
                 self.schemas.remove(action);
                 self.counts.0.remove(action);
                 self.supported.0.remove(action);
+                self.causes.0.remove(action);
             }
         } else if s.applicable(before) {
             // Nothing it is known for happened, though everything it needs held.
@@ -1073,6 +1127,34 @@ impl SigmaEngine {
                 s.preconditions.sort();
             }
         }
+        // An effect that follows only where a fact holds is a step of its own, with that fact
+        // as one more precondition (see [`crate::causes`]).
+        let mut variants = Vec::new();
+        for s in out.iter_mut().filter(|s| !s.declared) {
+            let conditions = self.schemas.conditions(&s.action);
+            if conditions.is_empty() {
+                continue;
+            }
+            let mut by_condition: BTreeMap<&Fact, Vec<&Fact>> = BTreeMap::new();
+            for (effect, condition) in &conditions {
+                by_condition.entry(condition).or_default().push(effect);
+            }
+            for (condition, effects) in by_condition {
+                if s.preconditions.iter().any(|p| p.0 == condition.0 && p.1 != condition.1) {
+                    continue;
+                }
+                let mut v = s.clone();
+                v.preconditions.push(condition.clone());
+                v.preconditions.sort();
+                v.preconditions.dedup();
+                v.effects.retain(|f| !conditions.contains_key(f) || effects.contains(&f));
+                variants.push(v);
+            }
+            s.effects.retain(|f| !conditions.contains_key(f));
+        }
+        // A step whose every effect has a condition is only taken where one holds.
+        out.retain(|s| !s.effects.is_empty() || s.declared);
+        out.extend(variants);
         out
     }
 
