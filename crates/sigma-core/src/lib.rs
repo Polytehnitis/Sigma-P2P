@@ -13,6 +13,7 @@ pub mod actions;
 pub mod activation;
 pub mod appraisal;
 pub mod autonomy;
+pub mod blocks;
 pub mod categorize;
 pub mod code;
 pub mod commonsense;
@@ -540,6 +541,16 @@ pub struct SigmaEngine {
     /// Plans only with each action's own schema, never with general ones learned across
     /// actions of the same name (see [`lifted`]). Off by default.
     pub ground_schemas_only: bool,
+    /// Plans without the building blocks Sigma invents from what it keeps doing (see
+    /// [`blocks`]). Off by default.
+    pub building_blocks_off: bool,
+    /// The actions Sigma watched or took, which blocks are mined from (see [`blocks`]).
+    action_trace: blocks::ActionTrace,
+    /// Steps of the plans made so far that came from building blocks.
+    block_steps: usize,
+    /// Actions planned with their own learned preconditions, not the general ones, since the
+    /// general ones were seen to hold when the action did nothing (see [`planner`]).
+    own_preconditions: HashSet<String>,
     /// What each atom last held when its evidence was cleared (it went out of view), and the
     /// cycle that happened in (see [`planner`]: beliefs, and looking).
     remembered: HashMap<usize, (usize, u64)>,
@@ -2206,6 +2217,8 @@ mod tests_activation;
 mod tests_affine;
 #[cfg(test)]
 mod tests_autonomy;
+#[cfg(test)]
+mod tests_blocks;
 #[cfg(test)]
 mod tests_categorize;
 #[cfg(test)]

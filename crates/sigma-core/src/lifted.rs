@@ -129,6 +129,7 @@ impl GeneralSchema {
             declared: false,
             trials: self.trials,
             successes: self.successes,
+            extra_cost: 0.0,
         })
     }
 }
