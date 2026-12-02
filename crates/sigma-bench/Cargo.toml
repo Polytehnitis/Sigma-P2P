@@ -7,4 +7,6 @@ description = "Tasks Sigma has never seen: learning from demonstrations, then so
 
 [dependencies]
 sigma-core.workspace = true
+# The desktop control Sigma uses on the real desktop, driving a simulated one.
+sigma-desktop = { path = "../sigma-desktop", default-features = false }
 rand = "0.8"

@@ -154,6 +154,11 @@ mod xcap_screen {
         }
 
         #[cfg(windows)]
+        fn focus_window(&mut self, name: &str) -> Result<String, String> {
+            super::uia::focus_window(name)
+        }
+
+        #[cfg(windows)]
         fn invoke(&mut self, name: &str) -> Result<String, String> {
             super::uia::invoke(name)
         }
@@ -260,6 +265,44 @@ mod uia {
         let pattern =
             window.get_pattern::<UIWindowPattern>().map_err(|_| format!("\"{title}\" can't be closed this way"))?;
         pattern.close().map_err(err)?;
+        Ok(title)
+    }
+
+    /// Brings the top-level window whose title says `name` ("memo.txt - Notepad" for
+    /// "notepad") to the front: restored if minimized, then focused. Sigma's own never.
+    pub(super) fn focus_window(name: &str) -> Result<String, String> {
+        use uiautomation::patterns::UIWindowPattern;
+        use uiautomation::types::WindowVisualState;
+        let ua = UIAutomation::new().or_else(|_| UIAutomation::new_direct()).map_err(err)?;
+        let root = ua.get_root_element().map_err(err)?;
+        let all = ua.create_true_condition().map_err(err)?;
+        let windows = root.find_all(TreeScope::Children, &all).map_err(err)?;
+        let me = std::process::id();
+        let want = name.trim().to_lowercase();
+        let want = want.strip_suffix(".exe").unwrap_or(&want).to_string();
+        let window = windows
+            .iter()
+            .filter(|w| w.get_process_id().ok() != Some(me) && !is_desktop(w))
+            .find(|w| {
+                let title = w.get_name().unwrap_or_default().to_lowercase();
+                let class = w.get_classname().unwrap_or_default().to_lowercase();
+                !want.is_empty() && (title.contains(&want) || class == want)
+            })
+            .ok_or_else(|| format!("I can't find a window called \"{name}\""))?;
+        let title = window.get_name().unwrap_or_default();
+        if let Ok(pattern) = window.get_pattern::<UIWindowPattern>() {
+            if pattern.get_window_visual_state().is_ok_and(|s| s == WindowVisualState::Minimized) {
+                let _ = pattern.set_window_visual_state(WindowVisualState::Normal);
+            }
+        }
+        if window.set_focus().is_err() {
+            use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+            let hwnd = handle(window).ok_or_else(|| format!("\"{title}\" can't be brought to the front"))?;
+            // SAFETY: a plain Win32 call on a window handle UI Automation just gave.
+            if !unsafe { SetForegroundWindow(hwnd) }.as_bool() {
+                return Err(format!("\"{title}\" can't be brought to the front"));
+            }
+        }
         Ok(title)
     }
 

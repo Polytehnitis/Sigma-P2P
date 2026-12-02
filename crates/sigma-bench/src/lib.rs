@@ -42,6 +42,7 @@ use std::time::{Duration, Instant};
 pub mod beyond;
 pub mod domains;
 pub mod harder;
+pub mod screen;
 
 /// Cycles a task gets beyond twice the teacher's plan.
 pub const SLACK: usize = 4;
@@ -78,10 +79,13 @@ pub enum Split {
     Inside,
     /// The goal takes time as well as actions: something has to heat, or toast, meanwhile.
     Timed,
+    /// The world does things on its own while Sigma acts (a pop-up takes the front, an app
+    /// crashes or is slow to start), so only looking after each action shows what happened.
+    Surprises,
 }
 
 impl Split {
-    pub const ALL: [Split; 12] = [
+    pub const ALL: [Split; 13] = [
         Split::Seen,
         Split::UnseenObjects,
         Split::Longer,
@@ -94,6 +98,7 @@ impl Split {
         Split::Known,
         Split::Inside,
         Split::Timed,
+        Split::Surprises,
     ];
 
     pub fn label(self) -> &'static str {
@@ -110,6 +115,7 @@ impl Split {
             Split::Known => "known, not shown",
             Split::Inside => "packed inside",
             Split::Timed => "takes time",
+            Split::Surprises => "surprises",
         }
     }
 }

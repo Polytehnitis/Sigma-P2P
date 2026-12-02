@@ -7,7 +7,7 @@ use sigma_core::substate::offered_to_peers;
 use sigma_core::{
     code, commonsense, conversation, crypto, desktop, files, folders, language, routines, web, ActionManifest,
     ActionSpec, ConfirmationGate, DesktopAction, Emotion as CoreEmotion, FactorStore, ImpasseKind, NodeIdentity,
-    PredicateRole, PredicateSchema, SigmaEngine, SkillPackage, QUARANTINE,
+    PredicateOptions, PredicateRole, PredicateSchema, SigmaEngine, SkillPackage, QUARANTINE,
 };
 use sigma_desktop::{ActionReport, DesktopControl, OpenMethod, Outcome, StopSwitch};
 use sigma_net::{EndpointId, SkillMeshNode};
@@ -370,13 +370,7 @@ pub fn run_cognitive_step(evidence: Vec<Evidence>, active_goals: Vec<String>) ->
         let mut engine = a.engine.lock().unwrap();
         let mut observed: Vec<(String, usize)> = seen.iter().map(|(p, v)| (p.clone(), *v)).collect();
         observed.extend(evidence.iter().map(|e| (e.predicate.clone(), e.value as usize)));
-        for (predicate, value) in seen {
-            let p = PredicateSchema::binary(&predicate, PredicateRole::Context);
-            if engine.register_predicate(&p).is_ok() {
-                let _ = a.store.save_predicate(&p);
-            }
-            engine.set_evidence(&predicate, value).map_err(err)?;
-        }
+        apply_seen(a, &mut engine, seen).map_err(err)?;
         for ev in evidence {
             let p = PredicateSchema::binary(&ev.predicate, PredicateRole::Context);
             if engine.register_predicate(&p).is_ok() {
@@ -510,6 +504,11 @@ fn perform_actions(a: &Agent, commands: &[String]) -> Vec<DesktopEvent> {
                 None => ActionReport { outcome: Outcome::NotTried, message: "desktop control is off".into() },
             }
         };
+        // Sigma looks at the screen again right after each action it took, so what it learns
+        // the action did, and what it decides next, is what the screen shows now.
+        if !files::is_file_action(action) && report.outcome != Outcome::NotTried {
+            look_again(a);
+        }
         let mut message = report.message;
         match report.outcome {
             Outcome::Worked | Outcome::Failed => {
@@ -529,6 +528,35 @@ fn perform_actions(a: &Agent, commands: &[String]) -> Vec<DesktopEvent> {
         events.push(DesktopEvent { action: action.clone(), message, ok });
     }
     events
+}
+
+/// Gives the engine what screen perception saw: each fact registered the first time it is
+/// seen (kept, so it is known after a restart), percepts about a moment (the screen just
+/// changed) lasting one cycle.
+fn apply_seen(a: &Agent, engine: &mut SigmaEngine, seen: Vec<(String, usize)>) -> Result<(), &'static str> {
+    for (predicate, value) in seen {
+        let p = PredicateSchema::binary(&predicate, PredicateRole::Context);
+        if engine.register_predicate(&p).is_ok() {
+            let _ = a.store.save_predicate(&p);
+        }
+        if sigma_desktop::MOMENTARY.contains(&predicate.as_str()) {
+            let options = PredicateOptions { persistent: false, ..Default::default() };
+            engine.set_predicate_options(&predicate, options)?;
+        }
+        engine.set_evidence(&predicate, value)?;
+    }
+    Ok(())
+}
+
+/// Looks at the screen after an action (when the user turned screen perception on) and gives
+/// the engine what it shows. A look that fails is left for the next cycle's look to report.
+fn look_again(a: &Agent) {
+    let seen = match a.desktop.lock().unwrap().as_mut().and_then(DesktopControl::observe) {
+        Some(Ok(o)) => o.evidence,
+        _ => return,
+    };
+    let mut engine = a.engine.lock().unwrap();
+    let _ = apply_seen(a, &mut engine, seen);
 }
 
 /// Keeps how apps were opened, so the way that works on this computer is tried first.

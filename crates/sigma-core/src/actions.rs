@@ -244,6 +244,11 @@ impl SigmaEngine {
             None => return Err("only desktop actions can be requested directly"),
         }
         self.safety.pending = None;
+        // An action Sigma has taken is one it has: what it is seen to do is learned, and a later
+        // plan can use it (each use still waits for confirmation, or for the user's request).
+        if !self.index.contains_key(action) {
+            let _ = self.register_predicate(&crate::PredicateSchema::binary(action, crate::PredicateRole::Action));
+        }
         self.push_undo(action);
         self.note_requested(action);
         self.motor.push(action.to_string());
