@@ -18,6 +18,7 @@ pub mod categorize;
 pub mod code;
 pub mod commonsense;
 pub mod console;
+pub mod conversation;
 pub mod crypto;
 pub mod decision;
 pub mod demos;
@@ -526,6 +527,8 @@ pub struct SigmaEngine {
     ontologies: Vec<Arc<owl::InstalledOntology>>,
     /// What the user told Sigma in plain English, and what follows from it (see [`told`]).
     told: told::ToldKb,
+    /// The conversation: what was said, what it is about, what Sigma asked (see [`conversation`]).
+    conversation: conversation::Conversation,
     /// Answers Sigma looked up on the web, by question (see [`web`]).
     learned: web::Learned,
     /// Common-sense knowledge on disk, when the user downloaded it (see [`commonsense`]).
@@ -2265,6 +2268,8 @@ mod tests_console;
 mod tests_continuous;
 #[cfg(test)]
 mod tests_continuous_args;
+#[cfg(test)]
+mod tests_conversation;
 #[cfg(test)]
 mod tests_decision;
 #[cfg(test)]

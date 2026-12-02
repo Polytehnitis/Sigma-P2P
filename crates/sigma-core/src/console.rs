@@ -32,6 +32,7 @@ commands:
   reward R               reward the last decision (-1..1)
   episodes [n]           the newest n episodes (default 5)
   ask KB attr=value ...  a semantic-memory retrieval
+  say TEXT               talk to Sigma: tell it something, ask, or follow up (what about Bob?)
   skills                 compiled skills
   stats                  sizes and counts
   write LANG TASK        write code for a task in Python, Rust, C, C++ or Dart, checked by its compiler
@@ -52,6 +53,13 @@ impl Console {
         let mut out = String::new();
         match cmd {
             "help" | "?" => out.push_str(HELP),
+            "say" => {
+                if args.is_empty() {
+                    out.push_str("usage: say TEXT\n");
+                } else {
+                    _ = writeln!(out, "{}", engine.converse(&args.join(" ")).text);
+                }
+            }
             "run" | "step" | "r" => {
                 let n: usize = args.first().and_then(|a| a.parse().ok()).unwrap_or(1).clamp(1, 10_000);
                 for _ in 0..n {

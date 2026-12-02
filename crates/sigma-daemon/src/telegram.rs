@@ -162,21 +162,12 @@ pub fn not_allowed(chat: i64) -> String {
 const HELP: &str = "Tell me facts and rules in plain English, one sentence at a time: \"Colonel West is American.\" \
 \"When an American sells weapons to a hostile nation, he is a criminal.\"\n\
 Ask me questions: \"Is Colonel West a criminal?\" \"Who sold missiles to Nono?\"\n\
+Or just talk to me: \"My sister Anna lives in Lisbon.\" \"Where does she live?\" \"What about Nick?\"\n\
 \"forget that …\" makes me forget a sentence. /facts lists what I was told.";
 
-/// Whether a message is asked rather than told.
-fn is_question(text: &str) -> bool {
-    const ASK: [&str; 20] = [
-        "who", "what", "where", "when", "why", "how", "which", "whom", "whose", "is", "are", "was", "were", "do",
-        "does", "did", "can", "could", "will", "has",
-    ];
-    let first = text.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-    text.trim_end().ends_with('?') || (ASK.contains(&first.as_str()) && !text.contains(','))
-}
-
-/// Works out the reply to a message from an allowed chat: a command, "forget that …", a
-/// question, or a fact or rule to remember (kept in the store, so it reaches the user's
-/// paired devices).
+/// Works out the reply to a message from an allowed chat: a command, "forget that …", or
+/// conversation: a question, a fact or rule to remember (kept in the store, so it reaches the
+/// user's paired devices), small talk, or a follow-up.
 pub fn reply(engine: &mut SigmaEngine, store: &FactorStore, text: &str) -> String {
     let text = text.trim();
     if text.chars().count() > MAX_TEXT {
@@ -198,28 +189,32 @@ pub fn reply(engine: &mut SigmaEngine, store: &FactorStore, text: &str) -> Strin
         None => {}
     }
     if let Some(sentence) = text.get(..12).filter(|p| p.eq_ignore_ascii_case("forget that ")).map(|_| &text[12..]) {
-        let stored = store.delete_told(sentence).unwrap_or(false);
-        return if engine.forget_told(sentence) | stored {
+        let stored = store.delete_told(sentence).unwrap_or(false) | store.delete_said(sentence).unwrap_or(false);
+        return if engine.forget_told(sentence) | engine.forget_said(sentence) | stored {
             "OK, I forgot that.".to_string()
         } else {
             "You never told me that.".to_string()
         };
     }
-    if is_question(text) {
-        return engine.answer_text(text).unwrap_or_else(|| "I don't know.".to_string());
+    // Everything else is conversation: questions, statements, small talk, follow-ups ("what
+    // about Bob?"), and answers to what Sigma asked (see `sigma_core::conversation`).
+    let r = engine.converse(text);
+    for sentence in &r.replaced {
+        let _ = store.delete_said(sentence);
     }
-    match engine.tell(text) {
-        Ok(reply) => {
-            let sentence = engine.told().entries().last().map(|e| e.sentence.clone()).unwrap_or_default();
-            if let Err(e) = store.save_told(&sentence) {
-                engine.forget_told(&sentence);
-                return format!("I couldn't keep that: {e}");
-            }
-            reply
+    for sentence in &r.told {
+        if let Err(e) = store.save_told(sentence) {
+            engine.forget_told(sentence);
+            return format!("I couldn't keep that: {e}");
         }
-        // Maybe a question without a question mark.
-        Err(why) => engine.answer_text(text).unwrap_or(format!("I didn't understand that: {why}")),
     }
+    for sentence in &r.said {
+        if let Err(e) = store.save_said(sentence) {
+            engine.forget_said(sentence);
+            return format!("I couldn't keep that: {e}");
+        }
+    }
+    r.text
 }
 
 #[cfg(test)]
@@ -263,6 +258,24 @@ mod tests {
         let answer = reply(&mut engine, &store, "Is Colonel West a criminal?");
         assert!(!answer.to_lowercase().starts_with("yes"), "{answer}");
         assert_eq!(reply(&mut engine, &store, "forget that Nono is a hostile nation."), "You never told me that.");
+    }
+
+    #[test]
+    fn converses() {
+        let store = store();
+        let mut engine = SigmaEngine::new();
+        assert!(reply(&mut engine, &store, "My sister Anna lives in Lisbon.").starts_with("Got it"));
+        assert_eq!(reply(&mut engine, &store, "Where does she live?"), "Your sister Anna lives in Lisbon.");
+        assert!(reply(&mut engine, &store, "My name is Stylianos.").starts_with("Got it"));
+        assert!(reply(&mut engine, &store, "My name is Stelios.").contains("updated"));
+        let said = store.load_said().unwrap();
+        assert_eq!(said, ["My sister Anna lives in Lisbon", "My name is Stelios"]);
+        // A restart: what was said is read again.
+        let mut fresh = SigmaEngine::new();
+        fresh.load_said(&said);
+        assert_eq!(reply(&mut fresh, &store, "What is my name?"), "Your name is Stelios.");
+        assert_eq!(reply(&mut fresh, &store, "forget that My sister Anna lives in Lisbon"), "OK, I forgot that.");
+        assert_eq!(store.load_said().unwrap().len(), 1);
     }
 
     #[test]
