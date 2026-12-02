@@ -348,6 +348,8 @@ async fn main() -> Result<()> {
     for (sentence, e) in engine.load_told(&store.load_told().map_err(|e| anyhow!(e))?) {
         eprintln!("skipping told sentence \"{sentence}\": {e}");
     }
+    // Said in conversation (see sigma_core::conversation).
+    engine.load_said(&store.load_said().map_err(|e| anyhow!(e))?);
     for path in &args.tell_file {
         let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let (mut told, mut failed) = (0, 0);
