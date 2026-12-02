@@ -346,6 +346,7 @@ impl DesktopControl {
     }
 
     /// Looks for the device's own OCR the first time text is needed.
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
     fn with_native_reader(mut self) -> Self {
         self.find_reader = true;
         self

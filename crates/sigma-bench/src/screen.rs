@@ -219,6 +219,8 @@ struct Machine {
     /// What has been typed into the Start search since it opened, when it is open.
     search: Option<String>,
     ctrl: bool,
+    /// The Windows or Command key held down (Spotlight is Command+Space on macOS).
+    meta: bool,
     /// An app starting slowly, and how many more looks at the window list until it shows.
     starting: Option<(usize, u8)>,
     surprises: Surprises,
@@ -234,6 +236,7 @@ impl Machine {
             cursor: (WIDTH as i32 / 2, HEIGHT as i32 / 2),
             search: None,
             ctrl: false,
+            meta: false,
             starting: None,
             surprises: CALM,
             rng: StdRng::seed_from_u64(0x5C4E_E115),
@@ -338,12 +341,18 @@ impl InputDevice for Sim {
             m.ctrl = press == Press::Down;
             return Ok(());
         }
+        if key == Key::Meta && press != Press::Click {
+            m.meta = press == Press::Down;
+            return Ok(());
+        }
         if press != Press::Click || m.desk.popup {
             // The pop-up takes every key.
             return Ok(());
         }
         match key {
+            // The system's search: the Windows key, or Command+Space on macOS.
             Key::Meta => m.search = Some(String::new()),
+            Key::Space if m.meta => m.search = Some(String::new()),
             Key::Escape => m.search = None,
             Key::Enter => {
                 if let Some(typed) = m.search.take() {
@@ -780,6 +789,24 @@ mod tests {
         assert!(wm.contains(&("desktop.shows(later)".to_string(), 0)), "the pop-up is seen to be gone");
         eyes.act("desktop.key_in(notepad,ctrl+s)");
         assert!(eyes.desk().holds("desktop.saved(notepad)"));
+    }
+
+    /// The search opens as on Windows (the Windows key) and as on macOS (Command+Space), so the
+    /// world is the same on every platform the tests run on.
+    #[test]
+    fn the_search_opens_on_every_platform() {
+        for keys in [
+            vec![(Key::Meta, Press::Click)],
+            vec![(Key::Meta, Press::Down), (Key::Space, Press::Click), (Key::Meta, Press::Up)],
+        ] {
+            let mut sim = Sim(Arc::new(Mutex::new(Machine::new())));
+            for (k, p) in keys {
+                sim.key(k, p).unwrap();
+            }
+            sim.text("paint").unwrap();
+            sim.key(Key::Enter, Press::Click).unwrap();
+            assert!(sim.0.lock().unwrap().desk.open[1]);
+        }
     }
 
     #[test]
