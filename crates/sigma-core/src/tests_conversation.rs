@@ -207,6 +207,22 @@ fn never_breaks_on_odd_input() {
         "her her her",
         "ünïcödé wörds hère",
         &"word ".repeat(200),
+        "Bob, who, which, that, whose, where",
+        "(((",
+        "- - -",
+        "Anna, , , lives",
+        "and and and and",
+        "the man who who who",
+        "Bob and and Alice went",
+        "kick the bucket",
+        "to be honest",
+        "to be honest, you know, by the way",
+        "kind of",
+        "a kind of",
+        "Bob told Tom that he",
+        "he he he he",
+        &"Anna, who lives in Rome, works in a shop and ".repeat(40),
+        &"My sister, the one who lives in Oslo, is a doctor. ".repeat(30),
     ] {
         let r = e.converse(text);
         assert!(!r.text.is_empty(), "{text:?}");
@@ -221,4 +237,203 @@ fn leaves_commands_to_the_caller() {
         assert_eq!(r.act, Act::NotUnderstood, "{command}: {}", r.text);
         assert!(r.said.is_empty() && r.told.is_empty(), "{command}");
     }
+}
+
+#[test]
+fn reads_long_sentences_as_the_plain_ones_they_are_made_of() {
+    let mut e = SigmaEngine::new();
+    // An aside between commas, and what the rest of the sentence says.
+    let r = say(&mut e, "My sister Anna, who lives in Rome, works as a nurse at a big hospital near the Colosseum.");
+    assert!(r.contains("Anna lives in Rome") && r.contains("works as a nurse"), "{r}");
+    assert!(say(&mut e, "Where does Anna live?").contains("Rome"));
+    assert!(say(&mut e, "What does Anna do?").contains("nurse"));
+    say(&mut e, "Tom, my neighbour, plays the guitar.");
+    assert_eq!(say(&mut e, "Who is Tom?"), "Tom is your neighbour.");
+    assert_eq!(say(&mut e, "What does Tom play?"), "Tom plays the guitar.");
+    say(&mut e, "Rome, where Anna lives, is beautiful.");
+    assert!(say(&mut e, "Is Rome beautiful?").starts_with("Yes."));
+    // Brackets and dashes set an aside off too.
+    say(&mut e, "My brother Nick (the one who lives in Oslo) is a doctor.");
+    assert!(say(&mut e, "Where does Nick live?").contains("Oslo"));
+    say(&mut e, "Carol - my old teacher - moved to Lisbon.");
+    assert!(say(&mut e, "Who is Carol?").contains("teacher"));
+
+    // A relative clause: the answer is said whole.
+    say(&mut e, "The man who lives next door bought a red car last week.");
+    assert_eq!(say(&mut e, "Who bought a red car?"), "The man who lives next door bought a red car last week.");
+    say(&mut e, "The book that I bought yesterday was boring.");
+    assert!(say(&mut e, "What did I buy?").contains("book"));
+
+    // Verbs sharing a subject, and several subjects; "they" are the same people.
+    say(&mut e, "Mary went to Paris and visited the Louvre.");
+    assert_eq!(say(&mut e, "What did Mary visit?"), "Mary visited the Louvre.");
+    say(&mut e, "I cooked dinner, washed the dishes and went to bed.");
+    assert_eq!(say(&mut e, "What did I wash?"), "You washed the dishes.");
+    say(&mut e, "Bob and Alice went to the cinema and then they had dinner at an Italian restaurant.");
+    assert_eq!(say(&mut e, "Where did Alice go?"), "Bob and Alice went to the cinema.");
+    assert!(say(&mut e, "Did Bob and Alice go to the cinema?").starts_with("Yes."));
+    assert!(say(&mut e, "Where did they have dinner?").contains("Italian restaurant"));
+    let r = e.converse("Where did they have dinner?");
+    assert!(r.resolved.contains("Bob and Alice"), "{}", r.resolved);
+
+    // Kept as said, and read the same way again (from storage).
+    let mut again = SigmaEngine::new();
+    let said: Vec<String> = e.conversation().said().map(String::from).collect();
+    assert!(said.iter().any(|s| s.starts_with("My sister Anna, who lives in Rome")), "{said:?}");
+    again.load_said(&said);
+    assert!(again.conversation().answer("Where does Anna live?").is_some_and(|(a, _)| a.contains("Rome")));
+}
+
+#[test]
+fn reads_idioms_for_what_they_mean() {
+    let mut e = SigmaEngine::new();
+    assert_eq!(say(&mut e, "My grandfather kicked the bucket last year."), "Got it: your grandfather died last year.");
+    assert!(say(&mut e, "Did my grandfather die?").starts_with("Yes."));
+    // How one feels, said in an idiom, is cared about like any feeling.
+    let r = say(&mut e, "I'm feeling under the weather.");
+    assert!(r.contains("sick") && r.ends_with('?'), "{r}");
+    say(&mut e, "I worked all night.");
+    let r = say(&mut e, "To be honest, I'm kind of fed up with my job.");
+    assert!(r.contains("annoyed"), "{r}");
+    say(&mut e, "Something happened.");
+    assert_eq!(say(&mut e, "That exam was a piece of cake."), "Got it: that exam was easy.");
+    // The verb keeps its tense, the owner carries over.
+    assert_eq!(e.converse("You're pulling my leg!").resolved, "You are joking with me!");
+    assert_eq!(e.converse("Bob spilled the beans.").resolved, "Bob revealed the secret.");
+    assert_eq!(e.converse("Anna is hitting the books.").resolved, "Anna is studying.");
+    assert_eq!(e.converse("Alice and Bob tied the knot in June.").resolved, "Alice and Bob married in June.");
+    assert_eq!(e.converse("Bob gave me a hand.").resolved, "Bob helped me.");
+    assert!(e.converse("It's raining cats and dogs.").resolved.contains("raining heavily"));
+    // Questions too: "kick the bucket" asked about is "die".
+    say(&mut e, "Old Rex passed away in May.");
+    assert!(say(&mut e, "Did Old Rex kick the bucket?").starts_with("Yes."));
+    // Idioms said in passing.
+    for (said, act) in [("No worries!", Act::Social), ("Sounds good.", Act::Social), ("Catch you later!", Act::Social)]
+    {
+        assert_eq!(e.converse(said).act, act, "{said}");
+    }
+    assert!(say(&mut e, "Long time no see!").starts_with('H'));
+    // A kind of something stays a kind.
+    let r = e.converse("A quokka is a kind of marsupial.");
+    assert!(r.resolved.contains("kind of marsupial"), "{}", r.resolved);
+}
+
+#[test]
+fn asks_who_a_pronoun_means_when_it_could_be_either() {
+    let mut e = SigmaEngine::new();
+    let r = e.converse("Bob told Tom that he had won the lottery.");
+    assert_eq!((r.act, r.text.as_str()), (Act::Clarify, "Who do you mean by \"he\": Bob or Tom?"));
+    assert!(r.said.is_empty() && r.told.is_empty());
+    let r = e.converse("I mean Tom.");
+    assert_eq!(r.text, "Got it: Bob told Tom that Tom had won the lottery.");
+    assert_eq!(r.said, ["Bob told Tom that Tom had won the lottery"]);
+    // What Bob said is said back as his.
+    assert_eq!(say(&mut e, "Who won the lottery?"), "Bob told Tom that Tom had won the lottery.");
+
+    // A reason: what is likely decides, not grammar, so Sigma asks.
+    let r = say(&mut e, "The trophy didn't fit in the suitcase because it was too small.");
+    assert_eq!(r, "What do you mean by \"it\": the trophy or the suitcase?");
+    say(&mut e, "the second one");
+    assert_eq!(say(&mut e, "Why didn't the trophy fit in the suitcase?"), "Because the suitcase was too small.");
+
+    // Family words say who is "he" and who is "she": nothing to ask.
+    assert_eq!(e.converse("My sister told my brother that he was late.").act, Act::Statement);
+    // One that fits, or a subject over what comes after a preposition: nothing to ask either.
+    assert_eq!(e.converse("Mary went to Paris with her sister.").act, Act::Statement);
+    assert_eq!(e.converse("I sold my car because it was old.").act, Act::Statement);
+    assert_eq!(e.converse("I put the book on the table and then I read it.").act, Act::Statement);
+
+    // A reply that is not an answer is taken as what it is.
+    e.converse("John hit Bill and he cried.");
+    let r = e.converse("What time is it?");
+    assert_ne!(r.act, Act::Learned);
+    assert!(e.conversation().pending().is_none());
+}
+
+#[test]
+fn keeps_rules_and_commands_whole() {
+    // What the app tells Sigma (its integration test): facts and a rule, each "Got it".
+    let mut e = SigmaEngine::new();
+    for s in [
+        "Colonel West is American.",
+        "Cuba is a hostile nation.",
+        "Missiles are weapons.",
+        "Colonel West sells missiles to Cuba.",
+        "When an American sells weapons to a hostile nation, that American is a criminal.",
+    ] {
+        let r = e.converse(s);
+        assert!(r.text.starts_with("Got it"), "{s}: {}", r.text);
+        assert_eq!(r.told.len(), 1, "{s}");
+    }
+    assert_eq!(e.told().entries().len(), 5);
+    assert!(e.answer_in_conversation("Is Colonel West a criminal?").is_some_and(|a| a.starts_with("Yes")));
+    for command in ["back up my files", "open Notepad and type hello", "I want to open Notepad and close it"] {
+        let r = e.converse(command);
+        assert_eq!(r.act, Act::NotUnderstood, "{command}: {}", r.text);
+        assert!(r.said.is_empty() && r.told.is_empty(), "{command}");
+    }
+    // A long fact is told as its plain parts, for deduction.
+    let r = e.converse("Tom, an engineer, lives in Athens and works at the port.");
+    assert!(r.told.len() >= 2, "{:?}", r.told);
+}
+
+#[test]
+fn a_first_name_is_only_a_guess_at_he_or_she() {
+    // Regression: a gender guessed from a first name used to decide who a pronoun was,
+    // silently ("Mary met Tom. He was happy." became "Tom was happy." because "Mary" is
+    // usually a woman's name, and a name the lists had wrong picked the wrong person). A guess
+    // now never decides: where it is what would choose, Sigma asks, the guess's pick first.
+    let mut e = SigmaEngine::new();
+    let r = e.converse("Mary met Tom. He was happy.");
+    assert_eq!(r.act, Act::Clarify, "{}", r.text);
+    assert!(r.text.ends_with("Who do you mean by \"he\": Tom or Mary?"), "{}", r.text);
+    assert!(r.said.iter().all(|s| !s.contains("happy")), "{:?}", r.said);
+    let r = e.converse("Tom");
+    assert_eq!(r.text, "Got it: Tom was happy.");
+    // What the user said is known, not guessed: the next "he" is Tom without a question.
+    let r = e.converse("He was also tired.");
+    assert_eq!((r.act, r.resolved.as_str()), (Act::Statement, "Tom was also tired."));
+
+    // In one sentence too: the name alone does not settle "she".
+    let mut e = SigmaEngine::new();
+    let r = e.converse("Mary told Tom that she had won.");
+    assert_eq!(r.text, "Who do you mean by \"she\": Mary or Tom?");
+    assert_eq!(e.converse("Mary").text, "Got it: Mary told Tom that Mary had won.");
+
+    // The only one named, but the name says otherwise: asked, and "yes" settles it.
+    let mut e = SigmaEngine::new();
+    say(&mut e, "Mary left early.");
+    assert_eq!(say(&mut e, "He was sad."), "Do you mean Mary by \"he\"?");
+    assert_eq!(say(&mut e, "yes"), "Got it: Mary was sad.");
+    assert!(say(&mut e, "Was he sad?").starts_with("Yes. Mary was sad"));
+
+    // A question the app answers itself is asked about the same way, not answered.
+    let mut e = SigmaEngine::new();
+    say(&mut e, "Bob was happy. Anna met Bob at the station.");
+    let q = e.resolve_in_conversation("Was he happy?");
+    assert_eq!(q, "Was he happy?");
+    let answer = e.answer_in_conversation(&q);
+    assert_eq!(e.finish_question("Was he happy?", &q, answer).unwrap(), "Who do you mean by \"he\": Bob or Anna?");
+    // The question is answered once the user says who.
+    assert!(say(&mut e, "Bob").starts_with("Yes. Bob was happy"));
+
+    // When the guess agrees with who was named last, there is nothing to choose between.
+    let mut e = SigmaEngine::new();
+    let r = e.converse("Mary met Tom. She was happy.");
+    assert!(r.resolved.ends_with("Mary was happy."), "{}", r.resolved);
+
+    // A family word is not a guess: it rules out without a question.
+    let mut e = SigmaEngine::new();
+    let r = e.converse("My sister met Tom. He was happy.");
+    assert!(r.resolved.ends_with("Tom was happy."), "{}", r.resolved);
+
+    // What someone owns says nothing of them: the mother's doctor may be "he".
+    let mut e = SigmaEngine::new();
+    let r = e.converse("My mother's doctor called me. He was kind.");
+    assert!(r.resolved.ends_with("doctor was kind."), "{}", r.resolved);
+
+    // Names given to both are not guessed at all.
+    let mut e = SigmaEngine::new();
+    let r = e.converse("Ashley met Mary. He was late.");
+    assert!(r.resolved.ends_with("Ashley was late."), "{}", r.resolved);
 }
