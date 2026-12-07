@@ -361,6 +361,26 @@ impl Dynamics {
         self.laws.iter().any(|l| signature(&l.head.0) == sig)
     }
 
+    /// What brings `fact` about without an action: the conditions of every process whose
+    /// effect it is and the body of every law whose head it is, grounded by `fact` (the kettle
+    /// on and full, for `boiled(kettle)`). `None` when one of them has a variable `fact` does
+    /// not bind (a law that chains through something else), so what it needs is not known.
+    pub fn causes(&self, fact: &Fact) -> Option<Vec<Fact>> {
+        let mut out = Vec::new();
+        let processes = self.processes.iter().map(|p| (&p.effect, &p.conditions));
+        let laws = self.laws.iter().map(|l| (&l.head, &l.body));
+        for (effect, conditions) in processes.chain(laws) {
+            let mut b = Binding::new();
+            if effect.1 != fact.1 || !unify(&effect.0, &fact.0, &mut b) {
+                continue;
+            }
+            for (a, x) in conditions {
+                out.push((ground(a, &b)?, *x));
+            }
+        }
+        Some(out)
+    }
+
     /// Recomputes the derived facts of `state` from the others: drops them, then applies the
     /// laws until nothing new follows.
     pub fn close(&self, state: &mut State) {
