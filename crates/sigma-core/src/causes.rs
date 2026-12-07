@@ -147,9 +147,9 @@ impl Causes {
             if holds(before, f) {
                 continue;
             }
-            c.chances += 1;
+            c.chances = c.chances.saturating_add(1);
             if holds(after, f) {
-                c.followed += 1;
+                c.followed = c.followed.saturating_add(1);
                 c.held_when_followed = match c.held_when_followed.take() {
                     // A candidate first seen now: what holds is all that is known.
                     None if c.followed == 1 => Some(now.clone()),
@@ -261,8 +261,8 @@ impl Background {
                 continue;
             }
             let (chances, followed) = by_action.entry(action.to_string()).or_default();
-            *chances += 1;
-            *followed += u32::from(holds(after, f));
+            *chances = chances.saturating_add(1);
+            *followed = followed.saturating_add(u32::from(holds(after, f)));
         }
     }
 
@@ -274,30 +274,76 @@ impl Background {
             .get(fact)?
             .iter()
             .filter(|(a, _)| *a != action)
-            .fold((0, 0), |(c, f), (_, (c2, f2))| (c + c2, f + f2));
+            .fold((0u64, 0u64), |(c, f), (_, &(c2, f2))| (c + u64::from(c2), f + u64::from(f2)));
         (chances > 0).then(|| followed as f32 / chances as f32)
     }
 }
 
-/// The chance of at least `k` successes in `n` tries that each succeed with chance `p`.
+/// The chance of at least `k` successes in `n` tries that each succeed with chance `p` (the
+/// upper tail of the binomial distribution).
+///
+/// Worked out in log space, so that it stays accurate however many tries there are: a
+/// probability such as `(1 − p)^n` underflows to 0 once `n` is in the thousands, and a sum of
+/// underflowed terms would make every result look like chance. The terms are summed from the
+/// end of the distribution where they shrink away from its mode: the upper tail itself when
+/// `k` is at or above the mode, otherwise the lower tail, which is then subtracted from 1 (it is
+/// small there, so nothing cancels). Summing stops once the terms are too small to matter.
 fn at_least(k: u32, n: u32, p: f64) -> f64 {
-    let p = p.clamp(0.0, 1.0);
-    let mut term = (1.0 - p).powi(n as i32); // P(X = 0)
-    let mut below = 0.0;
-    for i in 0..k.min(n + 1) {
-        below += term;
-        // P(X = i + 1) from P(X = i).
-        term = if p >= 1.0 {
-            if i + 1 == n {
-                1.0
-            } else {
-                0.0
-            }
-        } else {
-            term * (n - i) as f64 / (i + 1) as f64 * p / (1.0 - p)
-        };
+    let p = if p.is_nan() { 0.0 } else { p.clamp(0.0, 1.0) };
+    if k == 0 {
+        return 1.0;
     }
-    (1.0 - below).clamp(0.0, 1.0)
+    if k > n || p == 0.0 {
+        return 0.0;
+    }
+    if p == 1.0 {
+        return 1.0;
+    }
+    let (n_f, ln_p, ln_q) = (n as f64, p.ln(), (-p).ln_1p());
+    // ln P(X = i).
+    let ln_pmf = |i: u32| ln_choose(n, i) + i as f64 * ln_p + (n - i) as f64 * ln_q;
+    // P(X = i + 1) / P(X = i) < 1 exactly when i > (n + 1)p − 1.
+    if k as f64 >= (n_f + 1.0) * p - 1.0 {
+        ln_sum_from(ln_pmf(k), (k..n).map(|i| ((n - i) as f64 / (i + 1) as f64).ln() + ln_p - ln_q)).exp().min(1.0)
+    } else {
+        // P(X <= k − 1), summed from k − 1 down: P(X = i − 1) / P(X = i) < 1 for i < (n + 1)p.
+        let below =
+            ln_sum_from(ln_pmf(k - 1), (1..k).rev().map(|i| (i as f64 / (n - i + 1) as f64).ln() + ln_q - ln_p)).exp();
+        (1.0 - below).clamp(0.0, 1.0)
+    }
+}
+
+/// ln of a sum of terms that only shrink: the first term is `exp(first)`, and each next one is
+/// the one before times `exp(step)` (every step at most 0). Stops once a term is below 1e-17 of
+/// the first, which leaves out less than the precision of an `f64`.
+fn ln_sum_from(first: f64, steps: impl Iterator<Item = f64>) -> f64 {
+    const NEGLIGIBLE: f64 = -39.0; // ln(1e-17)
+    let (mut ln_term, mut sum) = (first, 1.0);
+    for step in steps {
+        ln_term += step;
+        let relative = ln_term - first;
+        if relative < NEGLIGIBLE {
+            break;
+        }
+        sum += relative.exp();
+    }
+    first + sum.ln()
+}
+
+/// ln of `n` choose `k`.
+fn ln_choose(n: u32, k: u32) -> f64 {
+    ln_factorial(n) - ln_factorial(k) - ln_factorial(n - k)
+}
+
+/// ln n!, exactly for small n and by Stirling's series beyond (relative error below 1e-15).
+fn ln_factorial(n: u32) -> f64 {
+    if n < 16 {
+        return (2..=n).map(|i| (i as f64).ln()).sum();
+    }
+    let x = n as f64;
+    let (x2, x3) = (x * x, x * x * x);
+    x * x.ln() - x + 0.5 * (2.0 * std::f64::consts::PI * x).ln() + 1.0 / (12.0 * x) - 1.0 / (360.0 * x3)
+        + 1.0 / (1260.0 * x3 * x2)
 }
 
 fn facts(state: &State) -> BTreeSet<Fact> {
@@ -340,13 +386,62 @@ mod tests {
         assert!(conditions.values().all(|g| !g.0.contains("sheets")));
     }
 
+    /// Small cases, against values worked out by hand.
     #[test]
     fn binomial_tail() {
-        assert!((at_least(2, 2, 0.5) - 0.25).abs() < 1e-9);
-        assert!((at_least(1, 3, 0.5) - 0.875).abs() < 1e-9);
+        assert!((at_least(2, 2, 0.5) - 0.25).abs() < 1e-12);
+        assert!((at_least(1, 3, 0.5) - 0.875).abs() < 1e-12);
+        assert!((at_least(5, 10, 0.5) - 0.623046875).abs() < 1e-12);
         assert_eq!(at_least(0, 3, 0.2), 1.0);
         assert_eq!(at_least(2, 2, 0.0), 0.0);
-        assert!((at_least(3, 3, 1.0) - 1.0).abs() < 1e-9);
+        assert_eq!(at_least(3, 3, 1.0), 1.0);
+        assert_eq!(at_least(4, 3, 0.5), 0.0);
+    }
+
+    /// Relative error of `got` from `want`.
+    fn off(got: f64, want: f64) -> f64 {
+        ((got - want) / want).abs()
+    }
+
+    /// Regression: the tail used to start from `(1 − p)^n`, which underflows to 0 after about a
+    /// thousand tries, so every result came out as chance (1.0) and no later effect could be
+    /// taken once the counts grew. The reference values are exact sums over big integers.
+    #[test]
+    fn binomial_tail_stays_accurate_with_many_tries() {
+        assert!(off(at_least(1500, 2000, 0.5), 7.371987614884475e-116) < 1e-9);
+        assert!(off(at_least(1000, 2000, 0.5), 0.5089195055729272) < 1e-9);
+        assert!(off(at_least(1050, 2000, 0.5), 0.013412073120140347) < 1e-9);
+        assert!(off(at_least(400, 1200, 0.3), 0.006795070897039746) < 1e-9);
+        assert!(off(at_least(300, 1200, 0.3), 0.9999465671008116) < 1e-9);
+        assert!(off(at_least(3, 5000, 0.001), 0.8754743458022516) < 1e-9);
+        assert!(off(at_least(20, 5000, 0.001), 3.378827708890364e-7) < 1e-9);
+        // 0.3^1200 is about 1e-627, below the smallest f64: the tail is 0, not 1.
+        assert_eq!(at_least(1200, 1200, 0.3), 0.0);
+        // Every count a u32 holds.
+        assert_eq!(at_least(u32::MAX, u32::MAX, 0.5), 0.0);
+        assert!(at_least(1, u32::MAX, 0.5) > 1.0 - 1e-12);
+    }
+
+    /// Regression: an effect found later is still taken after thousands of chances,
+    /// when it followed every time and other actions bring it about a third of the time.
+    #[test]
+    fn an_effect_is_still_found_after_many_cases() {
+        let window = fact("window(wordpad)", 1);
+        let mut c = Causes::default();
+        c.candidates.insert(
+            window.clone(),
+            Candidate {
+                chances: 3000,
+                followed: 3000,
+                held_when_followed: Some(BTreeSet::new()),
+                seen_when_followed: Some(BTreeSet::new()),
+                ..Default::default()
+            },
+        );
+        assert!(c.effects(|_| Some(0.3)).contains(&window));
+        // And noise, at the rate it has anywhere, is still no effect with as many cases.
+        c.candidates.get_mut(&window).unwrap().followed = 1520;
+        assert!(!c.effects(|_| Some(0.5)).contains(&window));
     }
 
     /// The window opening was hidden the first time (it was open already); it is an effect
