@@ -336,11 +336,8 @@ fn asks_who_a_pronoun_means_when_it_could_be_either() {
     say(&mut e, "the second one");
     assert_eq!(say(&mut e, "Why didn't the trophy fit in the suitcase?"), "Because the suitcase was too small.");
 
-    // Names and family words tell "he" from "she": nothing to ask.
-    assert_eq!(e.converse("Mary told Tom that she had won.").act, Act::Statement);
+    // Family words say who is "he" and who is "she": nothing to ask.
     assert_eq!(e.converse("My sister told my brother that he was late.").act, Act::Statement);
-    let r = e.converse("Mary met Tom. He was happy.");
-    assert!(r.resolved.ends_with("Tom was happy."), "{}", r.resolved);
     // One that fits, or a subject over what comes after a preposition: nothing to ask either.
     assert_eq!(e.converse("Mary went to Paris with her sister.").act, Act::Statement);
     assert_eq!(e.converse("I sold my car because it was old.").act, Act::Statement);
@@ -378,4 +375,65 @@ fn keeps_rules_and_commands_whole() {
     // A long fact is told as its plain parts, for deduction.
     let r = e.converse("Tom, an engineer, lives in Athens and works at the port.");
     assert!(r.told.len() >= 2, "{:?}", r.told);
+}
+
+#[test]
+fn a_first_name_is_only_a_guess_at_he_or_she() {
+    // Regression: a gender guessed from a first name used to decide who a pronoun was,
+    // silently ("Mary met Tom. He was happy." became "Tom was happy." because "Mary" is
+    // usually a woman's name, and a name the lists had wrong picked the wrong person). A guess
+    // now never decides: where it is what would choose, Sigma asks, the guess's pick first.
+    let mut e = SigmaEngine::new();
+    let r = e.converse("Mary met Tom. He was happy.");
+    assert_eq!(r.act, Act::Clarify, "{}", r.text);
+    assert!(r.text.ends_with("Who do you mean by \"he\": Tom or Mary?"), "{}", r.text);
+    assert!(r.said.iter().all(|s| !s.contains("happy")), "{:?}", r.said);
+    let r = e.converse("Tom");
+    assert_eq!(r.text, "Got it: Tom was happy.");
+    // What the user said is known, not guessed: the next "he" is Tom without a question.
+    let r = e.converse("He was also tired.");
+    assert_eq!((r.act, r.resolved.as_str()), (Act::Statement, "Tom was also tired."));
+
+    // In one sentence too: the name alone does not settle "she".
+    let mut e = SigmaEngine::new();
+    let r = e.converse("Mary told Tom that she had won.");
+    assert_eq!(r.text, "Who do you mean by \"she\": Mary or Tom?");
+    assert_eq!(e.converse("Mary").text, "Got it: Mary told Tom that Mary had won.");
+
+    // The only one named, but the name says otherwise: asked, and "yes" settles it.
+    let mut e = SigmaEngine::new();
+    say(&mut e, "Mary left early.");
+    assert_eq!(say(&mut e, "He was sad."), "Do you mean Mary by \"he\"?");
+    assert_eq!(say(&mut e, "yes"), "Got it: Mary was sad.");
+    assert!(say(&mut e, "Was he sad?").starts_with("Yes. Mary was sad"));
+
+    // A question the app answers itself is asked about the same way, not answered.
+    let mut e = SigmaEngine::new();
+    say(&mut e, "Bob was happy. Anna met Bob at the station.");
+    let q = e.resolve_in_conversation("Was he happy?");
+    assert_eq!(q, "Was he happy?");
+    let answer = e.answer_in_conversation(&q);
+    assert_eq!(e.finish_question("Was he happy?", &q, answer).unwrap(), "Who do you mean by \"he\": Bob or Anna?");
+    // The question is answered once the user says who.
+    assert!(say(&mut e, "Bob").starts_with("Yes. Bob was happy"));
+
+    // When the guess agrees with who was named last, there is nothing to choose between.
+    let mut e = SigmaEngine::new();
+    let r = e.converse("Mary met Tom. She was happy.");
+    assert!(r.resolved.ends_with("Mary was happy."), "{}", r.resolved);
+
+    // A family word is not a guess: it rules out without a question.
+    let mut e = SigmaEngine::new();
+    let r = e.converse("My sister met Tom. He was happy.");
+    assert!(r.resolved.ends_with("Tom was happy."), "{}", r.resolved);
+
+    // What someone owns says nothing of them: the mother's doctor may be "he".
+    let mut e = SigmaEngine::new();
+    let r = e.converse("My mother's doctor called me. He was kind.");
+    assert!(r.resolved.ends_with("doctor was kind."), "{}", r.resolved);
+
+    // Names given to both are not guessed at all.
+    let mut e = SigmaEngine::new();
+    let r = e.converse("Ashley met Mary. He was late.");
+    assert!(r.resolved.ends_with("Ashley was late."), "{}", r.resolved);
 }

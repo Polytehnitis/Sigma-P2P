@@ -446,7 +446,6 @@ const FEMALE: &[&str] = &[
     "jenny",
     "megan",
     "lauren",
-    "ashley",
     "samantha",
     "stephanie",
     "michelle",
@@ -469,7 +468,6 @@ const FEMALE: &[&str] = &[
     "priya",
     "fatima",
     "aisha",
-    "yuki",
     "mei",
     "ana",
     "carmen",
@@ -530,7 +528,6 @@ const MALE: &[&str] = &[
     "ethan",
     "lucas",
     "leo",
-    "max",
     "ben",
     "adam",
     "luke",
@@ -550,7 +547,6 @@ const MALE: &[&str] = &[
     "pablo",
     "ahmed",
     "omar",
-    "ali",
     "mohammed",
     "hugo",
     "felix",
@@ -578,7 +574,6 @@ const MALE: &[&str] = &[
     "giovanni",
     "luca",
     "pierre",
-    "jean",
     "karl",
     "lars",
     "sven",
@@ -587,7 +582,6 @@ const MALE: &[&str] = &[
     "raj",
     "hiroshi",
     "kenji",
-    "wei",
 ];
 const FEMALE_WORDS: &[&str] = &[
     "sister",
@@ -635,22 +629,55 @@ const MALE_WORDS: &[&str] = &[
     "gentleman",
 ];
 
-/// "he" or "she" for a person, from a common first name or a family word ("my sister").
-pub(super) fn gender(head: &str, mods: &[String]) -> Option<&'static str> {
-    let first = head.split(' ').next().unwrap_or(head);
-    if is(FEMALE, first) || is(FEMALE_WORDS, head) {
-        return Some("she");
+/// How Sigma knows whether a person is "he" or "she".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Known {
+    /// Said: a word that means it ("my sister", "the waiter"), or the user saying which person
+    /// they meant by "he" or "she".
+    Said,
+    /// Guessed: from a first name ("Mary"), or from a pronoun Sigma resolved itself. Names are
+    /// shared across genders and a resolution can be wrong, so a guess never decides who a
+    /// pronoun stands for on its own: where it would, Sigma asks.
+    Guessed,
+}
+
+/// "he" or "she" for a person, and how sure that is: a family word for the person ("my
+/// sister", or "my sister Anna", where the name is the head) is said; a first name is a guess.
+/// What someone owns says nothing about them ("my mother's doctor" is not "she").
+pub(super) fn gender(head: &str, mods: &[String], named: bool) -> Option<(&'static str, Known)> {
+    if is(FEMALE_WORDS, head) {
+        return Some(("she", Known::Said));
     }
-    if is(MALE, first) || is(MALE_WORDS, head) {
-        return Some("he");
+    if is(MALE_WORDS, head) {
+        return Some(("he", Known::Said));
     }
+    if !named {
+        return None;
+    }
+    // "my sister Anna": the word before the name says who she is.
     if mods.iter().any(|m| is(FEMALE_WORDS, m)) {
-        return Some("she");
+        return Some(("she", Known::Said));
     }
     if mods.iter().any(|m| is(MALE_WORDS, m)) {
-        return Some("he");
+        return Some(("he", Known::Said));
+    }
+    let first = head.split(' ').next().unwrap_or(head);
+    if is(FEMALE, first) {
+        return Some(("she", Known::Guessed));
+    }
+    if is(MALE, first) {
+        return Some(("he", Known::Guessed));
     }
     None
+}
+
+/// The gender a pronoun says its person is.
+pub(super) fn pronoun_gender(pronoun: &str) -> Option<&'static str> {
+    match pronoun {
+        "he" | "him" | "his" | "himself" => Some("he"),
+        "she" | "her" | "hers" | "herself" => Some("she"),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1205,14 +1232,19 @@ const CLAUSE_START: &[&str] = &[
 /// of grammar ("the trophy didn't fit in the suitcase because it was too small").
 const REASON: &[&str] = &["because", "so", "although", "though", "since", "as"];
 
-/// Whether a pronoun can stand for what was named.
+/// Whether a pronoun can stand for what was named. Only a gender that was said rules a
+/// person out; a guessed one does not (see [`Known`]).
 fn fits(pronoun: &str, m: &Mention) -> bool {
-    match pronoun {
-        "he" | "him" | "his" => m.person && !m.plural && m.gender != Some("she"),
-        "she" | "her" => m.person && !m.plural && m.gender != Some("he"),
-        "it" | "its" => !m.person && !m.plural,
-        _ => m.plural,
+    match pronoun_gender(pronoun) {
+        Some(g) => m.person && !m.plural && !matches!(m.gender, Some((x, Known::Said)) if x != g),
+        None if is(&["it", "its", "itself"], pronoun) => !m.person && !m.plural,
+        None => m.plural,
     }
+}
+
+/// Whether a guess says a person is not who a pronoun stands for ("Mary" for "he").
+fn guessed_otherwise(pronoun: &str, m: &Mention) -> bool {
+    pronoun_gender(pronoun).is_some_and(|g| matches!(m.gender, Some((x, Known::Guessed)) if x != g))
 }
 
 /// "It is raining", "it's late": an "it" that stands for nothing.
@@ -1272,17 +1304,22 @@ impl Conversation {
             if is(PRONOUN_FORMS, w) && i > 0 && !expletive(&t, i) {
                 let owner = w == "her" && r.np_continues(i + 1) || is(&["his", "its", "their"], w);
                 let object = !owner && (is(&["him", "them", "her"], w) || w == "it" && after_verb);
-                let mut fit: Vec<&(Mention, u8, usize)> = Vec::new();
+                let mut fit: Vec<(Mention, u8, usize)> = Vec::new();
                 for n in &named {
                     // "Tom said Bob saw him": not Bob.
                     let own_subject = object && n.1 == 0 && n.2 >= clause_start;
+                    let n = (self.with_known_gender(&n.0), n.1, n.2);
                     if fits(w, &n.0) && !own_subject && !fit.iter().any(|f| f.0.head == n.0.head) {
                         fit.push(n);
                     }
                 }
-                fit.sort_by_key(|n| n.1);
+                // Grammar's order; a guess only puts the one it favors first in the question.
+                fit.sort_by_key(|n| (n.1, guessed_otherwise(w, &n.0)));
                 let reason = clause_start > 0 && is(REASON, &t[clause_start - 1].low);
-                if fit.len() >= 2 && (fit[1].1 <= 1 || reason) {
+                // Where a guessed gender is what would tell them apart ("Mary told Tom that
+                // she had won"), the guess does not decide: ask.
+                let guess_decides = fit.len() >= 2 && fit.iter().any(|n| guessed_otherwise(w, &n.0));
+                if fit.len() >= 2 && (fit[1].1 <= 1 || reason || guess_decides) {
                     let fit: Vec<_> = fit.into_iter().take(3).collect();
                     return Some(Ambiguity {
                         pronoun: t[i].text.to_lowercase(),
@@ -1357,12 +1394,16 @@ impl Conversation {
         None
     }
 
-    /// The statement an ambiguous one becomes once the user says which they meant ("Bob",
-    /// "the first one", "I meant the suitcase"). `None` when the reply does not pick one.
-    pub(super) fn settle(&self, sentence: &str, a: &Ambiguity, reply: &str) -> Option<String> {
+    /// The statement (or question) an ambiguous one becomes once the user says which they
+    /// meant ("Bob", "the first one", "I meant the suitcase", "yes"), and which option that
+    /// was. `None` when the reply does not pick one.
+    pub(super) fn settle(&self, sentence: &str, a: &Ambiguity, reply: &str) -> Option<(String, usize)> {
         let words = words_of(reply);
         let has = |w: &str| words.iter().any(|x| x == w);
-        let pick = if has("first") || has("former") {
+        let pick = if a.options.len() == 1 && (has("yes") || has("yeah") || has("yep") || has("right")) {
+            // 'Do you mean Mary by "he"?' - "yes".
+            Some(0)
+        } else if has("first") || has("former") {
             Some(0)
         } else if has("second") || has("latter") || has("last") {
             Some(if has("second") { 1 } else { a.options.len() - 1 })
@@ -1383,7 +1424,8 @@ impl Conversation {
             }
         }?;
         let option = a.options.get(pick)?;
-        let t = tokenize(sentence.trim().trim_end_matches(['.', '!']));
+        let question = sentence.trim_end().ends_with('?');
+        let t = tokenize(sentence.trim().trim_end_matches(['.', '!', '?']));
         let x = t.get(a.at)?;
         let owner = x.low == "her" && (Reader { t: &t }).np_continues(a.at + 1) || is(&["his", "its", "their"], &x.low);
         let mut out: Vec<Tok> = t[..a.at].to_vec();
@@ -1393,8 +1435,66 @@ impl Conversation {
         }
         // "… that he was happy" -> "… that Bob was happy"; "they were" for one stays "were".
         out.extend_from_slice(&t[a.at + 1..]);
-        Some(sentence_of(&out))
+        let said = sentence_of(&out);
+        Some((if question { format!("{}?", said.trim_end_matches('.')) } else { said }, pick))
     }
+
+    /// A mention with what the conversation has learned of its gender since: what was said
+    /// wins over a guess.
+    pub(super) fn with_known_gender(&self, m: &Mention) -> Mention {
+        let learned = self.genders.get(&m.head).copied();
+        let gender = match (learned, m.gender) {
+            (Some(l @ (_, Known::Said)), _) => Some(l),
+            (_, Some(g @ (_, Known::Said))) => Some(g),
+            (Some(l), _) => Some(l),
+            (None, g) => g,
+        };
+        Mention { gender, ..m.clone() }
+    }
+
+    /// Who a pronoun said in a new sentence stands for ("Mary met Tom. He was happy."): the
+    /// most recent one it fits, unless a guessed gender says that one is not it; then Sigma
+    /// asks (the ones the guess favors first) instead of choosing.
+    pub(super) fn referent(&self, pronoun: &str) -> Reference {
+        if pronoun_gender(pronoun).is_none() {
+            let m = match pronoun {
+                "it" | "its" | "itself" => self.focus.iter().find(|m| !m.person && !m.plural),
+                "they" | "them" | "their" | "theirs" | "themselves" => {
+                    self.focus.iter().find(|m| m.plural).or_else(|| self.focus.front())
+                }
+                _ => None,
+            };
+            return m.map_or(Reference::Nobody, |m| Reference::One(m.clone()));
+        }
+        let fit: Vec<Mention> =
+            self.focus.iter().map(|m| self.with_known_gender(m)).filter(|m| fits(pronoun, m)).collect();
+        let Some(top) = fit.first() else { return Reference::Nobody };
+        if !guessed_otherwise(pronoun, top) {
+            return Reference::One(top.clone());
+        }
+        let mut options: Vec<Mention> =
+            fit.iter().filter(|m| !guessed_otherwise(pronoun, m)).take(2).cloned().collect();
+        options.push(top.clone());
+        Reference::Ask(options)
+    }
+
+    /// How Sigma asks which one the user meant.
+    pub(super) fn clarifying_question(a: &Ambiguity) -> String {
+        let options: Vec<String> = a.options.iter().map(|o| flip_perspective(o)).collect();
+        if let [only] = options.as_slice() {
+            return format!("Do you mean {only} by \"{}\"?", a.pronoun);
+        }
+        let who = if is(&["it", "its"], a.pronoun.as_str()) { "What" } else { "Who" };
+        format!("{who} do you mean by \"{}\": {}?", a.pronoun, join_or(&options))
+    }
+}
+
+/// Who a pronoun stands for.
+pub(super) enum Reference {
+    Nobody,
+    One(Mention),
+    /// Not sure: these, the most likely first.
+    Ask(Vec<Mention>),
 }
 
 /// Words said as a sentence.

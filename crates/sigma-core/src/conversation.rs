@@ -1810,8 +1810,8 @@ struct Mention {
     head: String,
     person: bool,
     plural: bool,
-    /// "he" or "she", once the user called it that.
-    gender: Option<&'static str>,
+    /// "he" or "she", and whether that was said or guessed.
+    gender: Option<(&'static str, rich::Known)>,
 }
 
 /// What a reply was.
@@ -1857,7 +1857,9 @@ pub struct Conversation {
     /// The last question the user asked, resolved, and the clause that answered it.
     last_question: Option<String>,
     last_answer: Option<Clause>,
-    genders: BTreeMap<String, &'static str>,
+    genders: BTreeMap<String, (&'static str, rich::Known)>,
+    /// A pronoun in the utterance just resolved that Sigma could not settle without guessing.
+    unsure: Option<Ambiguity>,
 }
 
 /// What a greeting or other social utterance is.
@@ -2212,7 +2214,7 @@ impl Conversation {
         }
         let capital = p.text.split_whitespace().last().is_some_and(|w| w.starts_with(|c: char| c.is_uppercase()));
         let person = (p.name || capital)
-            && (!wordnet().has(&p.head, Pos::Noun) || rich::gender(&p.head, &[]).is_some())
+            && (!wordnet().has(&p.head, Pos::Noun) || rich::gender(&p.head, &[], true).is_some())
             || wordnet().is_a(&p.head, "person")
             || p.mods.iter().any(|m| {
                 wordnet().is_a(m, "person")
@@ -2237,9 +2239,8 @@ impl Conversation {
         } else {
             lower_first(&definite(&p.text))
         };
-        let gender =
-            self.genders.get(&p.head).copied().or_else(|| person.then(|| rich::gender(&p.head, &p.mods)).flatten());
-        Some(Mention { text, head: p.head.clone(), person, plural: p.plural, gender })
+        let gender = person.then(|| rich::gender(&p.head, &p.mods, p.name || capital)).flatten();
+        Some(self.with_known_gender(&Mention { text, head: p.head.clone(), person, plural: p.plural, gender }))
     }
 
     fn notice_clause(&mut self, c: &Clause) {
@@ -2255,26 +2256,10 @@ impl Conversation {
         }
     }
 
-    /// The entity a pronoun stands for, if the conversation has one.
-    fn referent(&self, pronoun: &str) -> Option<&Mention> {
-        match pronoun {
-            "he" | "him" | "his" | "himself" => {
-                self.focus.iter().find(|m| m.person && !m.plural && m.gender != Some("she"))
-            }
-            "she" | "her" | "hers" | "herself" => {
-                self.focus.iter().find(|m| m.person && !m.plural && m.gender != Some("he"))
-            }
-            "it" | "its" | "itself" => self.focus.iter().find(|m| !m.person && !m.plural),
-            "they" | "them" | "their" | "theirs" | "themselves" => {
-                self.focus.iter().find(|m| m.plural).or_else(|| self.focus.front())
-            }
-            _ => None,
-        }
-    }
-
     /// The utterance with third-person pronouns replaced by what they stand for, and "what
     /// about X?" asked again in full. The user's own words are kept otherwise.
     pub fn resolve(&mut self, text: &str) -> String {
+        self.unsure = None;
         // Idioms are read for what they mean ("kicked the bucket" is "died").
         let plain = rich::literal(text);
         let trimmed = plain.as_deref().unwrap_or(text).trim();
@@ -2308,9 +2293,22 @@ impl Conversation {
                 out.push(x.clone());
                 continue;
             }
-            let Some(m) = self.referent(w).cloned() else {
-                out.push(x.clone());
-                continue;
+            let m = match self.referent(w) {
+                rich::Reference::One(m) => m,
+                rich::Reference::Nobody => {
+                    out.push(x.clone());
+                    continue;
+                }
+                rich::Reference::Ask(options) => {
+                    // Only a guess would say who: the utterance is kept as said, and asked about.
+                    self.unsure = Some(Ambiguity {
+                        pronoun: x.low.clone(),
+                        at: k,
+                        options: options.iter().map(|m| m.text.clone()).collect(),
+                        heads: options.iter().map(|m| m.head.clone()).collect(),
+                    });
+                    return trimmed.to_string();
+                }
             };
             changed = true;
             let owner = is(&["his", "its", "their"], w) || possessive_her;
@@ -2322,11 +2320,11 @@ impl Conversation {
                 }
                 out.push(piece);
             }
-            // Remember what the user called it.
-            if is(&["he", "him", "his"], w) {
-                self.genders.insert(m.head.clone(), "he");
-            } else if is(&["she", "her"], w) {
-                self.genders.insert(m.head.clone(), "she");
+            // Remember what the user called it: a guess, since Sigma chose whom it meant.
+            if let Some(g) = rich::pronoun_gender(w) {
+                if !self.genders.get(&m.head).is_some_and(|(_, k)| *k == rich::Known::Said) {
+                    self.genders.insert(m.head.clone(), (g, rich::Known::Guessed));
+                }
             }
         }
         if !changed {
@@ -2597,6 +2595,14 @@ impl Conversation {
     pub fn complete_pending(&mut self, text: &str) -> Option<(String, Pending)> {
         let pending = self.pending.take()?;
         let t = text.trim().trim_end_matches(['.', '!']).trim();
+        if let Pending::Pronoun { sentence, ambiguity } = &pending {
+            // "Tom", "the second one", "yes": the user said who, so that is known now.
+            let (settled, pick) = self.settle(sentence, ambiguity, t)?;
+            if let Some(g) = rich::pronoun_gender(&ambiguity.pronoun) {
+                self.genders.insert(ambiguity.heads[pick].clone(), (g, rich::Known::Said));
+            }
+            return Some((settled, pending));
+        }
         if t.ends_with('?') || t.is_empty() || social(t).is_some_and(|s| !matches!(s, Social::No)) {
             return None;
         }
@@ -2640,10 +2646,8 @@ impl Conversation {
                 };
                 Some((format!("{} {be} {body}.", capitalize(phrase)), pending))
             }
-            Pending::Pronoun { sentence, ambiguity } => {
-                let settled = self.settle(sentence, ambiguity, t)?;
-                Some((settled, pending))
-            }
+            // Settled above.
+            Pending::Pronoun { .. } => None,
             Pending::Reason { clause } => {
                 let body = t.strip_prefix("because ").or_else(|| t.strip_prefix("Because ")).unwrap_or(t);
                 if !clause_ahead(&tokenize(body)) {
@@ -2933,6 +2937,10 @@ impl crate::SigmaEngine {
     /// the web): what was not answered gets [`unknown_reply`](Self::unknown_reply) when it
     /// reads as a question, and the turn is recorded. `None` when there is nothing to say.
     pub fn finish_question(&mut self, said: &str, resolved: &str, answer: Option<String>) -> Option<String> {
+        // A pronoun only a guess would settle: asked about, not answered.
+        if let Some(a) = self.conversation.unsure.take() {
+            return Some(self.clarify(said, resolved.to_string(), a, true).text);
+        }
         let reply = match answer {
             Some(a) => {
                 self.conversation.last_answer = self.conversation.answer(resolved).map(|(_, c)| c);
@@ -3137,6 +3145,11 @@ impl crate::SigmaEngine {
             return Response { text: reply, act: Act::Social, resolved: text.to_string(), ..Default::default() };
         }
         let resolved = self.conversation.resolve(text);
+        // "Mary met Tom. He …": who "he" is would only be a guess.
+        if let Some(a) = self.conversation.unsure.take() {
+            let question = resolved.trim_end().ends_with('?');
+            return self.clarify(text, resolved, a, question);
+        }
         let lower = resolved.trim().to_lowercase();
         // "Why?", "how come?": the reason behind the last answer.
         if is(
@@ -3187,13 +3200,7 @@ impl crate::SigmaEngine {
         self.conversation.set_pending(None);
         // "Bob told Tom that he had won": who won is asked, not guessed.
         if let Some(a) = self.conversation.ambiguous_pronoun(&resolved) {
-            let who = if is(&["it", "its"], a.pronoun.as_str()) { "What" } else { "Who" };
-            let options: Vec<String> = a.options.iter().map(|o| flip_perspective(o)).collect();
-            let reply = format!("{who} do you mean by \"{}\": {}?", a.pronoun, join_or(&options));
-            let pending = Pending::Pronoun { sentence: resolved.clone(), ambiguity: a };
-            self.conversation.record(text, &resolved, &reply, false);
-            self.conversation.set_pending(Some(pending));
-            return Response { text: reply, act: Act::Clarify, resolved, ..Default::default() };
+            return self.clarify(text, resolved, a, false);
         }
         let told_before = self.told().entries().len();
         let mut told = self.tell(&resolved);
@@ -3298,6 +3305,16 @@ impl crate::SigmaEngine {
         }
     }
 
+    /// Asks which one a pronoun stands for, and waits for the answer (see
+    /// [`Conversation::complete_pending`]).
+    fn clarify(&mut self, said: &str, resolved: String, a: Ambiguity, question: bool) -> Response {
+        let reply = Conversation::clarifying_question(&a);
+        let pending = Pending::Pronoun { sentence: resolved.clone(), ambiguity: a };
+        self.conversation.record(said, &resolved, &reply, question);
+        self.conversation.set_pending(Some(pending));
+        Response { text: reply, act: Act::Clarify, resolved, ..Default::default() }
+    }
+
     /// "Tell me about Mary": what was said and told about it, and what the knowledge says.
     fn describe(&self, about: &str) -> String {
         let Some((p, _)) = (Reader { t: &tokenize(about) }).np(0, true) else {
@@ -3321,9 +3338,9 @@ impl crate::SigmaEngine {
         // After the first sentence, the subject is said as a pronoun.
         let pronoun = if p.plural {
             "They"
-        } else if self.conversation.genders.get(&p.head) == Some(&"he") {
+        } else if self.conversation.genders.get(&p.head).is_some_and(|(g, _)| *g == "he") {
             "He"
-        } else if self.conversation.genders.get(&p.head) == Some(&"she") {
+        } else if self.conversation.genders.get(&p.head).is_some_and(|(g, _)| *g == "she") {
             "She"
         } else if p.name && !wordnet().has(&p.head, Pos::Noun) {
             ""
