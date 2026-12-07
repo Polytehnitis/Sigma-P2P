@@ -408,6 +408,9 @@ pub struct SigmaEngine {
     /// Initial flat weights of each skill.
     initial: HashMap<String, Vec<f32>>,
     pub goal_stack: Vec<String>,
+    /// Goals reached while others on the stack were still open: watched, and opened again when
+    /// they are seen undone (bringing another app to the front hid the one that had to be).
+    reached: Vec<String>,
     trace: Option<Trace>,
     last: Option<LastDecision>,
     /// Perception buffer: soft evidence that lasts one decision cycle.
@@ -1089,11 +1092,42 @@ impl SigmaEngine {
     }
 
     /// Removes every goal/subgoal that working memory now holds true.
+    ///
+    /// A goal reached while others were still open stays watched until the stack is empty:
+    /// when it is seen not to hold any more (something done for a later goal undid it), it
+    /// goes back on the stack, so all of a request holds at the end, not each part once.
     pub fn pop_satisfied_goals(&mut self) -> Vec<String> {
-        let (done, open) = std::mem::take(&mut self.goal_stack)
+        if self.goal_stack.is_empty() {
+            self.reached.clear();
+        }
+        let undone: Vec<String> = std::mem::take(&mut self.reached)
+            .into_iter()
+            .filter(|g| {
+                let seen_undone = self.index.get(g).is_some_and(|&v| self.vars[v].evidence == Some(0));
+                if !seen_undone {
+                    self.reached.push(g.clone());
+                }
+                seen_undone
+            })
+            .collect();
+        for g in undone {
+            if !self.goal_stack.contains(&g) {
+                self.goal_stack.push(g);
+            }
+        }
+        let (done, open): (Vec<String>, Vec<String>) = std::mem::take(&mut self.goal_stack)
             .into_iter()
             .partition(|g| self.index.get(g).is_some_and(|&v| self.satisfied(v)));
         self.goal_stack = open;
+        if self.goal_stack.is_empty() {
+            self.reached.clear();
+        } else {
+            for g in &done {
+                if !self.reached.contains(g) {
+                    self.reached.push(g.clone());
+                }
+            }
+        }
         done
     }
 
@@ -2309,6 +2343,8 @@ mod tests_rl;
 mod tests_rosie;
 #[cfg(test)]
 mod tests_routines;
+#[cfg(test)]
+mod tests_seeing;
 #[cfg(test)]
 mod tests_smaller;
 #[cfg(test)]

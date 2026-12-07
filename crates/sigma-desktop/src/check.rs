@@ -82,6 +82,8 @@ pub struct CheckTiming {
     pub close: Duration,
     /// For a click to change something.
     pub click: Duration,
+    /// For the system's search to open, and then to find the name (`desktop.open`).
+    pub search: Duration,
 }
 
 impl Default for CheckTiming {
@@ -91,6 +93,7 @@ impl Default for CheckTiming {
             open: Duration::from_secs(8),
             close: Duration::from_secs(3),
             click: Duration::from_millis(1500),
+            search: Duration::from_millis(400),
         }
     }
 }
@@ -98,7 +101,13 @@ impl Default for CheckTiming {
 impl CheckTiming {
     /// No waiting at all (tests).
     pub fn instant() -> Self {
-        Self { poll: Duration::ZERO, open: Duration::ZERO, close: Duration::ZERO, click: Duration::ZERO }
+        Self {
+            poll: Duration::ZERO,
+            open: Duration::ZERO,
+            close: Duration::ZERO,
+            click: Duration::ZERO,
+            search: Duration::ZERO,
+        }
     }
 }
 
@@ -216,6 +225,9 @@ impl DesktopControl {
             DesktopAction::Open(name) => self.open_checked(name, bounds),
             DesktopAction::Close(name) => self.close_checked(name.as_deref()),
             DesktopAction::ClickOn { button, count, name } => self.click_on_checked(*button, *count, name, bounds),
+            DesktopAction::TypeIn { app, .. } | DesktopAction::KeyIn { app, .. } => {
+                self.in_window_checked(action, app, here, bounds)
+            }
             _ => match self.run(action, here, bounds) {
                 Err(e) => ActionReport::failed(e),
                 Ok(()) => self.check_pointer(action, &done),
@@ -229,6 +241,36 @@ impl DesktopControl {
 
     /// A move or a click at a point: the pointer has to be there. A move that fell short is
     /// made again once; a pointer still elsewhere is reported, not hidden.
+    /// Types or presses keys in `app`'s window: brought to the front first, and checked to be
+    /// in front before anything is typed, so nothing goes to another window.
+    fn in_window_checked(
+        &mut self,
+        action: &DesktopAction,
+        app: &str,
+        here: (i32, i32),
+        bounds: Bounds,
+    ) -> ActionReport {
+        let done = action.describe();
+        if let Err(e) = self.screen.focus_window(app) {
+            return ActionReport::failed(format!("I couldn't {done}: {e}"));
+        }
+        if let Ok(windows) = self.screen.windows() {
+            if !windows.first().is_some_and(|w| names_match(w, app)) {
+                let front = windows.first().map_or("nothing".to_string(), |w| format!("\"{}\"", w.title));
+                return ActionReport::failed(format!("I couldn't {done}: {front} stayed in front, so I typed nothing"));
+            }
+        }
+        let inner = match action {
+            DesktopAction::TypeIn { text, .. } => DesktopAction::TypeText(text.clone()),
+            DesktopAction::KeyIn { keys, .. } => DesktopAction::KeyChord(keys.clone()),
+            other => other.clone(),
+        };
+        match self.run(&inner, here, bounds) {
+            Ok(()) => ActionReport::unchecked(done),
+            Err(e) => ActionReport::failed(e),
+        }
+    }
+
     fn check_pointer(&mut self, action: &DesktopAction, done: &str) -> ActionReport {
         let target = match action {
             DesktopAction::MoveTo { x, y } | DesktopAction::Click { at: Some((x, y)), .. } => (*x, *y),
