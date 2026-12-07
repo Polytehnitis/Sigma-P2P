@@ -60,7 +60,7 @@ impl SigmaEngine {
 
     fn activation_of_var(&self, v: usize, d: f32) -> Option<f32> {
         let uses: &VecDeque<u64> = self.wm_uses.get(&v)?;
-        let sum: f32 = uses.iter().map(|&t| ((self.wm_cycle - t + 1) as f32).powf(-d)).sum();
+        let sum: f32 = uses.iter().map(|&t| ((self.wm_cycle.saturating_sub(t) + 1) as f32).powf(-d)).sum();
         (sum > 0.0).then(|| sum.ln())
     }
 

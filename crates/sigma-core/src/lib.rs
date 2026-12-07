@@ -618,6 +618,12 @@ impl SigmaEngine {
 
     /// Adds a predicate, or checks it agrees with the one already known.
     pub fn register_predicate(&mut self, p: &PredicateSchema) -> Result<usize, &'static str> {
+        // Every inference allocates each variable's domain: an empty one has no distribution,
+        // and one past the largest factor table no skill can use (a predicate synced from a
+        // paired device is registered here too, on every start).
+        if p.domain_size == 0 || p.domain_size > MAX_TABLE_LEN {
+            return Err("predicate domain size out of bounds");
+        }
         match self.index.get(&p.name) {
             Some(&v) if self.vars[v].schema != *p => Err("predicate schema conflict"),
             Some(&v) => Ok(v),
@@ -996,13 +1002,18 @@ impl SigmaEngine {
         if particles.values.len() != particles.weights.len() {
             return Err("particle values and weights differ in length");
         }
+        // Only the particles that carry weight: a non-finite value or weight among the others
+        // would otherwise reach the kernel density the particle path builds from them.
+        let mut kept = Particles { values: Vec::new(), weights: Vec::new() };
         for (&x, &w) in particles.values.iter().zip(&particles.weights) {
             if w.is_finite() && w > 0.0 {
                 dist[self.region_of(name, x)?] += w;
+                kept.values.push(x);
+                kept.weights.push(w);
             }
         }
         self.perceive(name, &dist)?;
-        self.particle_percepts.insert(self.index[name], particles.clone());
+        self.particle_percepts.insert(self.index[name], kept);
         Ok(())
     }
 
@@ -1273,7 +1284,7 @@ impl SigmaEngine {
                 *m = one_hot(usize::from(Some(v) == selected), m.len());
             }
         }
-        appraisal.control = selected.map_or(0.0, |v| p2[v][1]);
+        appraisal.control = selected.and_then(|v| p2[v].get(1).copied()).unwrap_or(0.0);
         let stuck = decision_impasse.as_ref().is_some_and(|d| !d.resolved && d.kind != ImpasseKind::NoChange);
         self.appraisal = self.appraise(appraisal, stuck);
         let attended_skills = match &self.attended {
@@ -2035,19 +2046,22 @@ pub(crate) fn gradient_step(f: &mut FactorNode, inbound: &[Vec<f32>], rate: f32)
     if z <= 0.0 || !z.is_finite() {
         return None;
     }
-    // Step on p = w / mass, then renormalize each group and restore its mass.
+    // Step on p = w / mass, then renormalize each group and restore its mass. A group with no
+    // mass (a conditional row of zeros: a parent value the function rules out) has no
+    // distribution to step on and no mass to restore, so it stays zero (and is floored to
+    // `MIN_WEIGHT` below, as every zero is); dividing by its mass would make it NaN.
     let mut stepped: Vec<(usize, f32)> = f
         .table
         .indexed_iter()
         .zip(&q)
         .map(|((idx, &w), &q)| {
             let g = groups(idx.slice());
-            (g, w / mass[g] + rate * q / q_sum)
+            (g, if mass[g] > 0.0 { w / mass[g] + rate * q / q_sum } else { 0.0 })
         })
         .collect();
     let mut sums = vec![0.0f32; n_groups];
     stepped.iter().for_each(|&(g, p)| sums[g] += p);
-    stepped.iter_mut().for_each(|(g, p)| *p = *p / sums[*g] * mass[*g]);
+    stepped.iter_mut().for_each(|(g, p)| *p = if sums[*g] > 0.0 { *p / sums[*g] * mass[*g] } else { 0.0 });
     f.table.iter_mut().zip(stepped).for_each(|(w, (_, p))| *w = p.clamp(MIN_WEIGHT, MAX_FACTOR_VALUE));
     Some(z)
 }
@@ -2255,6 +2269,8 @@ mod tests_actions;
 mod tests_activation;
 #[cfg(test)]
 mod tests_affine;
+#[cfg(test)]
+mod tests_audit;
 #[cfg(test)]
 mod tests_autonomy;
 #[cfg(test)]

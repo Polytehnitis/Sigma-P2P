@@ -203,7 +203,11 @@ impl NeuralNet {
     /// Shape and bounds checks: a chain of layers ending in one output, finite parameters.
     pub fn check(&self, inputs: usize) -> Result<(), &'static str> {
         let chained = self.layers.windows(2).all(|w| w[0].outputs == w[1].inputs);
-        let shaped = self.layers.iter().all(|l| l.weights.len() == l.inputs * l.outputs && l.bias.len() == l.outputs);
+        // Sizes come from skills peers send: an overflowing product is malformed, not a panic.
+        let shaped = self
+            .layers
+            .iter()
+            .all(|l| l.inputs.checked_mul(l.outputs) == Some(l.weights.len()) && l.bias.len() == l.outputs);
         let finite = self.layers.iter().flat_map(|l| l.weights.iter().chain(&l.bias)).all(|w| w.is_finite());
         if self.layers.is_empty()
             || self.layers.len() > MAX_LAYERS
