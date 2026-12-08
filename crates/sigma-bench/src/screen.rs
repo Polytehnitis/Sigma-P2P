@@ -4,10 +4,17 @@
 //! app windows sits behind the same keyboard, mouse and screen interfaces as the user's real one
 //! ([`sigma_desktop::InputDevice`] and [`sigma_desktop::Screen`]), and Sigma acts and looks
 //! through [`DesktopControl`], the code that drives the real desktop. Opening an app goes through
-//! the Start search (the Windows key, the name, Enter); a pop-up's "Later" is found among the
-//! screen's buttons by name and clicked with the mouse; what Sigma knows of the desktop is what
-//! [`DesktopControl::observe`] reads off the window list and the front window's buttons
+//! the Start search (the Windows key, the name, Enter); what Sigma knows of the desktop is what
+//! [`DesktopControl::observe`] reads off the window list and the buttons on screen
 //! ([`sigma_desktop::screen_facts`]).
+//!
+//! The desktop names nothing on screen for Sigma, as macOS and Linux do not: its buttons are
+//! only pixels. Each screenshot is drawn as the desktop stands (windows with their titles and
+//! menus, the pop-up with its message and framed buttons, a little noise on every pixel), and
+//! Sigma reads it with an OCR ([`crate::ocr::Reader`]) and finds the framed boxes with text in
+//! them ([`sigma_vision`]'s layout), the way it would on a screen nobody labelled. A pop-up's
+//! "Later" is a button because Sigma read "Later" inside a frame, and it is clicked where Sigma
+//! read the word.
 //!
 //! * **Apps.** Notepad and Paint are shown in the demonstrations; WordPad and Sheets never are.
 //!   Each app's window holds one document, `*memo.txt - Notepad` while it has unsaved changes.
@@ -26,6 +33,7 @@
 //! before (which app is focused, whether the screen changed), screen facts at the start of a
 //! task only (acting without looking), and screen facts after every action.
 
+use crate::ocr::{draw_text, text_width, Canvas};
 use crate::{Outcome, Report, Split, SLACK};
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -33,9 +41,10 @@ use rand::{Rng, SeedableRng};
 use sigma_core::desktop::{Key, MouseButton};
 use sigma_core::{PredicateOptions, PredicateRole, PredicateSchema, SigmaEngine};
 use sigma_desktop::{
-    Bounds, CheckTiming, DesktopControl, Frame, InputDevice, Press, Screen, ScreenItem, WindowInfo, APP_PREFIX,
-    MOMENTARY, SCREEN_CHANGED, USER_MOVED_MOUSE,
+    Bounds, CheckTiming, DesktopControl, Frame, InputDevice, Press, Screen, WindowInfo, APP_PREFIX, MOMENTARY,
+    SCREEN_CHANGED, USER_MOVED_MOUSE,
 };
+use sigma_vision::Rect;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -51,13 +60,22 @@ const APPS: [(&str, &str, &str); 4] = [
 const SEEN: [usize; 2] = [0, 1];
 /// The apps no demonstration touches.
 const UNSEEN: [usize; 2] = [2, 3];
-/// The pop-up: its title, its app, and its buttons with where they are.
+/// The pop-up: its title, its app, where it is, its message, and its buttons with where they
+/// are (x, y, width, height). Only "Later" does anything.
 const POPUP_TITLE: &str = "Updates are ready";
 const POPUP_APP: &str = "Updater";
-const POPUP_BUTTONS: [(&str, (i32, i32)); 2] = [("Later", (560, 400)), ("Restart now", (720, 400))];
+/// A rectangle on screen: x, y, width, height.
+type Area = (i32, i32, i32, i32);
+const POPUP: Area = (150, 110, 340, 140);
+const POPUP_MESSAGE: &str = "Restart to finish installing them.";
+const POPUP_BUTTONS: [(&str, Area); 2] = [("Later", (230, 200, 90, 30)), ("Restart now", (340, 200, 120, 30))];
 /// What the screen measures.
-const WIDTH: u32 = 1280;
-const HEIGHT: u32 = 720;
+const WIDTH: u32 = 640;
+const HEIGHT: u32 = 360;
+/// Each app's window: where it is (one step down and right per app) and how big.
+const WINDOW_SIZE: (i32, i32) = (380, 220);
+/// Noise added to every pixel of a screenshot, at most, per channel.
+const NOISE: u8 = 8;
 /// Looks at the window list a slow app takes to show its window: longer than
 /// `desktop.open` waits, so its window appears when Sigma next looks.
 const SLOW_LOOKS: u8 = 2;
@@ -227,6 +245,8 @@ struct Machine {
     rng: StdRng,
     next_id: u64,
     ids: [u64; 4],
+    /// Screenshots taken, so each gets noise of its own.
+    shots: u64,
 }
 
 impl Machine {
@@ -242,6 +262,7 @@ impl Machine {
             rng: StdRng::seed_from_u64(0x5C4E_E115),
             next_id: 1,
             ids: [0; 4],
+            shots: 0,
         }
     }
 
@@ -294,6 +315,44 @@ impl Machine {
         let (shown, _, doc) = APPS[app];
         format!("{}{doc} - {shown}", if self.desk.edited[app] { "*" } else { "" })
     }
+
+    /// A screenshot: the desktop's background, each open window back to front (a frame, the
+    /// title in its title bar, a menu line, what was typed), then the pop-up when it is up (its
+    /// title, its message, its two framed buttons), all with dark text on light grey and a
+    /// little noise, different in every shot.
+    fn draw(&mut self) -> Canvas {
+        let mut c = Canvas::new(WIDTH, HEIGHT, [52, 96, 140]);
+        let ink = [28, 30, 36];
+        for &a in self.desk.z.iter().rev() {
+            let (x, y) = (24 + 64 * a as i32, 24 + 36 * a as i32);
+            let r = Rect::new(x, y, WINDOW_SIZE.0, WINDOW_SIZE.1);
+            c.fill(r, [246, 246, 243]);
+            // The title bar is a shade darker than the window, too little to be an edge.
+            c.fill(Rect::new(x, y, r.w, 22), [228, 230, 234]);
+            c.frame(r, 1, [96, 98, 104]);
+            draw_text(&mut c, x + 8, y + 7, &self.title(a), 1, ink);
+            draw_text(&mut c, x + 8, y + 30, "File   Edit   View   Help", 1, ink);
+            if self.desk.edited[a] {
+                draw_text(&mut c, x + 8, y + 52, "hello", 1, ink);
+            }
+        }
+        if self.desk.popup {
+            let (x, y, w, h) = POPUP;
+            c.fill(Rect::new(x, y, w, h), [250, 250, 250]);
+            c.frame(Rect::new(x, y, w, h), 2, [70, 72, 78]);
+            draw_text(&mut c, x + 16, y + 12, POPUP_TITLE, 2, ink);
+            draw_text(&mut c, x + 16, y + 46, POPUP_MESSAGE, 1, ink);
+            for (label, (bx, by, bw, bh)) in POPUP_BUTTONS {
+                c.fill(Rect::new(bx, by, bw, bh), [236, 237, 240]);
+                c.frame(Rect::new(bx, by, bw, bh), 1, [90, 92, 98]);
+                let tx = bx + (bw - text_width(label, 1)) / 2;
+                draw_text(&mut c, tx, by + (bh - 7) / 2, label, 1, ink);
+            }
+        }
+        self.shots += 1;
+        c.noise(0x5C4E_E115 ^ self.shots, NOISE);
+        c
+    }
 }
 
 #[derive(Clone)]
@@ -313,8 +372,8 @@ impl InputDevice for Sim {
         let mut m = self.0.lock().unwrap();
         if button == MouseButton::Left && press == Press::Click && m.desk.popup {
             let (x, y) = m.cursor;
-            let (_, (bx, by)) = POPUP_BUTTONS[0];
-            if (x - bx).abs() <= 40 && (y - by).abs() <= 14 {
+            let (_, (bx, by, bw, bh)) = POPUP_BUTTONS[0];
+            if (bx..bx + bw).contains(&x) && (by..by + bh).contains(&y) {
                 m.desk.popup = false;
             }
         }
@@ -377,27 +436,11 @@ impl Screen for Sim {
         Ok(Bounds { x: 0, y: 0, width: WIDTH, height: HEIGHT })
     }
 
-    /// A small picture of the desktop: a shade per window, front window on top.
+    /// The desktop drawn as it stands: see [`Machine::draw`].
     fn capture(&mut self) -> Result<Frame, String> {
-        let m = self.0.lock().unwrap();
-        let (w, h) = (64u32, 36u32);
-        let mut rgba = vec![40u8; (w * h * 4) as usize];
-        let mut paint = |x0: u32, y0: u32, x1: u32, y1: u32, gray: u8| {
-            for y in y0..y1.min(h) {
-                for x in x0..x1.min(w) {
-                    let i = ((y * w + x) * 4) as usize;
-                    rgba[i..i + 3].fill(gray);
-                }
-            }
-        };
-        for &a in m.desk.z.iter().rev() {
-            let off = 4 * a as u32;
-            paint(4 + off, 3 + off, 44 + off, 27 + off, 90 + 30 * a as u8 + if m.desk.edited[a] { 15 } else { 0 });
-        }
-        if m.desk.popup {
-            paint(20, 12, 44, 24, 230);
-        }
-        Ok(Frame { width: w, height: h, rgba })
+        let mut m = self.0.lock().unwrap();
+        let c = m.draw();
+        Ok(Frame { width: c.width, height: c.height, rgba: c.rgba })
     }
 
     fn focused_app(&mut self) -> Option<String> {
@@ -408,21 +451,7 @@ impl Screen for Sim {
         m.desk.front().map(|a| APPS[a].0.to_string())
     }
 
-    fn items(&mut self) -> Result<Vec<ScreenItem>, String> {
-        let m = self.0.lock().unwrap();
-        if !m.desk.popup {
-            return Ok(Vec::new());
-        }
-        Ok(POPUP_BUTTONS
-            .iter()
-            .map(|(name, center)| ScreenItem {
-                name: (*name).into(),
-                kind: "button".into(),
-                center: *center,
-                size: (80, 28),
-            })
-            .collect())
-    }
+    // No `items`: the desktop names nothing on screen; its buttons are read off the pixels.
 
     fn windows(&mut self) -> Result<Vec<WindowInfo>, String> {
         let mut m = self.0.lock().unwrap();
@@ -594,6 +623,7 @@ impl Eyes {
         let sim = Sim(machine.clone());
         let timing = CheckTiming { open: std::time::Duration::ZERO, ..CheckTiming::instant() };
         let mut control = DesktopControl::new(Box::new(sim.clone()), Box::new(sim))
+            .with_reader(Box::new(crate::ocr::Reader))
             .with_min_interval(std::time::Duration::ZERO)
             .with_check_timing(timing);
         control.set_control(true);

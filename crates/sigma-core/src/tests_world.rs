@@ -315,3 +315,61 @@ fn two_goals_are_reached_together_while_each_waits() {
         assert_eq!(*toward, for_toast, "{} in {:?}", step.action, both.actions());
     }
 }
+
+#[test]
+fn what_the_world_model_learns_is_kept_and_reaches_paired_devices() {
+    let open = || {
+        let path = std::env::temp_dir().join(format!("sigma-world-{}.redb", rand::random::<u64>()));
+        let store = FactorStore::open(&path).unwrap();
+        let me = store.load_or_create_identity().unwrap().author_pubkey();
+        (store, me, path)
+    };
+    let (phone, pc) = (open(), open());
+    // The phone watches a kettle boil twice and is told a law.
+    let mut engine = SigmaEngine::new();
+    let truth = kettle();
+    boil_once(&mut engine.world, &truth, "kettle");
+    boil_once(&mut engine.world, &truth, "kettle");
+    engine.world.declare_law("lit(?l) :- on(?l), powered(?l).").unwrap();
+    let learned = engine.world.processes();
+    assert_eq!(learned.len(), 1);
+    phone.0.save_memories(&engine).unwrap();
+
+    // It used to live only in the running engine: a restart forgot it.
+    let mut restarted = SigmaEngine::new();
+    phone.0.restore_engine(&mut restarted).unwrap();
+    assert_eq!(restarted.world.processes(), learned);
+    assert_eq!(restarted.world.declared_laws(), engine.world.declared_laws());
+
+    // A paired device gets both, in a running engine and after its own restart.
+    let synced = phone.0.export_sync_state().unwrap();
+    assert!(synced.registers.keys().any(|k| k.starts_with(sync::keys::WORLD_PROCESS)));
+    assert!(synced.registers.keys().any(|k| k.starts_with(sync::keys::WORLD_LAW)));
+    let report = pc.0.merge_sync_state(phone.1, synced).unwrap();
+    let mut running = SigmaEngine::new();
+    pc.0.refresh_engine(&mut running, &report).unwrap();
+    assert_eq!(running.world.processes(), learned);
+    let mut s = state(&["on(lamp)", "powered(lamp)"]);
+    running.world.dynamics().close(&mut s);
+    assert!(s.contains_key("lit(lamp)"));
+    let mut after_restart = SigmaEngine::new();
+    pc.0.restore_engine(&mut after_restart).unwrap();
+    assert_eq!(after_restart.world.processes(), learned);
+    // Saving the PC's engine (which learned nothing itself) keeps what it received.
+    pc.0.save_memories(&SigmaEngine::new()).unwrap();
+    let mut again = SigmaEngine::new();
+    pc.0.restore_engine(&mut again).unwrap();
+    assert_eq!(again.world.processes(), learned);
+    assert_eq!(again.world.declared_laws().len(), 1);
+
+    // What arrives malformed is refused.
+    let mut bad = engine.world.memory();
+    bad.laws.push("nonsense".into());
+    assert!(!bad.is_valid() && !SigmaEngine::new().world.restore(&bad));
+    assert_eq!(sync::keys::world_process_effect("boiled(?1)=1"), Some(("boiled(?1)".into(), 1)));
+    assert_eq!(sync::keys::world_process_effect("=1"), None);
+    for (store, _, path) in [phone, pc] {
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+}
