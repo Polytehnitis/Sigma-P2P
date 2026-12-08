@@ -809,12 +809,23 @@ impl WorldModel {
                 }
             }
         }
-        for atom in changed {
+        for atom in changed.iter().copied() {
             if dynamics.derived(atom) || internal(atom) {
                 continue;
             }
-            let Some((_, args)) = split_call(atom) else { continue };
+            let Some((name, args)) = split_call(atom) else { continue };
             if args.iter().any(|a| action_args.contains(a)) {
+                continue;
+            }
+            // One thing taking another's place (Sigma brings Sheets to the front, and WordPad is
+            // no longer in front) is the action's doing, not a process: the same predicate
+            // changed the other way for the action's own argument at that moment (see
+            // [`crate::causes`]).
+            let displaced = changed.iter().any(|o| {
+                split_call(o).is_some_and(|(n, own)| n == name && own.iter().any(|a| action_args.contains(a)))
+                    && before.contains_key(*o) != before.contains_key(atom)
+            });
+            if displaced {
                 continue;
             }
             // What held of the same things before, and for how long: facts about them, and

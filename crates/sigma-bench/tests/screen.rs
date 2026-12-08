@@ -6,7 +6,7 @@ use sigma_bench::Split;
 
 /// (split, least fraction of tasks solved) when Sigma looks after every action.
 const FLOORS: &[(Split, f32)] =
-    &[(Split::Seen, 11.0 / 12.0), (Split::UnseenObjects, 1.0), (Split::Longer, 1.0), (Split::Surprises, 10.0 / 12.0)];
+    &[(Split::Seen, 1.0), (Split::UnseenObjects, 1.0), (Split::Longer, 1.0), (Split::Surprises, 1.0)];
 
 #[test]
 fn every_task_is_one_the_desktop_allows() {

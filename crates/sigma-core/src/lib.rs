@@ -15,6 +15,7 @@ pub mod appraisal;
 pub mod autonomy;
 pub mod blocks;
 pub mod categorize;
+pub mod causes;
 pub mod code;
 pub mod commonsense;
 pub mod console;
@@ -2595,6 +2596,8 @@ mod tests_autonomy;
 mod tests_blocks;
 #[cfg(test)]
 mod tests_categorize;
+#[cfg(test)]
+mod tests_causes;
 #[cfg(test)]
 mod tests_code;
 #[cfg(test)]
