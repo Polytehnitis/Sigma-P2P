@@ -10,24 +10,38 @@
 //!   adds a node (vertices of a convex shape, or a ball of radius R; position, rotation in
 //!   radians about x, y and z, and scale), `c NAME …` changes one, `d NAME` deletes one, and
 //!   `t NAME TAG VALUE` tags one.
-//! * The filters are methods: [`Scene::intersect`] (separating-axis test on oriented boxes and
-//!   exact spheres), [`Scene::contain`], [`Scene::distance`] (between centroids or between hulls),
-//!   [`Scene::closest`] / [`Scene::farthest`], [`Scene::axis_distance`], [`Scene::volume`],
-//!   [`Scene::larger`] / [`Scene::largest`] / [`Scene::smallest`], and the qualitative relations
-//!   `on_top`, `above`, `below`, `left_of`, `right_of`, `in_front_of` and `behind` that Rosie's
-//!   language of space uses. A convex shape is bounded by the oriented box of its vertices, so
-//!   hull distances and intersections are exact for boxes and balls and conservative otherwise.
+//! * Geometry is exact. A node scales, then rotates, then translates inside its parent's frame,
+//!   and these maps compose down the tree as full matrices, so a parent stretched along its x
+//!   stretches a turned child along that same x (shearing it). A convex node is the hull of its
+//!   vertices under its map, and a ball is an ellipsoid (a ball again under a uniform scale):
+//!   see [`Solid`]. A group stands for the union of the objects under it, as in SVS.
+//! * The filters are methods: [`Scene::intersect`] and [`Scene::distance`] (GJK between the true
+//!   shapes; finite and exact for hulls and for balls, whose distance is that of their centre
+//!   less the radius), [`Scene::contain`] (exact: the contained shape against each facet of the
+//!   container), [`Scene::closest`] / [`Scene::farthest`], [`Scene::axis_distance`],
+//!   [`Scene::volume`] (of the hull or ellipsoid itself), [`Scene::larger`] /
+//!   [`Scene::largest`] / [`Scene::smallest`], and the qualitative relations `on_top`, `above`,
+//!   `below`, `left_of`, `right_of`, `in_front_of` and `behind` that Rosie's language of space
+//!   uses. Those compare the shapes' axis-aligned bounds, and opposite ones never hold together:
+//!   `above(a, b)` is `below(b, a)`, and rules out `below(a, b)`.
 //! * Imagery: a scene is a value. [`Scene::moved`] gives an imagined copy with a node moved, and
 //!   [`Scene::collisions`] what a node would then intersect, as SVS's imagined scenes do.
 //! * Working memory: [`Scene::program`] declares the relations as predicates over the scene's
 //!   objects (`OnTop(cup,table)`, `Intersect(a,b)`, `Near(a,b)`, …), so skills can condition on
 //!   them, and [`SigmaEngine::perceive_scene`] puts the relations that hold into working memory
 //!   (and the ones that do not as false).
+//!
+//! A node whose parent is missing, or whose parents loop, has no place in the world: filters
+//! on it answer `None`. Such a scene is refused when it is deserialized ([`Scene::validate`]).
+
+mod convex;
 
 use crate::program::{PredicateDef, Program, Skill, TypeDef};
 use crate::{NodeIdentity, PredicateRole, SigmaEngine};
+use convex::{add, mat_mul, mat_vec, norm, sub, IDENTITY};
+pub use convex::{Matrix, Point, Solid};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub type Vec3 = [f32; 3];
 
@@ -37,6 +51,10 @@ pub const TOUCH: f32 = 0.05;
 pub const NEAR: f32 = 0.5;
 /// Name of the scene graph's root node.
 pub const WORLD: &str = "world";
+/// Contact tolerance, as a fraction of how far the shapes lie from the origin (counted as at
+/// least 1): shapes this close touch, and a contained shape may stick out this much. It
+/// covers the rounding of `f32` coordinates, not a modelling slack.
+pub const PRECISION: f64 = 1e-6;
 
 /// The shape of a node, in its own coordinates.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -83,109 +101,76 @@ pub enum DistanceType {
 
 /// A scene graph (see the module docs).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "SceneData")]
 pub struct Scene {
     pub nodes: BTreeMap<String, Node>,
 }
 
-type Mat3 = [[f32; 3]; 3];
+/// A scene as it arrives, before [`Scene::validate`] lets it in.
+#[derive(Deserialize)]
+struct SceneData {
+    nodes: BTreeMap<String, Node>,
+}
 
-fn mat_mul(a: &Mat3, b: &Mat3) -> Mat3 {
-    let mut m = [[0.0; 3]; 3];
-    for (i, row) in m.iter_mut().enumerate() {
-        for (j, x) in row.iter_mut().enumerate() {
-            *x = (0..3).map(|k| a[i][k] * b[k][j]).sum();
-        }
+impl TryFrom<SceneData> for Scene {
+    type Error = String;
+
+    fn try_from(data: SceneData) -> Result<Self, String> {
+        let scene = Scene { nodes: data.nodes };
+        scene.validate()?;
+        Ok(scene)
     }
-    m
 }
 
-fn mat_vec(a: &Mat3, v: Vec3) -> Vec3 {
-    [0, 1, 2].map(|i| (0..3).map(|k| a[i][k] * v[k]).sum())
+fn f64s(v: Vec3) -> Point {
+    v.map(f64::from)
 }
 
-fn rotation(r: Vec3) -> Mat3 {
-    let (sx, cx) = r[0].sin_cos();
-    let (sy, cy) = r[1].sin_cos();
-    let (sz, cz) = r[2].sin_cos();
+fn f32s(p: Point) -> Vec3 {
+    p.map(|x| x as f32)
+}
+
+/// Rotation about x, then y, then z.
+fn rotation(r: Vec3) -> Matrix {
+    let [(sx, cx), (sy, cy), (sz, cz)] = f64s(r).map(f64::sin_cos);
     let rx = [[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]];
     let ry = [[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]];
     let rz = [[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]];
     mat_mul(&rz, &mat_mul(&ry, &rx))
 }
 
-fn sub(a: Vec3, b: Vec3) -> Vec3 {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+fn bounds_of(parts: &[Solid]) -> (Point, Point) {
+    parts.iter().map(Solid::bounds).fold(([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]), |(lo, hi), (a, b)| {
+        ([0, 1, 2].map(|i| lo[i].min(a[i])), [0, 1, 2].map(|i| hi[i].max(b[i])))
+    })
 }
 
-fn dot(a: Vec3, b: Vec3) -> f32 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+/// The contact tolerance between two sets of solids (see [`PRECISION`]).
+fn contact(a: &[Solid], b: &[Solid]) -> f64 {
+    let (alo, ahi) = bounds_of(a);
+    let (blo, bhi) = bounds_of(b);
+    PRECISION * [alo, ahi, blo, bhi].iter().flatten().fold(1.0f64, |m, x| m.max(x.abs()))
 }
 
-fn cross(a: Vec3, b: Vec3) -> Vec3 {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-fn norm(a: Vec3) -> f32 {
-    dot(a, a).sqrt()
-}
-
-/// A node placed in the world: an oriented box (or a ball).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Placed {
-    pub center: Vec3,
-    /// Unit axes of the box (columns of the world rotation).
-    pub axes: [Vec3; 3],
-    /// Half extents along `axes` (zero for a group or point).
-    pub half: Vec3,
-    /// A ball's world radius.
-    pub radius: Option<f32>,
-}
-
-impl Placed {
-    /// The axis-aligned bounds `(min, max)`.
-    pub fn bounds(&self) -> (Vec3, Vec3) {
-        if let Some(r) = self.radius {
-            return (self.center.map(|c| c - r), self.center.map(|c| c + r));
-        }
-        let ext: Vec3 = [0, 1, 2].map(|i| (0..3).map(|k| (self.axes[k][i] * self.half[k]).abs()).sum());
-        ([0, 1, 2].map(|i| self.center[i] - ext[i]), [0, 1, 2].map(|i| self.center[i] + ext[i]))
+/// What [`Scene::add`] asks of one node, apart from its parent.
+fn check_node(name: &str, node: &Node) -> Result<(), String> {
+    if name == WORLD || name.is_empty() || name.contains(['(', ')', ',']) {
+        return Err(format!("invalid node name `{name}`"));
     }
-
-    pub fn volume(&self) -> f32 {
-        match self.radius {
-            Some(r) => 4.0 / 3.0 * std::f32::consts::PI * r * r * r,
-            None => 8.0 * self.half[0] * self.half[1] * self.half[2],
-        }
+    let (vertices, radius): (&[Vec3], &[f32]) = match &node.shape {
+        Shape::Convex(vs) => (vs, &[]),
+        Shape::Ball(r) => (&[], std::slice::from_ref(r)),
+        Shape::Group => (&[], &[]),
+    };
+    let mut numbers =
+        node.position.iter().chain(&node.rotation).chain(&node.scale).chain(vertices.iter().flatten()).chain(radius);
+    if !numbers.all(|x| x.is_finite()) {
+        return Err(format!("node `{name}` has a number that is not finite"));
     }
-
-    /// The point of the shape closest to `p`.
-    fn closest_point(&self, p: Vec3) -> Vec3 {
-        if let Some(r) = self.radius {
-            let d = sub(p, self.center);
-            let n = norm(d);
-            if n <= r {
-                return p;
-            }
-            return [0, 1, 2].map(|i| self.center[i] + d[i] / n * r);
-        }
-        let d = sub(p, self.center);
-        let mut q = self.center;
-        for k in 0..3 {
-            let t = dot(d, self.axes[k]).clamp(-self.half[k], self.half[k]);
-            for (i, qi) in q.iter_mut().enumerate() {
-                *qi += t * self.axes[k][i];
-            }
-        }
-        q
+    if radius.iter().any(|&r| r <= 0.0) {
+        return Err("a ball's radius must be positive".into());
     }
-
-    /// Radius of the box's projection on `axis`.
-    fn projection(&self, axis: Vec3) -> f32 {
-        match self.radius {
-            Some(r) => r * norm(axis),
-            None => (0..3).map(|k| self.half[k] * dot(self.axes[k], axis).abs()).sum(),
-        }
-    }
+    Ok(())
 }
 
 impl Scene {
@@ -193,11 +178,11 @@ impl Scene {
         Self::default()
     }
 
-    /// Adds or replaces a node (its parent must exist; `None` or [`WORLD`] is the root).
+    /// Adds or replaces a node (its parent must exist; `None` or [`WORLD`] is the root). Its
+    /// name must not hold `(`, `)` or `,`, its numbers must be finite and a ball's radius
+    /// positive.
     pub fn add(&mut self, name: &str, node: Node) -> Result<(), String> {
-        if name == WORLD || name.is_empty() || name.contains(['(', ')', ',']) {
-            return Err(format!("invalid node name `{name}`"));
-        }
+        check_node(name, &node)?;
         if let Some(p) = node.parent.as_deref().filter(|p| *p != WORLD) {
             if !self.nodes.contains_key(p) {
                 return Err(format!("unknown parent `{p}`"));
@@ -207,6 +192,31 @@ impl Scene {
             }
         }
         self.nodes.insert(name.into(), node);
+        Ok(())
+    }
+
+    /// Checks the whole graph as [`Scene::add`] checks a node: valid names and numbers, and
+    /// parents that exist and never loop. Deserializing a scene runs it. It takes O(n log n)
+    /// time however deep the tree, and no recursion.
+    pub fn validate(&self) -> Result<(), String> {
+        let mut settled: BTreeSet<&str> = BTreeSet::new();
+        for (name, node) in &self.nodes {
+            check_node(name, node)?;
+            // Walk up until the root or a node already known to reach it.
+            let mut path: BTreeSet<&str> = BTreeSet::new();
+            let mut cur = name.as_str();
+            while !settled.contains(cur) {
+                if !path.insert(cur) {
+                    return Err(format!("node `{cur}` is its own ancestor"));
+                }
+                match self.nodes[cur].parent.as_deref().filter(|p| *p != WORLD) {
+                    None => break,
+                    Some(p) if self.nodes.contains_key(p) => cur = p,
+                    Some(p) => return Err(format!("node `{cur}` has unknown parent `{p}`")),
+                }
+            }
+            settled.extend(path);
+        }
         Ok(())
     }
 
@@ -220,13 +230,11 @@ impl Scene {
         self.nodes.remove(name).is_some()
     }
 
+    /// The parents of a node, nearest first. A loop ends the walk after one pass round it.
     fn ancestors(&self, name: &str) -> Vec<String> {
         let mut out = Vec::new();
         let mut cur = self.nodes.get(name).and_then(|n| n.parent.clone());
-        while let Some(p) = cur.filter(|p| p != WORLD) {
-            if out.contains(&p) {
-                break;
-            }
+        while let Some(p) = cur.filter(|p| p != WORLD && out.len() < self.nodes.len()) {
             cur = self.nodes.get(&p).and_then(|n| n.parent.clone());
             out.push(p);
         }
@@ -238,145 +246,127 @@ impl Scene {
         self.nodes.iter().filter(|(_, n)| n.shape != Shape::Group).map(|(k, _)| k.as_str()).collect()
     }
 
-    /// World rotation, per-axis scale and translation of a node.
-    fn world(&self, name: &str) -> Option<(Mat3, Vec3, Vec3)> {
-        let n = self.nodes.get(name)?;
-        let local = rotation(n.rotation);
-        let parent = n.parent.as_deref().filter(|p| *p != WORLD);
-        let (pr, ps, pt) = match parent {
-            Some(p) => self.world(p)?,
-            None => ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [1.0; 3], [0.0; 3]),
-        };
-        let scaled = [0, 1, 2].map(|i| n.position[i] * ps[i]);
-        let t = mat_vec(&pr, scaled);
-        Some((mat_mul(&pr, &local), [0, 1, 2].map(|i| ps[i] * n.scale[i]), [0, 1, 2].map(|i| pt[i] + t[i])))
+    /// The affine map from a node's own coordinates to the world, `x ↦ m·x + t`. Each node
+    /// scales, then rotates, then translates inside its parent's frame (as in SVS), and the maps
+    /// compose as full matrices: a parent's scale acts along the parent's axes, whatever the
+    /// child's rotation. `None` for an unknown node, or one whose parents are missing or loop;
+    /// the walk up the tree is a loop, not a recursion.
+    fn world(&self, name: &str) -> Option<(Matrix, Point)> {
+        let mut chain = Vec::new();
+        let mut node = self.nodes.get(name)?;
+        loop {
+            if chain.len() == self.nodes.len() {
+                return None; // More steps than nodes: the parents loop.
+            }
+            chain.push(node);
+            match node.parent.as_deref().filter(|p| *p != WORLD) {
+                Some(p) => node = self.nodes.get(p)?,
+                None => break,
+            }
+        }
+        let (mut m, mut t) = (IDENTITY, [0.0; 3]);
+        for n in chain.iter().rev() {
+            t = add(t, mat_vec(&m, f64s(n.position)));
+            let [sx, sy, sz] = f64s(n.scale);
+            m = mat_mul(&m, &mat_mul(&rotation(n.rotation), &[[sx, 0.0, 0.0], [0.0, sy, 0.0], [0.0, 0.0, sz]]));
+        }
+        Some((m, t))
     }
 
-    /// A node placed in the world (SVS's `node_position`, `node_rotation`, `node_scale` and
-    /// `node_bbox` read from it). A group is placed over the bounds of everything under it.
-    pub fn placed(&self, name: &str) -> Option<Placed> {
-        let n = self.nodes.get(name)?;
-        let (r, s, t) = self.world(name)?;
-        let axes = [0, 1, 2].map(|k| [r[0][k], r[1][k], r[2][k]]);
-        match &n.shape {
-            Shape::Ball(radius) => Some(Placed {
-                center: t,
-                axes,
-                half: [*radius; 3],
-                radius: Some(radius * s.iter().fold(0.0f32, |m, x| m.max(x.abs()))),
-            }),
+    /// A node's shape in the world, as the convex solids it is made of: an object's hull (its
+    /// vertices under its world map) or ellipsoid (its ball under that map); for a group, the
+    /// objects under it, or its own position (a point) when there are none. `None` for an
+    /// unknown node or one with no place in the world (see the module docs).
+    pub fn solids(&self, name: &str) -> Option<Vec<Solid>> {
+        let node = self.nodes.get(name)?;
+        let (m, t) = self.world(name)?;
+        match &node.shape {
+            Shape::Ball(r) => Some(vec![Solid::ellipsoid(t, m.map(|row| row.map(|x| x * f64::from(*r))))?]),
             Shape::Convex(vs) if !vs.is_empty() => {
-                let lo = [0, 1, 2].map(|i| vs.iter().map(|v| v[i]).fold(f32::INFINITY, f32::min));
-                let hi = [0, 1, 2].map(|i| vs.iter().map(|v| v[i]).fold(f32::NEG_INFINITY, f32::max));
-                let mid = [0, 1, 2].map(|i| (lo[i] + hi[i]) / 2.0 * s[i]);
-                let off = mat_vec(&r, mid);
-                Some(Placed {
-                    center: [0, 1, 2].map(|i| t[i] + off[i]),
-                    axes,
-                    half: [0, 1, 2].map(|i| ((hi[i] - lo[i]) / 2.0 * s[i]).abs()),
-                    radius: None,
-                })
+                Some(vec![Solid::hull(vs.iter().map(|&v| add(mat_vec(&m, f64s(v)), t)).collect())?])
             }
-            _ => {
-                // A group: the bounds of its descendants, or a point.
-                let kids: Vec<Placed> = self
+            Shape::Convex(_) => Some(vec![Solid::hull(vec![t])?]),
+            Shape::Group => {
+                let parts: Vec<Solid> = self
                     .nodes
-                    .keys()
-                    .filter(|k| self.ancestors(k).iter().any(|a| a == name))
-                    .filter(|k| self.nodes[*k].shape != Shape::Group)
-                    .filter_map(|k| self.placed(k))
-                    .collect();
-                if kids.is_empty() {
-                    return Some(Placed {
-                        center: t,
-                        axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-                        half: [0.0; 3],
-                        radius: None,
-                    });
-                }
-                let (lo, hi) = kids
                     .iter()
-                    .map(Placed::bounds)
-                    .fold(([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]), |(lo, hi), (a, b)| {
-                        ([0, 1, 2].map(|i| lo[i].min(a[i])), [0, 1, 2].map(|i| hi[i].max(b[i])))
-                    });
-                Some(Placed {
-                    center: [0, 1, 2].map(|i| (lo[i] + hi[i]) / 2.0),
-                    axes: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
-                    half: [0, 1, 2].map(|i| (hi[i] - lo[i]) / 2.0),
-                    radius: None,
-                })
+                    .filter(|(k, n)| n.shape != Shape::Group && self.ancestors(k).iter().any(|a| a == name))
+                    .filter_map(|(k, _)| self.solids(k))
+                    .flatten()
+                    .collect();
+                if parts.is_empty() {
+                    Some(vec![Solid::hull(vec![t])?])
+                } else {
+                    Some(parts)
+                }
             }
         }
     }
 
     /// World position of a node.
     pub fn position(&self, name: &str) -> Option<Vec3> {
-        self.world(name).map(|w| w.2)
+        self.world(name).map(|(_, t)| f32s(t))
     }
 
-    /// Axis-aligned world bounds `(min, max)` of a node (SVS's `node_bbox`).
+    /// Axis-aligned world bounds `(min, max)` of a node (SVS's `node_bbox`): those of its true
+    /// shape, not of a box around its vertices.
     pub fn bbox(&self, name: &str) -> Option<(Vec3, Vec3)> {
-        self.placed(name).map(|p| p.bounds())
+        let (lo, hi) = bounds_of(&self.solids(name)?);
+        Some((f32s(lo), f32s(hi)))
     }
 
+    fn centre(&self, name: &str) -> Option<Point> {
+        let parts = self.solids(name)?;
+        Some(match (&self.nodes[name].shape, &parts[..]) {
+            (Shape::Ball(_) | Shape::Convex(_), [one]) => one.centroid(),
+            _ => {
+                let (lo, hi) = bounds_of(&parts);
+                [0, 1, 2].map(|i| (lo[i] + hi[i]) / 2.0)
+            }
+        })
+    }
+
+    /// An object's centroid (the centre of mass of its hull or ellipsoid), or the centre of a
+    /// group's bounds.
+    pub fn centroid(&self, name: &str) -> Option<Vec3> {
+        self.centre(name).map(f32s)
+    }
+
+    /// The volume of an object's hull or ellipsoid; for a group, the sum over the objects
+    /// under it (exact when they do not overlap).
     pub fn volume(&self, name: &str) -> Option<f32> {
-        self.placed(name).map(|p| p.volume())
+        Some(self.solids(name)?.iter().map(Solid::volume).sum::<f64>() as f32)
     }
 
-    /// Whether two objects overlap (separating-axis test; exact for boxes and balls).
+    /// Whether two nodes overlap or touch (within the contact tolerance, see [`PRECISION`]).
+    /// Exact for any hulls, balls and ellipsoids; a group overlaps what one of its objects does.
     pub fn intersect(&self, a: &str, b: &str) -> Option<bool> {
-        let (pa, pb) = (self.placed(a)?, self.placed(b)?);
-        if pa.radius.is_some() || pb.radius.is_some() {
-            return Some(self.hull_distance(&pa, &pb) <= 1e-5);
-        }
-        let d = sub(pb.center, pa.center);
-        let mut axes: Vec<Vec3> = pa.axes.to_vec();
-        axes.extend(pb.axes);
-        for &x in &pa.axes {
-            for &y in &pb.axes {
-                let c = cross(x, y);
-                if norm(c) > 1e-6 {
-                    axes.push(c);
-                }
-            }
-        }
-        Some(axes.into_iter().all(|ax| dot(d, ax).abs() <= pa.projection(ax) + pb.projection(ax) + 1e-6))
+        let (sa, sb) = (self.solids(a)?, self.solids(b)?);
+        let tol = contact(&sa, &sb);
+        Some(sa.iter().any(|x| sb.iter().any(|y| x.intersects(y, tol))))
     }
 
-    /// Whether `a` contains `b` (b's bounds inside a's).
+    /// Whether `a` holds `b`: all of `b` lies inside `a`, sticking out by no more than the
+    /// contact tolerance. Exact for objects. When `a` is a group, each part of `b` must lie
+    /// inside one object of `a` (a part that straddles two of them does not count).
     pub fn contain(&self, a: &str, b: &str) -> Option<bool> {
-        let ((alo, ahi), (blo, bhi)) = (self.bbox(a)?, self.bbox(b)?);
-        Some((0..3).all(|i| alo[i] <= blo[i] + 1e-6 && bhi[i] <= ahi[i] + 1e-6))
+        let (sa, sb) = (self.solids(a)?, self.solids(b)?);
+        let tol = contact(&sa, &sb);
+        Some(sb.iter().all(|y| sa.iter().any(|x| x.contains(y, tol))))
     }
 
-    fn hull_distance(&self, a: &Placed, b: &Placed) -> f32 {
-        // Alternating closest points between two convex shapes converge to their distance.
-        let mut p = a.center;
-        let mut q = b.closest_point(p);
-        for _ in 0..32 {
-            let p2 = a.closest_point(q);
-            let q2 = b.closest_point(p2);
-            let done = norm(sub(p2, p)) < 1e-6 && norm(sub(q2, q)) < 1e-6;
-            (p, q) = (p2, q2);
-            if done {
-                break;
-            }
-        }
-        norm(sub(q, p))
-    }
-
-    /// Distance between two objects: between centroids, or between their hulls (0 when they
+    /// Distance between two objects: between centroids, or between their shapes (0 when they
     /// touch or overlap).
     pub fn distance(&self, a: &str, b: &str, kind: DistanceType) -> Option<f32> {
-        let (pa, pb) = (self.placed(a)?, self.placed(b)?);
         Some(match kind {
-            DistanceType::Centroid => norm(sub(pa.center, pb.center)),
+            DistanceType::Centroid => norm(sub(self.centre(a)?, self.centre(b)?)) as f32,
             DistanceType::Hull => {
-                if self.intersect(a, b)? {
+                let (sa, sb) = (self.solids(a)?, self.solids(b)?);
+                let d = sa.iter().flat_map(|x| sb.iter().map(|y| x.distance(y))).fold(f64::INFINITY, f64::min);
+                if d <= contact(&sa, &sb) {
                     0.0
                 } else {
-                    self.hull_distance(&pa, &pb)
+                    d as f32
                 }
             }
         })
@@ -422,27 +412,33 @@ impl Scene {
         among.iter().filter_map(|o| Some((*o, self.volume(o)?))).min_by(|x, y| x.1.total_cmp(&y.1)).map(|x| x.0)
     }
 
-    fn tolerance(&self, a: &str, b: &str) -> Option<f32> {
-        let size = |n: &str| {
-            let (lo, hi) = self.bbox(n)?;
-            Some((0..3).map(|i| hi[i] - lo[i]).fold(f32::INFINITY, f32::min))
-        };
-        Some((TOUCH * size(a)?.min(size(b)?)).max(1e-3))
+    /// Both nodes' bounds, and the tolerance for touching and for the axis relations between
+    /// them: [`TOUCH`] times the smaller object's least extent, and no less than the contact
+    /// tolerance. It has no absolute floor, so it stays below the size of tiny objects instead
+    /// of swallowing them.
+    fn bounds_and_tolerance(&self, a: &str, b: &str) -> Option<([Vec3; 2], [Vec3; 2], f32)> {
+        let (sa, sb) = (self.solids(a)?, self.solids(b)?);
+        let (ba, bb) = (bounds_of(&sa), bounds_of(&sb));
+        let least = |(lo, hi): (Point, Point)| (0..3).map(|i| hi[i] - lo[i]).fold(f64::INFINITY, f64::min);
+        let tol = (f64::from(TOUCH) * least(ba).min(least(bb))).max(contact(&sa, &sb));
+        Some(([f32s(ba.0), f32s(ba.1)], [f32s(bb.0), f32s(bb.1)], tol as f32))
     }
 
-    /// Whether `a` rests on `b`: its bottom at b's top, and overlapping it from above.
+    /// Whether `a` rests on `b`: its bottom at b's top, overlapping it from above, and its
+    /// middle higher than b's (so that two things are never on top of each other both ways).
     pub fn on_top(&self, a: &str, b: &str) -> Option<bool> {
-        let ((alo, ahi), (blo, bhi)) = (self.bbox(a)?, self.bbox(b)?);
-        let tol = self.tolerance(a, b)?;
+        let ([alo, ahi], [blo, bhi], tol) = self.bounds_and_tolerance(a, b)?;
         let overlap = (0..2).all(|i| alo[i] < bhi[i] - 1e-6 && blo[i] < ahi[i] - 1e-6);
-        Some(overlap && (alo[2] - bhi[2]).abs() <= tol)
+        Some(overlap && (alo[2] - bhi[2]).abs() <= tol && alo[2] + ahi[2] > blo[2] + bhi[2])
     }
 
-    /// `a` is entirely beyond `b` along `axis`, in direction `sign`.
+    /// `a` is entirely beyond `b` along `axis`, in direction `sign`: past b's far side (within
+    /// the tolerance) and with its middle strictly further. The second condition makes the
+    /// relation and its opposite exclusive, even for objects smaller than the tolerance.
     fn beyond(&self, a: &str, b: &str, axis: usize, sign: f32) -> Option<bool> {
-        let ((alo, ahi), (blo, bhi)) = (self.bbox(a)?, self.bbox(b)?);
-        let tol = self.tolerance(a, b)?;
-        Some(if sign > 0.0 { alo[axis] >= bhi[axis] - tol } else { ahi[axis] <= blo[axis] + tol })
+        let ([alo, ahi], [blo, bhi], tol) = self.bounds_and_tolerance(a, b)?;
+        let (ma, mb) = (alo[axis] + ahi[axis], blo[axis] + bhi[axis]);
+        Some(if sign > 0.0 { alo[axis] >= bhi[axis] - tol && ma > mb } else { ahi[axis] <= blo[axis] + tol && ma < mb })
     }
 
     pub fn above(&self, a: &str, b: &str) -> Option<bool> {
