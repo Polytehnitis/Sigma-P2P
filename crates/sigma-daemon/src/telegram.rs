@@ -8,7 +8,8 @@
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use sigma_core::{FactorStore, SigmaEngine};
-use std::{collections::HashSet, time::Duration};
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 /// Longest message read; Telegram allows 4096 characters.
@@ -152,6 +153,30 @@ pub fn parse_updates(updates: &Value) -> (Vec<Incoming>, i64) {
         }
     }
     (messages, next)
+}
+
+/// How often one chat the bot does not answer is told its id.
+const STRANGER_EVERY: Duration = Duration::from_secs(3600);
+/// Chats the bot does not answer that are told their id per hour, in all.
+const MAX_STRANGERS_PER_HOUR: usize = 20;
+
+/// Keeps chats the bot does not answer from making it send (or log) a message for each of
+/// theirs: each is told its id at most once an hour, and only so many are told an hour.
+#[derive(Default)]
+pub struct Strangers {
+    told: HashMap<i64, Instant>,
+}
+
+impl Strangers {
+    /// Whether to tell `chat` its id now; if so, it is counted as told.
+    pub fn should_tell(&mut self, chat: i64, now: Instant) -> bool {
+        self.told.retain(|_, t| now.saturating_duration_since(*t) < STRANGER_EVERY);
+        if self.told.contains_key(&chat) || self.told.len() >= MAX_STRANGERS_PER_HOUR {
+            return false;
+        }
+        self.told.insert(chat, now);
+        true
+    }
 }
 
 /// What the bot says to a chat it does not answer.
@@ -311,5 +336,22 @@ mod tests {
         }
         assert!(Bot::new("1:a", [5]).unwrap().allows(5));
         assert!(!Bot::new("1:a", [5]).unwrap().allows(6));
+    }
+
+    #[test]
+    fn strangers_are_told_their_id_once_an_hour_and_only_so_many() {
+        let mut strangers = Strangers::default();
+        let start = Instant::now();
+        assert!(strangers.should_tell(7, start));
+        for _ in 0..100 {
+            assert!(!strangers.should_tell(7, start + Duration::from_secs(5)));
+        }
+        let mut told = 1;
+        for chat in 100..200 {
+            told += strangers.should_tell(chat, start + Duration::from_secs(10)) as usize;
+        }
+        assert_eq!(told, MAX_STRANGERS_PER_HOUR);
+        // An hour after it was told, a chat may be told again.
+        assert!(strangers.should_tell(7, start + STRANGER_EVERY + Duration::from_secs(1)));
     }
 }

@@ -65,6 +65,9 @@ impl Default for EpisodicMemory {
 
 /// Most episodes any replica may keep.
 pub const MAX_EPISODIC_CAPACITY: usize = 1 << 20;
+/// Latest Lamport time an episode from another replica may carry: far past any real history,
+/// far enough from `u64::MAX` that the clock never overflows.
+pub const MAX_EPISODE_TIME: u64 = 1 << 48;
 
 /// A deliberate episodic query, as Soar's epmem commands: a cue of values the episode should
 /// hold, values it should not (Soar's negative query), the goals it served, and bounds on when
@@ -162,7 +165,8 @@ impl EpisodicMemory {
         while self.episodes.len() >= self.capacity.max(1) {
             self.episodes.pop_front();
         }
-        self.clock += 1;
+        // After every episode kept, so the episodes stay in time order (`at` searches them).
+        self.clock = self.clock.max(self.episodes.back().map_or(0, |e| e.time)) + 1;
         let episode = Episode { time: self.clock, goals, state, action, reward: 0.0 };
         self.last = Some(identity(&episode));
         self.episodes.push_back(episode);
@@ -200,12 +204,34 @@ impl EpisodicMemory {
             }
         }
         let skip = all.len().saturating_sub(self.capacity.max(1));
+        // The Lamport clock never runs behind a time it has seen, the episodes' own included
+        // (a replica whose clock lags its episodes would stamp its next one out of order).
+        let newest = all.keys().next_back().map_or(0, |k| k.0);
         let episodes: VecDeque<Episode> = all.into_values().skip(skip).collect();
-        let clock = self.clock.max(other.clock);
+        let clock = self.clock.max(other.clock).max(newest);
         let changed = episodes != self.episodes || clock != self.clock;
         self.episodes = episodes;
         self.clock = clock;
         changed
+    }
+
+    /// A part of a replica as delta sync sends it: `episodes` (oldest first) at Lamport time
+    /// `clock`, with room for every episode so joining parts never drops one.
+    pub fn part(episodes: VecDeque<Episode>, clock: u64) -> Self {
+        let newest = episodes.iter().map(|e| e.time).max().unwrap_or(0);
+        Self { episodes, clock: clock.max(newest), last: None, capacity: MAX_EPISODIC_CAPACITY }
+    }
+
+    /// This replica's Lamport clock.
+    pub fn clock(&self) -> u64 {
+        self.clock
+    }
+
+    /// Drops episodes stamped after `max` and keeps the clock at or below it (a replica's
+    /// times are checked before they are merged).
+    pub fn limit_times(&mut self, max: u64) {
+        self.episodes.retain(|e| e.time <= max);
+        self.clock = self.clock.min(max);
     }
 
     /// The episode recorded at Lamport time `time`.
@@ -581,6 +607,33 @@ impl SemanticMemory {
             self.recount();
         }
         changed
+    }
+
+    /// This memory split by concept into `n` parts (every replica's tallies of a concept go to
+    /// the part its name's BLAKE3 hash picks), each with every feature domain, so merging every
+    /// part equals merging the whole: delta sync compares and sends them separately. A part
+    /// learns as no replica of its own (the legacy replica's id), so two devices that know the
+    /// same encode equal parts the same, whichever replica each learns as.
+    pub fn parts(&self, n: usize) -> Vec<SemanticMemory> {
+        let n = n.max(1);
+        let empty = SemanticMemory {
+            tallies: BTreeMap::new(),
+            domains: self.domains.clone(),
+            replica: LEGACY_REPLICA,
+            concepts: BTreeMap::new(),
+        };
+        let mut parts = vec![empty; n];
+        for (replica, concepts) in &self.tallies {
+            for (name, c) in concepts {
+                let h = blake3::hash(name.as_bytes());
+                let i = (u64::from_le_bytes(h.as_bytes()[..8].try_into().expect("8 bytes")) % n as u64) as usize;
+                parts[i].tallies.entry(*replica).or_default().insert(name.clone(), c.clone());
+            }
+        }
+        for part in &mut parts {
+            part.recount();
+        }
+        parts
     }
 
     /// Every concept with its count.

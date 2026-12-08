@@ -468,6 +468,7 @@ impl SigmaEngine {
             idle: self.idle.clone(),
             inference: self.inference,
             options: self.options.clone(),
+            manual: self.manual.clone(),
             replace: self.replace.clone(),
             vector: self.vector.clone(),
             multi: self.multi.clone(),
@@ -637,8 +638,10 @@ impl SigmaEngine {
                 c
             }
         };
+        // A traced fact no longer observed (`chunk` is public, so evidence may have changed
+        // since the substate settled) leaves no rule rather than one over a guessed value.
         let conditions: Vec<(usize, usize)> =
-            conditions.iter().map(|&v| (v, self.vars[v].evidence.expect("observed"))).collect();
+            conditions.iter().map(|&v| self.vars[v].evidence.map(|x| (v, x))).collect::<Option<_>>()?;
         self.rule_chunk(top, root, &conditions, action)
     }
 

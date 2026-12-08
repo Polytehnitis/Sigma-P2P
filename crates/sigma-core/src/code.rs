@@ -281,6 +281,7 @@ fn wait(
         std::thread::sleep(Duration::from_millis(2));
     };
     // The handle stays open until the child is dropped, so its counters can still be read.
+    // SAFETY: the struct is integers only, for which all zero bytes are a valid value.
     let mut c: ProcessMemoryCounters = unsafe { std::mem::zeroed() };
     c.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
     // SAFETY: a live process handle and a correctly sized struct.
