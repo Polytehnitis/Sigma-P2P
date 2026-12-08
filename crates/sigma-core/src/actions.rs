@@ -306,6 +306,37 @@ impl SigmaEngine {
         self.release_pending(id).ok()
     }
 
+    /// Releases the action the last cycle chose (`chosen`, its
+    /// [`CycleOutcome::awaiting_confirmation`](crate::CycleOutcome)) because the user asked for
+    /// its goal in so many words, as [`release_for_request`](Self::release_for_request) does,
+    /// with two limits. It must still be the action waiting (one a routine proposed since waits
+    /// for the Confirm tap), and a desktop action that needs confirmation is released only when
+    /// every skill in the chain that chose it is by an author `trusted` accepts (the user's own
+    /// devices). A click or keystroke a peer's skill chose always waits for the user's tap,
+    /// whatever goal the user asked for.
+    pub fn release_chosen_for_request(
+        &mut self,
+        chosen: &PendingAction,
+        trusted: impl Fn(&[u8; 32]) -> bool,
+    ) -> Option<String> {
+        let pending = self.safety.pending.as_ref()?;
+        if pending != chosen {
+            return None;
+        }
+        if desktop::needs_confirmation(&pending.action) == Some(true) && !self.chain_trusted(&trusted) {
+            return None;
+        }
+        self.release_pending(chosen.id).ok()
+    }
+
+    /// Whether every skill in the last decision's chain is by an author `trusted` accepts
+    /// (memories and learned models are this device's own).
+    fn chain_trusted(&self, trusted: &impl Fn(&[u8; 32]) -> bool) -> bool {
+        self.trace.as_ref().is_none_or(|t| {
+            t.factors.iter().all(|&fi| self.factors.get(fi).is_none_or(|f| f.memory || trusted(&f.author_pubkey)))
+        })
+    }
+
     /// Proposes an action the engine did not select itself (a routine's "then double
     /// click"): routed like a selected one, so it waits for confirmation when its rules say
     /// so. Returns the action awaiting confirmation, if any.

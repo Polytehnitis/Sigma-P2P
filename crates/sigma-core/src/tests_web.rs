@@ -156,3 +156,61 @@ fn learned_answers_are_kept_synced_and_asked_again_offline() {
     assert!(b.delete_learned("Who was Ada Lovelace?").unwrap());
     assert!(b.load_learned().unwrap().is_empty());
 }
+
+/// Lowercasing can lengthen a string ("İ" is 2 bytes, "i̇" 3): a request is read in the text
+/// itself, so letters like these neither cut a character in two nor shift what is searched.
+#[test]
+fn lookup_requests_with_any_letters_are_read_whole() {
+    assert_eq!(lookup_request("Google İstanbul").as_deref(), Some("İstanbul"));
+    assert_eq!(lookup_request("Sigma, google İİİİİİİİİİ").as_deref(), Some("İİİİİİİİİİ"));
+    assert_eq!(lookup_request("LOOK UP İzmir").as_deref(), Some("İzmir"));
+    assert_eq!(lookup_request("look İzmir up").as_deref(), Some("İzmir"));
+    assert_eq!(lookup_request("İ google x"), None);
+    for text in ["İ", "google İ", "look İ up", "look up", "Σ", "ǅ look ǅ up", "sigma,İ", "look \u{130}\u{130} up"]
+    {
+        let _ = lookup_request(text);
+        let _ = key(text);
+    }
+}
+
+/// "Who is Paris?" asks for a person and "where is Paris?" for a place: an answer learned for
+/// one is never given for the other. A bare lookup asks what something is.
+#[test]
+fn who_and_where_questions_keep_their_answers_apart() {
+    assert_ne!(key("Who is Paris?"), key("Where is Paris?"));
+    assert_ne!(key("When was Hamlet written?"), key("Why was Hamlet written?"));
+    assert_eq!(key("Who's Paris?"), key("who is paris"));
+    assert_eq!(key("What is Paris?"), key("google Paris"));
+    assert_eq!(key("look up who wrote Hamlet"), key("Who wrote Hamlet?"));
+    assert_eq!(key("Sigma, where is Paris?"), key("where is paris"));
+    let mut e = SigmaEngine::new();
+    assert!(e.learn_answer("Where is Paris?", "Paris is in France."));
+    assert_eq!(e.learned().answer("Who is Paris?"), None);
+    assert_eq!(e.learned().answer("what is paris"), None);
+    assert_eq!(e.learned().answer("where's paris"), Some("Paris is in France."));
+}
+
+/// Answers kept before questions kept their question word in the key are still read, and
+/// forgetting one removes it.
+#[test]
+fn answers_learned_under_the_old_keys_are_still_read_and_forgotten() {
+    let dir = std::env::temp_dir().join(format!("sigma-web-legacy-{}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = FactorStore::open(dir.join("a.redb")).unwrap();
+    let question = "Where is Paris?";
+    assert_ne!(sync::keys::legacy_learned(question), sync::keys::learned(question));
+    let mut old = SyncState::default();
+    let value = postcard::to_allocvec(&(question.to_string(), "Paris is in France.".to_string())).unwrap();
+    old.registers.insert(
+        sync::keys::legacy_learned(question),
+        sync::Register { stamp: sync::Stamp { clock: 1, device: [7; 32] }, value: Some(value) },
+    );
+    store.merge_sync_state([7; 32], old).unwrap();
+    let learned = store.load_learned().unwrap();
+    assert_eq!(learned, [(question.to_string(), "Paris is in France.".to_string())]);
+    let mut e = SigmaEngine::new();
+    e.load_learned(&learned);
+    assert_eq!(e.learned().answer("where is paris"), Some("Paris is in France."));
+    assert!(store.delete_learned(question).unwrap());
+    assert!(store.load_learned().unwrap().is_empty());
+}

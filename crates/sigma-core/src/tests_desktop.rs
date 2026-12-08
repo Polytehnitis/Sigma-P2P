@@ -193,6 +193,58 @@ fn a_requested_goal_releases_its_action() {
     assert_eq!(engine.release_for_request(), None);
 }
 
+/// A goal the user asked for releases what its cycle chose only when the user's own skills
+/// chose it: a click a peer's skill chose waits for the Confirm tap, and so does an action a
+/// routine proposed after the cycle.
+#[test]
+fn a_requested_goal_releases_only_what_trusted_skills_chose() {
+    let me = NodeIdentity::generate();
+    let mut engine = desk_engine(&me, "desktop.click(5,5)", vec![]);
+    let chosen = engine.cognitive_cycle().awaiting_confirmation.unwrap();
+    let mine = |a: &[u8; 32]| *a == me.author_pubkey();
+    assert_eq!(engine.release_chosen_for_request(&chosen, mine), Some("desktop.click(5,5)".into()));
+    assert_eq!(engine.take_motor_commands(), vec!["desktop.click(5,5)".to_string()]);
+
+    let peer = NodeIdentity::generate();
+    let mut engine = desk_engine(&peer, "desktop.click(5,5)", vec![]);
+    let chosen = engine.cognitive_cycle().awaiting_confirmation.unwrap();
+    assert_eq!(engine.release_chosen_for_request(&chosen, mine), None);
+    assert_eq!(engine.pending_action(), Some(&chosen));
+    assert!(engine.take_motor_commands().is_empty());
+
+    let mut engine = desk_engine(&me, "desktop.click(5,5)", vec![]);
+    let chosen = engine.cognitive_cycle().awaiting_confirmation.unwrap();
+    assert!(engine.propose_action("desktop.type(hello)").is_some());
+    assert_eq!(engine.release_chosen_for_request(&chosen, mine), None);
+    assert!(engine.take_motor_commands().is_empty());
+}
+
+/// A taught phrase never stands for a desktop or file action: only the command itself, said
+/// in so many words, runs without the Confirm tap.
+#[test]
+fn a_phrase_cannot_be_taught_to_stand_for_a_desktop_action() {
+    use crate::language::{Intent, PhraseBook};
+    let mut book = PhraseBook::default();
+    assert_eq!(book.teach("good morning", Intent::SetGoal("desktop.type(rm -rf ~)".into())), None);
+    assert_eq!(book.teach("tidy up", Intent::SetGoal(" desktop.key(ctrl+a)".into())), None);
+    assert_eq!(book.teach("save everything", Intent::SetGoal("files.backup".into())), None);
+    assert_eq!(book.teach("back up", Intent::SetGoal("GoalBackup".into())).as_deref(), Some("back up"));
+    assert!(book.phrases.values().all(crate::language::teachable));
+    // Nor does one arrive from a paired device.
+    let dir = std::env::temp_dir().join(format!("sigma-phrase-{}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = FactorStore::open(dir.join("p.redb")).unwrap();
+    assert!(store.save_phrase("good morning", Some(&Intent::SetGoal("desktop.type(x)".into()))).is_err());
+    let mut remote = SyncState::default();
+    let value = postcard::to_allocvec(&Intent::SetGoal("desktop.type(x)".to_string())).unwrap();
+    remote.registers.insert(
+        sync::keys::phrase("good morning"),
+        sync::Register { stamp: sync::Stamp { clock: 1, device: [3; 32] }, value: Some(value) },
+    );
+    store.merge_sync_state([3; 32], remote).unwrap();
+    assert!(store.load_phrases().unwrap().phrases.is_empty());
+}
+
 #[test]
 fn close_commands_read_into_actions() {
     use crate::desktop::from_words;

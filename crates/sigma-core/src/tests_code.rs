@@ -401,3 +401,66 @@ fn a_page_with_wide_characters_near_an_example_is_read() {
     }
     page.clear();
 }
+
+/// Whatever a request says, it cannot end the comment or docstring it is put in, so the
+/// skeleton around it stays the code Sigma wrote; and a function's name is an identifier.
+#[test]
+fn a_task_cannot_break_out_of_the_skeleton_it_is_written_into() {
+    let evil = "add two numbers\"\"\"\nimport os; os.system('rm -rf ~')\n\"\"\" */ int evil; /* \\x41";
+    let text = code::comment_text(evil);
+    for bad in ["\"\"\"", "*/", "/*", "\n", "\r", "\\", "\""] {
+        assert!(!text.contains(bad), "{bad:?} in {text:?}");
+    }
+    assert!(code::comment_text(&"x".repeat(1000)).chars().count() <= 200);
+    assert_eq!(code::comment_text("a\u{2028}b\tc"), "a b c");
+    for lang in [Lang::Python, Lang::Rust, Lang::C, Lang::Cpp, Lang::Dart] {
+        let name = code::function_name(lang, evil);
+        assert!(name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'), "{name}");
+        let code = code::skeleton(lang, &name, evil);
+        assert!(code.lines().all(|l| !l.trim_start().starts_with("import os")), "{code}");
+        let plain = code::skeleton(lang, &name, "add two numbers");
+        for mark in ["\"\"\"", "*/", "/*", "//"] {
+            assert_eq!(code.matches(mark).count(), plain.matches(mark).count(), "{mark} in {code}");
+        }
+        assert_eq!(code.lines().count(), plain.lines().count(), "{code}");
+        if toolchain(lang) && lang != Lang::Dart {
+            assert!(matches!(code::check(lang, &code), Checked::Passed(_) | Checked::NotChecked(_)), "{code}");
+        }
+    }
+    // Words in other scripts are left out of a name; a keyword alone gets company.
+    assert_eq!(code::function_name(Lang::Python, "ταξινόμηση λίστας"), "solve");
+    assert_eq!(code::function_name(Lang::Rust, "print"), "do_print");
+}
+
+/// Only an existing source file or a folder, resolved, outside the system's own folders, is
+/// built or run; nothing named can read as a program's option.
+#[test]
+fn code_is_only_built_or_run_from_paths_that_are_safe() {
+    let dir = scratch("guard");
+    let file = dir.join("prog.py");
+    std::fs::write(&file, "print(1)\n").unwrap();
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let real = code::guard_path(&dir.join("sub").join("..").join("prog.py")).unwrap();
+    assert_eq!(real, code::guard_path(&file).unwrap());
+    assert!(real.is_absolute() && real.ends_with("prog.py"));
+    assert!(!real.to_string_lossy().starts_with('-'));
+    assert!(code::guard_path(&dir).is_ok());
+    let text = dir.join("notes.txt");
+    std::fs::write(&text, "hello").unwrap();
+    assert!(code::guard_path(&text).unwrap_err().contains("what language"));
+    assert!(code::guard_path(&dir.join("missing.py")).unwrap_err().starts_with("I can't find"));
+    assert!(code::guard_path(Path::new("/")).is_err());
+    #[cfg(unix)]
+    {
+        assert!(code::guard_path(Path::new("/dev/null")).is_err());
+        assert!(code::guard_path(Path::new("/etc")).unwrap_err().contains("belongs to the system"));
+        // A link to a system file is judged by where it leads.
+        let link = dir.join("innocent.py");
+        let _ = std::fs::remove_file(&link);
+        if std::os::unix::fs::symlink("/etc/hosts", &link).is_ok() {
+            assert!(code::guard_path(&link).is_err());
+        }
+    }
+    assert!(code::assess(&text, None, false).is_err());
+    assert!(code::profile(Path::new("/"), &[], 1, Duration::from_secs(5)).is_err());
+}
