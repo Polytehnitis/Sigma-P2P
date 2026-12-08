@@ -25,7 +25,7 @@
 //! device, and keeps nothing.
 
 use sigma_core::desktop::{DesktopAction, Key, MouseButton, UNDO_MOVE};
-use sigma_vision::{Named, Query, Question, Rect, Scene, TextReader};
+use sigma_vision::{Kind, Named, Query, Question, Rect, Scene, TextReader};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -742,7 +742,11 @@ impl DesktopControl {
         // What is on the screen: which apps have windows, which is in front, unsaved changes,
         // the front window's buttons. A platform that can't list windows gives none of these.
         if let Ok(windows) = self.screen.windows() {
-            let items = self.screen.items().unwrap_or_default();
+            let items = match self.screen.items() {
+                Ok(items) => items,
+                // A screen that names nothing: its buttons are what Sigma reads in frames.
+                Err(_) => self.buttons_read(&frame),
+            };
             let now = screen_facts(&windows, &items);
             for fact in &now {
                 if self.known_facts.len() < MAX_SCREEN_FACTS {
@@ -752,6 +756,38 @@ impl DesktopControl {
             evidence.extend(self.known_facts.iter().map(|f| (f.clone(), usize::from(now.contains(f)))));
         }
         Ok(Observation { evidence, changed, focused_app: self.focused_app(), width: frame.width, height: frame.height })
+    }
+}
+
+impl DesktopControl {
+    /// The buttons in `frame` as Sigma reads them, for a screen that names nothing: each
+    /// framed box with text read inside it (see [`sigma_vision::layout`]). None without a text
+    /// reader. The look is kept, so clicking one of them right after reads nothing again.
+    fn buttons_read(&mut self, frame: &Frame) -> Vec<ScreenItem> {
+        let Some(image) = sigma_vision::Image::new(frame.width, frame.height, &frame.rgba) else {
+            return Vec::new();
+        };
+        let Some(reader) = self.text_reader() else { return Vec::new() };
+        let lines = reader.read(&image).unwrap_or_default();
+        let scene = sigma_vision::see(&image, lines, Vec::new()).with_text_read(true);
+        let origin = self.screen.origin();
+        let buttons = scene
+            .elements
+            .iter()
+            .filter(|e| e.kind == Kind::Box)
+            .filter_map(|e| {
+                let name = e.text.clone()?;
+                let (x, y) = e.center();
+                Some(ScreenItem {
+                    name,
+                    kind: "button".into(),
+                    center: (x + origin.0, y + origin.1),
+                    size: (e.rect.w, e.rect.h),
+                })
+            })
+            .collect();
+        self.seen = Some((Instant::now(), scene, origin));
+        buttons
     }
 }
 

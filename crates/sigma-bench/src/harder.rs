@@ -474,6 +474,14 @@ pub fn few() -> Domain {
 /// beyond the planner's [`MAX_PLAN_LENGTH`]); [`Split::UnseenObjects`] tasks, last, put one
 /// such ingredient in the pot.
 ///
+/// The kitchen has the invariants a real one has, and Sigma sees them: what is an ingredient
+/// and which dish calls for which (facts that never change), and which ingredients are still
+/// in the pantry. An ingredient is taken from the pantry and does not go back, so the ones no
+/// demonstration touched sit in the pantry through every demonstration. To version-space
+/// learning (OBSERVER's) that looks like something every action needs: taking the carrot
+/// always happened with the onion in the pantry. A dish from scratch takes the onion out first,
+/// and a planner that believed it would then think the carrot could no longer be taken.
+///
 /// [`MAX_PLAN_LENGTH`]: sigma_core::planner::MAX_PLAN_LENGTH
 pub fn kitchen() -> Domain {
     let seen = ["carrot", "potato"];
@@ -489,8 +497,24 @@ pub fn kitchen() -> Domain {
     let stages = ["held", "washed", "chopped"];
     let mut actions = vec![schema("light(stove)".into(), vec![], vec![fact("on(stove)".into())])];
     let mut fluents = vec!["on(stove)".to_string()];
+    // What never changes: what is an ingredient, and what each dish calls for.
+    let mut statics = State::new();
     for i in &all {
-        actions.push(schema(format!("take({i})"), vec![], vec![fact(format!("held({i})"))]));
+        statics.insert(format!("ingredient({i})"), 1);
+    }
+    for (dish, needs) in dishes {
+        for i in needs {
+            statics.insert(format!("calls_for({dish},{i})"), 1);
+        }
+    }
+    for i in &all {
+        let pantry = format!("in({i},pantry)");
+        actions.push(schema(
+            format!("take({i})"),
+            vec![fact(pantry.clone())],
+            vec![fact(format!("held({i})")), (pantry.clone(), 0)],
+        ));
+        fluents.push(pantry);
         actions.push(schema(
             format!("wash({i})"),
             vec![fact(format!("held({i})"))],
@@ -520,9 +544,8 @@ pub fn kitchen() -> Domain {
 
     let mut rng = StdRng::seed_from_u64(0x5167_C00C);
     // Everything in the pantry, the stove perhaps lit; `ahead` ingredients some way along the
-    // routine (`progress` stages, at random when `None`), and `in_pot` ones in the pot. (Being
-    // in the pantry is no fact of its own: what is always true while Sigma watches would look
-    // like something every action needs.)
+    // routine (`progress` stages, at random when `None`: taken from the pantry once there is
+    // one), and `in_pot` ones in the pot.
     let start = |rng: &mut StdRng, ahead: &[&str], progress: Option<usize>, in_pot: &[&str]| -> State {
         let mut s = State::new();
         if rng.gen_bool(0.4) {
@@ -539,6 +562,11 @@ pub fn kitchen() -> Domain {
                 for f in stages.iter().take(n) {
                     s.insert(format!("{f}({i})"), 1);
                 }
+                if n == 0 {
+                    s.insert(format!("in({i},pantry)"), 1);
+                }
+            } else {
+                s.insert(format!("in({i},pantry)"), 1);
             }
         }
         s
@@ -568,5 +596,5 @@ pub fn kitchen() -> Domain {
         tasks.push(Task { split: Split::Routine, start: s, goal: vec![fact(format!("cooked({dish})"))] });
     }
     tasks.extend(unseen.iter().cycle().take(8).map(|i| routine(&mut rng, Split::UnseenObjects, i, None)));
-    Domain { name: "kitchen", actions, statics: State::new(), fluents, demos, tasks, ..Domain::default() }
+    Domain { name: "kitchen", actions, statics, fluents, demos, tasks, ..Domain::default() }
 }

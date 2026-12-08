@@ -2243,6 +2243,22 @@ impl Conversation {
         Some(self.with_known_gender(&Mention { text, head: p.head.clone(), person, plural: p.plural, gender }))
     }
 
+    /// "Kiri is my brother", "Tala is a woman": the user said who the person is, which
+    /// settles "he" or "she" for them, over any guess (a first name's, or Sigma's own pick of
+    /// whom an earlier pronoun meant, which may have been wrong).
+    fn learn_gender(&mut self, c: &Clause) {
+        if c.verb != "be" || c.neg || c.modal.is_some() {
+            return;
+        }
+        let (Some(s), Some(k)) = (&c.subject, &c.complement) else { return };
+        if s.pronoun || s.head.starts_with('@') || s.plural || k.adjective {
+            return;
+        }
+        if let Some((g, rich::Known::Said)) = rich::gender(&k.head, &[], false) {
+            self.genders.insert(s.head.clone(), (g, rich::Known::Said));
+        }
+    }
+
     fn notice_clause(&mut self, c: &Clause) {
         // The subject is most in focus: noticed last.
         let mut phrases: Vec<Phrase> = c.phrases().into_iter().cloned().collect();
@@ -2574,6 +2590,7 @@ impl Conversation {
         } else {
             for c in read_rich(resolved) {
                 self.notice_clause(&c);
+                self.learn_gender(&c);
             }
             if let Some(group) = rich::parts(resolved).into_iter().find_map(|p| p.group) {
                 self.notice_group(&group);
@@ -3020,6 +3037,11 @@ impl crate::SigmaEngine {
         if !self.conversation.remember(text) {
             return None;
         }
+        // What it replaces is forgotten by the told reader too, so the two agree ("My name is
+        // Bob" after "My name is Alice": the name is Bob, not Alice and Bob).
+        if let Some(old) = &replaced {
+            self.forget_told(old);
+        }
         if let Some(r) = self.conversation.feeling_reply(&first) {
             return Some(r);
         }
@@ -3123,6 +3145,9 @@ impl crate::SigmaEngine {
                 return r;
             }
             let told = self.tell(&statement).is_ok();
+            if let Some(old) = self.conversation.replaces(&statement) {
+                self.forget_told(&old);
+            }
             let kept = self.conversation.remember(&statement);
             let reply = match pending {
                 Pending::Define { .. } => format!("Thanks! Now I know: {}", lower_first(&flip_perspective(&statement))),
@@ -3335,14 +3360,17 @@ impl crate::SigmaEngine {
                 it_or_them(&p)
             );
         }
-        // After the first sentence, the subject is said as a pronoun.
+        // After the first sentence, the subject is said as a pronoun: "he" or "she" only when
+        // the user said which (a guess can be wrong; the name is never).
+        let said_gender =
+            |g: &str| self.conversation.genders.get(&p.head).is_some_and(|(x, k)| *x == g && *k == rich::Known::Said);
         let pronoun = if p.plural {
             "They"
-        } else if self.conversation.genders.get(&p.head).is_some_and(|(g, _)| *g == "he") {
+        } else if said_gender("he") {
             "He"
-        } else if self.conversation.genders.get(&p.head).is_some_and(|(g, _)| *g == "she") {
+        } else if said_gender("she") {
             "She"
-        } else if p.name && !wordnet().has(&p.head, Pos::Noun) {
+        } else if self.conversation.genders.contains_key(&p.head) || p.name && !wordnet().has(&p.head, Pos::Noun) {
             ""
         } else {
             "It"

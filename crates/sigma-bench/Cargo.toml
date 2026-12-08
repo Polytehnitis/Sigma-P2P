@@ -9,4 +9,6 @@ description = "Tasks Sigma has never seen: learning from demonstrations, then so
 sigma-core.workspace = true
 # The desktop control Sigma uses on the real desktop, driving a simulated one.
 sigma-desktop = { path = "../sigma-desktop", default-features = false }
+# Its eyes: the simulated screen is read off its pixels by the bench's own OCR.
+sigma-vision = { path = "../sigma-vision", default-features = false }
 rand = "0.8"
