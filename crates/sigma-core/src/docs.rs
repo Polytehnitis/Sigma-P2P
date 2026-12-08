@@ -81,7 +81,8 @@ pub fn plain(s: &str) -> String {
                 });
                 match tag {
                     Some(n) => {
-                        for _ in 0..=n {
+                        // `n` counts bytes; the tag (and its '>') is skipped by characters.
+                        for _ in 0..=rest[..n].chars().count() {
                             chars.next();
                         }
                         out.push(' ');
@@ -101,7 +102,9 @@ pub fn plain(s: &str) -> String {
                     };
                     if let Some(end) = end {
                         out.extend(rest[..close].chars().filter(|c| !matches!(c, '`' | '*')));
-                        for _ in 0..=end {
+                        // `end` counts bytes; the link (up to its ')' or ']') is skipped by
+                        // characters, so text after it is never eaten.
+                        for _ in 0..=rest[..end].chars().count() {
                             chars.next();
                         }
                         continue;

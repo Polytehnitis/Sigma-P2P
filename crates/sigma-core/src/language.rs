@@ -108,10 +108,14 @@ pub struct PhraseBook {
 
 impl PhraseBook {
     /// Adds or replaces a phrase. Returns its normalized form, or `None` if it is empty, too
-    /// long, or the book is full.
+    /// long, the book is full, or it would stand for a desktop or file action.
+    ///
+    /// A desktop command said in so many words runs without the Confirm tap; a taught phrase
+    /// is not those words (it can come from a "did you mean…?" pick or from a paired device),
+    /// so it may never stand for one. Say the command itself instead.
     pub fn teach(&mut self, phrase: &str, intent: Intent) -> Option<String> {
         let key = normalize(phrase);
-        if key.is_empty() || key.len() > MAX_PHRASE {
+        if key.is_empty() || key.len() > MAX_PHRASE || !teachable(&intent) {
             return None;
         }
         if !self.phrases.contains_key(&key) && self.phrases.len() >= MAX_PHRASES {
@@ -123,6 +127,17 @@ impl PhraseBook {
 
     pub fn forget(&mut self, phrase: &str) -> bool {
         self.phrases.remove(&normalize(phrase)).is_some()
+    }
+}
+
+/// Whether a phrase may stand for `intent`: anything but a desktop or file action.
+pub fn teachable(intent: &Intent) -> bool {
+    match intent {
+        Intent::SetGoal(goal) | Intent::Observe { predicate: goal, .. } => {
+            let goal = goal.trim();
+            !crate::desktop::is_desktop_action(goal) && !crate::files::is_file_action(goal)
+        }
+        _ => true,
     }
 }
 

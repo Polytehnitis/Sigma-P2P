@@ -152,9 +152,10 @@ impl Found {
 /// Returns what to search for.
 pub fn lookup_request(text: &str) -> Option<String> {
     let t = text.trim().trim_end_matches(['?', '.', '!']).trim();
-    let lower = t.to_lowercase();
-    let lower = lower.strip_prefix("sigma,").or_else(|| lower.strip_prefix("sigma ")).unwrap_or(&lower).trim_start();
-    let offset = t.len() - lower.len();
+    // Prefixes are matched in the text itself (ASCII, case aside), never in a lowercased copy:
+    // lowercasing can change a string's length ("İ" is 2 bytes, "i̇" 3), and positions found
+    // in the copy would then cut the original in the wrong place.
+    let t = strip_prefix_ci(t, "sigma,").or_else(|| strip_prefix_ci(t, "sigma ")).unwrap_or(t).trim_start();
     const PREFIXES: &[&str] = &[
         "search google for ",
         "search the web for ",
@@ -168,16 +169,28 @@ pub fn lookup_request(text: &str) -> Option<String> {
         "find out ",
     ];
     for p in PREFIXES {
-        if lower.starts_with(p) {
-            let rest = t[offset + p.len()..].trim();
+        if let Some(rest) = strip_prefix_ci(t, p) {
+            let rest = rest.trim();
             return (!rest.is_empty()).then(|| rest.to_string());
         }
     }
-    if let Some(rest) = lower.strip_prefix("look ").and_then(|r| r.strip_suffix(" up")) {
-        let rest = &t[offset + 5..offset + 5 + rest.len()];
+    if let Some(rest) = strip_prefix_ci(t, "look ").and_then(|r| strip_suffix_ci(r, " up")) {
         return (!rest.trim().is_empty()).then(|| rest.trim().to_string());
     }
     None
+}
+
+/// `s` without `prefix` (ASCII, compared without case), if it starts with it.
+pub(crate) fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then(|| &s[prefix.len()..])
+}
+
+/// `s` without `suffix` (ASCII, compared without case), if it ends with it.
+pub(crate) fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let at = s.len().checked_sub(suffix.len())?;
+    let tail = s.get(at..)?;
+    tail.eq_ignore_ascii_case(suffix).then(|| &s[..at])
 }
 
 /// Whether a question Sigma could not answer itself is one to look up on the web: it asks
@@ -461,9 +474,41 @@ impl Learned {
 
 /// How a question is keyed: normalized, and a request to look it up is the same as asking it
 /// ("google the speed of light" and "what is the speed of light?" both key "speed of light").
+/// The question word stays in the key when it asks for a kind of answer other than "what"
+/// does: "who is Paris?" (a person) keys "who: paris", "where is Paris?" (a place) "where:
+/// paris", so an answer learned for one is never given for the other.
 pub fn key(question: &str) -> String {
     let q = lookup_request(question).unwrap_or_else(|| question.to_string());
+    let terms = normalize(&search_terms(&q));
+    match answer_kind(&q) {
+        Some(kind) if !terms.is_empty() => format!("{kind}: {terms}"),
+        _ => terms,
+    }
+}
+
+/// How answers were keyed before the question word was kept (see [`key`]): still read, so
+/// what was learned then is not lost.
+pub fn legacy_key(question: &str) -> String {
+    let q = lookup_request(question).unwrap_or_else(|| question.to_string());
     normalize(&search_terms(&q))
+}
+
+/// The kind of answer a question asks for, by its question word, when it is not "what" (or
+/// "define", or none: those ask what something is, as a bare lookup does).
+fn answer_kind(question: &str) -> Option<&'static str> {
+    const FILLERS: &[&str] =
+        &["sigma", "hey", "please", "and", "so", "ok", "okay", "tell", "me", "can", "could", "you"];
+    let normalized = normalize(question);
+    let first = normalized.split(' ').find(|w| !FILLERS.contains(w))?;
+    Some(match first {
+        "who" | "whom" | "whose" => "who",
+        "where" => "where",
+        "when" => "when",
+        "why" => "why",
+        "how" => "how",
+        "which" => "which",
+        _ => return None,
+    })
 }
 
 // ---------------------------------------------------------------------------------------

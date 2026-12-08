@@ -422,6 +422,9 @@ impl FactorStore {
     /// registers, so they reach the user's paired devices and nowhere else.
     pub fn save_phrase(&self, phrase: &str, intent: Option<&language::Intent>) -> StoreResult<String> {
         let mut book = self.load_phrases()?;
+        if intent.is_some_and(|i| !language::teachable(i)) {
+            return Err("a phrase cannot stand for a desktop or file action: say the command itself".into());
+        }
         let key = match intent {
             Some(i) => book.teach(phrase, i.clone()).ok_or("phrase is empty, too long, or too many are taught")?,
             None => language::normalize(phrase),
@@ -547,7 +550,11 @@ impl FactorStore {
     /// Forgets a learned answer, on all of the user's paired devices. Returns whether it was
     /// kept.
     pub fn delete_learned(&self, question: &str) -> StoreResult<bool> {
-        self.delete_sentence(&keys::learned(question))
+        let deleted = self.delete_sentence(&keys::learned(question))?;
+        // Kept under its old key, before the question word was part of it.
+        let legacy = keys::legacy_learned(question);
+        let deleted_legacy = legacy != keys::learned(question) && self.delete_sentence(&legacy)?;
+        Ok(deleted || deleted_legacy)
     }
 
     /// Every learned `(question, answer)`, this device's and those synced, oldest first.
@@ -557,7 +564,8 @@ impl FactorStore {
             let Some(k) = key.strip_prefix(keys::LEARNED) else { break };
             let pair = register.value.as_deref().and_then(|v| postcard::from_bytes::<(String, String)>(v).ok());
             if let Some((q, a)) = pair {
-                if crate::web::key(&q) == k && a.chars().count() <= crate::web::MAX_ANSWER + 40 {
+                let keyed = crate::web::key(&q) == k || crate::web::legacy_key(&q) == k;
+                if keyed && a.chars().count() <= crate::web::MAX_ANSWER + 40 {
                     out.push((register.stamp.clock, (q, a)));
                 }
             }

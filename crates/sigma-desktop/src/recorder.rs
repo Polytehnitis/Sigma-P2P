@@ -322,8 +322,8 @@ mod imp {
         // A press: button, where, whether on Sigma's own window, the name there.
         let mut pressed: Option<(MouseButton, i32, i32, bool, Option<String>)> = None;
         let (mut ctrl, mut shift, mut alt, mut win, mut win_alone) = (false, false, false, false, false);
-        // Whether the typing now going on is into a password box.
-        let mut secret: Option<bool> = None;
+        // Whether the last character typed went into a password box.
+        let mut secret = false;
         for raw in rx {
             if out.len() >= MAX_EVENTS {
                 continue;
@@ -333,7 +333,7 @@ mod imp {
                     let own = owner(Some((x, y))) == me;
                     let name = if own { None } else { ua.as_ref().and_then(|ua| name_at(ua, x, y)) };
                     pressed = Some((button, x, y, own, name));
-                    secret = None;
+                    secret = false;
                     win_alone = false;
                 }
                 Raw::Up(button, x, y, t) => {
@@ -403,29 +403,30 @@ mod imp {
                         keys.push(key);
                         keys.truncate(sigma_core::desktop::MAX_CHORD);
                         out.push(DemoEvent::Key { keys, ms: ms(t) });
-                        secret = None;
+                        secret = false;
                         continue;
                     }
                     if let Some(key) = named_key(vk) {
                         // Backspace while typing edits the text; Enter, Tab and the rest end it.
                         let keys = if shift && key != Key::Backspace { vec![Key::Shift, key] } else { vec![key] };
-                        if secret == Some(true) && key == Key::Backspace {
+                        if secret && key == Key::Backspace {
                             continue;
                         }
                         out.push(DemoEvent::Key { keys, ms: ms(t) });
                         if key != Key::Backspace {
-                            secret = None;
+                            secret = false;
                         }
                         continue;
                     }
                     let Some(c) = altgr_char.or_else(|| typed_char(vk, scan, shift, caps, false)) else { continue };
-                    let is_secret = *secret.get_or_insert_with(|| {
-                        ua.as_ref()
-                            .and_then(|ua| ua.get_focused_element().ok())
-                            .and_then(|e| e.is_password().ok())
-                            .unwrap_or(false)
-                    });
-                    if is_secret {
+                    // Asked at every keystroke: focus can move into a password box with no
+                    // click or key of the user's (the app moves it, a page's script does), and
+                    // a character typed there must never be kept. When the question cannot be
+                    // answered, the character is not kept either.
+                    secret = ua
+                        .as_ref()
+                        .is_none_or(|ua| ua.get_focused_element().and_then(|e| e.is_password()).unwrap_or(true));
+                    if secret {
                         if !matches!(out.last(), Some(DemoEvent::Secret { .. })) {
                             out.push(DemoEvent::Secret { ms: ms(t) });
                         }

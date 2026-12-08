@@ -344,6 +344,11 @@ pub mod keys {
         format!("{LEARNED}{}", crate::web::key(question))
     }
 
+    /// Where an answer was kept before questions kept their question word in the key.
+    pub fn legacy_learned(question: &str) -> String {
+        format!("{LEARNED}{}", crate::web::legacy_key(question))
+    }
+
     /// A "when X, do Y" routine (see [`crate::routines`]), by its normalized sentence.
     pub const ROUTINE: &str = "routine/";
 

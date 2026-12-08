@@ -939,7 +939,11 @@ class _AgentPageState extends State<AgentPage> implements VoiceActions {
   Future<void> _pickSuggestion(SpokenIntent intent) => _guard(() async {
     final phrase = _lastUtterance;
     setState(() => _suggestions = const []);
-    if (phrase != null && phrase.isNotEmpty) {
+    // A desktop or file action is never taught to a phrase: only the command itself, said
+    // in so many words, runs without the Confirm tap.
+    final p = intent.predicate ?? '';
+    final action = p.startsWith('desktop.') || p.startsWith('files.');
+    if (phrase != null && phrase.isNotEmpty && !action) {
       await teachPhrase(phrase: phrase, intent: intent);
     }
     _reply(await _voice.run(intent));

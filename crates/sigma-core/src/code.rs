@@ -1128,9 +1128,7 @@ fn folder_lang(dir: &Path) -> Option<Lang> {
 /// Sigma's own checks, on all cores, and with `tests`, its tests. `docs` points findings to the
 /// documentation and finds deprecated names.
 pub fn assess(path: &Path, docs: Option<&Store>, tests: bool) -> Result<Assessment, String> {
-    if !path.exists() {
-        return Err(format!("I can't find {}.", path.display()));
-    }
+    let path = &guard_path(path)?;
     let lang = if path.is_dir() { folder_lang(path) } else { Lang::from_path(path) }.ok_or_else(|| {
         format!("I can't tell what language {} is in: I know Python, Rust, C, C++ and Dart.", path.display())
     })?;
@@ -1761,9 +1759,7 @@ fn build_for_profile(path: &Path, lang: Lang) -> Result<Built, String> {
 /// Builds the program at `path` optimized and runs it `runs` times with `args`, each within
 /// `timeout`, measuring time and peak memory; a Python program also runs once under cProfile.
 pub fn profile(path: &Path, args: &[String], runs: usize, timeout: Duration) -> Result<Profile, String> {
-    if !path.exists() {
-        return Err(format!("I can't find {}.", path.display()));
-    }
+    let path = &guard_path(path)?;
     let lang = if path.is_dir() { folder_lang(path) } else { Lang::from_path(path) }
         .ok_or_else(|| format!("I can't tell what language {} is in.", path.display()))?;
     if lang == Lang::Python && path.is_dir() {
@@ -2052,11 +2048,21 @@ pub fn function_name(lang: Lang, task: &str) -> String {
     let mut ws: Vec<String> = task
         .split(|c: char| !c.is_alphanumeric())
         .map(str::to_lowercase)
-        .filter(|w| !w.is_empty() && !SKIP.contains(&w.as_str()) && w.starts_with(|c: char| c.is_alphabetic()))
+        // ASCII words only: the name must be an identifier in every language.
+        .filter(|w| {
+            !w.is_empty()
+                && !SKIP.contains(&w.as_str())
+                && w.starts_with(|c: char| c.is_ascii_alphabetic())
+                && w.chars().all(|c| c.is_ascii_alphanumeric())
+        })
         .take(3)
         .collect();
     if ws.is_empty() {
         ws.push("solve".into());
+    }
+    // A single word could be a keyword ("print", "class", "return"): it gets a verb's company.
+    if ws.len() == 1 && KEYWORDS.contains(&ws[0].as_str()) {
+        ws.insert(0, "do".into());
     }
     // "reverses" -> reverse, "sorts" -> sort, "checks" -> check.
     if let Some(first) = ws.first_mut() {
@@ -2083,8 +2089,149 @@ pub fn function_name(lang: Lang, task: &str) -> String {
     }
 }
 
-/// A compiling function to fill in, with a `main` that calls it.
+/// Words that are keywords (or `main`) in one of the languages Sigma writes.
+const KEYWORDS: &[&str] = &[
+    "main",
+    "if",
+    "else",
+    "elif",
+    "while",
+    "do",
+    "for",
+    "in",
+    "is",
+    "not",
+    "and",
+    "or",
+    "def",
+    "class",
+    "return",
+    "import",
+    "from",
+    "as",
+    "with",
+    "try",
+    "except",
+    "finally",
+    "raise",
+    "yield",
+    "lambda",
+    "pass",
+    "break",
+    "continue",
+    "global",
+    "nonlocal",
+    "del",
+    "assert",
+    "async",
+    "await",
+    "none",
+    "true",
+    "false",
+    "print",
+    "fn",
+    "let",
+    "mut",
+    "match",
+    "impl",
+    "trait",
+    "struct",
+    "enum",
+    "type",
+    "use",
+    "mod",
+    "pub",
+    "self",
+    "super",
+    "crate",
+    "loop",
+    "move",
+    "ref",
+    "static",
+    "const",
+    "unsafe",
+    "where",
+    "dyn",
+    "int",
+    "char",
+    "void",
+    "long",
+    "short",
+    "float",
+    "double",
+    "signed",
+    "unsigned",
+    "switch",
+    "case",
+    "default",
+    "goto",
+    "sizeof",
+    "typedef",
+    "union",
+    "extern",
+    "register",
+    "volatile",
+    "auto",
+    "new",
+    "delete",
+    "this",
+    "throw",
+    "catch",
+    "template",
+    "typename",
+    "namespace",
+    "operator",
+    "private",
+    "public",
+    "protected",
+    "virtual",
+    "friend",
+    "inline",
+    "var",
+    "final",
+    "late",
+    "required",
+    "dynamic",
+    "extends",
+    "implements",
+    "mixin",
+    "library",
+    "part",
+    "show",
+    "hide",
+    "export",
+    "external",
+    "factory",
+    "get",
+    "set",
+    "rethrow",
+    "covariant",
+];
+
+/// What a task may say inside a comment or docstring of written code: one line, with no way
+/// to end the comment or string it sits in and nothing that reads as an escape, at most 200
+/// characters. So whatever the request said, the code around it stays as written.
+pub fn comment_text(task: &str) -> String {
+    let line: String = task
+        .chars()
+        .map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c })
+        .map(|c| match c {
+            '"' => '\'',
+            '\\' => '/',
+            c => c,
+        })
+        .collect();
+    let mut text = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    while text.contains("*/") || text.contains("/*") {
+        text = text.replace("*/", "* /").replace("/*", "/ *");
+    }
+    text.chars().take(200).collect()
+}
+
+/// A compiling function to fill in, with a `main` that calls it. `name` should come from
+/// [`function_name`]; `task` is made safe for a comment with [`comment_text`].
 pub fn skeleton(lang: Lang, name: &str, task: &str) -> String {
+    let task = comment_text(task);
     match lang {
         Lang::Python => format!(
             "def {name}(*args):\n    \"\"\"{task}.\"\"\"\n    raise NotImplementedError(\"{name}\")\n\n\nif __name__ == \"__main__\":\n    print({name}())\n"
@@ -2220,6 +2367,86 @@ fn path_like(s: &str) -> bool {
         && (Path::new(s).exists() || s.contains('/') || s.contains('\\') || Lang::from_path(Path::new(s)).is_some())
 }
 
+/// The path to build, run or read on the user's word, resolved: `..` and links followed, so
+/// what is named is what is used, and absolute, so it can never read as a program's option
+/// ("-c …"). It must be a file or folder (not a device or a pipe), a file must be source code
+/// of a language Sigma knows, and nothing in the system's own folders is built or run.
+pub fn guard_path(path: &Path) -> Result<PathBuf, String> {
+    let real = std::fs::canonicalize(path).map_err(|_| format!("I can't find {}.", path.display()))?;
+    let real = plain_path(real);
+    let meta = std::fs::metadata(&real).map_err(|_| format!("I can't find {}.", path.display()))?;
+    if !meta.is_file() && !meta.is_dir() {
+        return Err(format!("{} is not a file or a folder.", path.display()));
+    }
+    if meta.is_file() && Lang::from_path(&real).is_none() {
+        return Err(format!(
+            "I can't tell what language {} is in: I know Python, Rust, C, C++ and Dart.",
+            path.display()
+        ));
+    }
+    if system_path(&real) {
+        return Err(format!("I won't build or run anything in {}: it belongs to the system.", real.display()));
+    }
+    Ok(real)
+}
+
+/// Whether `path` (resolved) is in one of the system's own folders.
+fn system_path(path: &Path) -> bool {
+    if path.parent().is_none() {
+        return true; // a drive or the root itself
+    }
+    #[cfg(unix)]
+    {
+        const SYSTEM: &[&str] = &[
+            "/dev",
+            "/proc",
+            "/sys",
+            "/etc",
+            "/boot",
+            "/bin",
+            "/sbin",
+            "/lib",
+            "/lib32",
+            "/lib64",
+            "/usr/bin",
+            "/usr/sbin",
+            "/usr/lib",
+            "/usr/libexec",
+            "/usr/share",
+            "/System",
+            "/Library",
+            "/private/etc",
+            "/private/var/db",
+        ];
+        SYSTEM.iter().any(|s| path.starts_with(s))
+    }
+    #[cfg(windows)]
+    {
+        ["SystemRoot", "windir", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .map(PathBuf::from)
+            .any(|dir| path.starts_with(&dir))
+    }
+    #[cfg(not(any(unix, windows)))]
+    false
+}
+
+/// A resolved Windows path without the `\\?\` prefix canonicalizing adds, which compilers and
+/// interpreters may not take. Elsewhere, the path as it is.
+fn plain_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            if rest.as_bytes().get(1) == Some(&b':') {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
 /// `~` is the user's home folder.
 fn expand(p: &str) -> PathBuf {
     if let Some(rest) = p.strip_prefix("~/").or_else(|| p.strip_prefix("~\\")) {
@@ -2290,9 +2517,8 @@ pub fn parse_request(text: &str) -> Option<Request> {
             "program ",
         ];
         loop {
-            let lower = r.to_lowercase();
-            match fillers.iter().find(|f| lower.starts_with(*f)) {
-                Some(f) => r = &r[f.len()..],
+            match fillers.iter().find_map(|f| crate::web::strip_prefix_ci(r, f)) {
+                Some(rest) => r = rest,
                 None => return r,
             }
         }
@@ -2385,8 +2611,8 @@ pub fn parse_request(text: &str) -> Option<Request> {
         // "… in python" at the end of the task is the language again.
         let mut task = task.join(" ");
         for tail in [format!(" in {}", lower[at]), format!(" using {}", lower[at])] {
-            if task.to_lowercase().ends_with(&tail) {
-                task.truncate(task.len() - tail.len());
+            if let Some(kept) = crate::web::strip_suffix_ci(&task, &tail) {
+                task = kept.to_string();
             }
         }
         if task.trim().is_empty() {

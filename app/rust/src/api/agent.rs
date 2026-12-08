@@ -41,6 +41,42 @@ pub(crate) struct Agent {
     achieved: Mutex<HashSet<String>>,
     /// Where this device keeps its files (`sigma_memory.redb`, `commonsense.redb`).
     storage_dir: PathBuf,
+    /// Desktop commands the user just said in so many words (read on the language's fast
+    /// path), with when: only these run without the Confirm tap (see [`spoken_now`]).
+    spoken: Mutex<Vec<(String, std::time::Instant)>>,
+}
+
+/// How long a desktop command the user said stays theirs to run without the Confirm tap.
+const SPOKEN_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Records the desktop commands an interpretation read from the user's own words.
+fn note_spoken(a: &Agent, i: &language::Interpretation) {
+    if i.route != language::Route::FastPath {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let mut spoken = a.spoken.lock().unwrap();
+    spoken.retain(|(_, t)| now.duration_since(*t) < SPOKEN_FOR);
+    for intent in i.intent.iter().chain(&i.then) {
+        if let language::Intent::SetGoal(goal) = intent {
+            if desktop::is_desktop_action(goal.trim()) && spoken.len() < 32 {
+                spoken.push((goal.trim().to_string(), now));
+            }
+        }
+    }
+}
+
+/// Whether the user just said `action` in so many words; if so, that saying is used up.
+fn spoken_now(a: &Agent, action: &str) -> bool {
+    let mut spoken = a.spoken.lock().unwrap();
+    spoken.retain(|(_, t)| t.elapsed() < SPOKEN_FOR);
+    match spoken.iter().position(|(s, _)| s == action) {
+        Some(k) => {
+            spoken.remove(k);
+            true
+        }
+        None => false,
+    }
 }
 
 static AGENT: OnceLock<Agent> = OnceLock::new();
@@ -254,6 +290,12 @@ pub fn init_agent(storage_dir: String, swarm_passphrase: String, bootstrap_peers
     let _ = engine.load_told(&store.load_told().map_err(err)?);
     // What the user said in conversation (sigma_core::conversation).
     let _ = engine.load_said(&store.load_said().map_err(err)?);
+    // Answers looked up on the web, here or on a paired device (sigma_core::web), so they
+    // answer again offline after a restart.
+    engine.load_learned(&store.load_learned().map_err(err)?);
+    // Facts added to the installed knowledge bases (sigma_core::activation), signed by this
+    // node; the knowledge bases are installed above.
+    let _ = store.restore_facts(&mut engine, &identity).map_err(err)?;
     // Sigma's first skill: back up the user's files to reach GoalBackup (see sigma_core::files).
     // Saved like a taught skill, so what it learns persists and follows the user's devices.
     if engine.export_skill(files::BACKUP_SKILL).is_none() {
@@ -349,6 +391,7 @@ pub fn init_agent(storage_dir: String, swarm_passphrase: String, bootstrap_peers
         backups,
         achieved,
         storage_dir: PathBuf::from(&storage_dir),
+        spoken: Mutex::new(Vec::new()),
     });
     Ok(info(agent, restored.len() as u32))
 }
@@ -391,9 +434,10 @@ pub fn run_cognitive_step(evidence: Vec<Evidence>, active_goals: Vec<String>) ->
         // Routines whose condition just became true push their goals.
         let fired = engine.fire_routines(&observed);
         routines_fired.extend(fired.iter().map(|r| r.sentence.clone()));
-        // A desktop action among the goals is a command the user gave in so many words
-        // ("double click", "open notepad"): taken once this cycle is over, without
-        // confirmation (the user chose that). One a routine names still asks first.
+        // A desktop action among the goals is a command: taken once this cycle is over. One the
+        // user just said in so many words ("double click", "open notepad") runs without the
+        // Confirm tap (the user chose that); any other that needs confirmation (typed into the
+        // goal box, a guessed reading, a routine's) waits for the tap like a selected one.
         let (requested, mut active_goals): (Vec<String>, Vec<String>) =
             active_goals.into_iter().partition(|g| desktop::is_desktop_action(g.trim()));
         let user_goals = active_goals.iter().any(|g| !g.trim().is_empty());
@@ -417,13 +461,22 @@ pub fn run_cognitive_step(evidence: Vec<Evidence>, active_goals: Vec<String>) ->
             engine.propose_action(action.trim());
         }
         // The user asked for a goal just now ("back up my files"): what this cycle chose for
-        // it runs at once, without the Confirm tap (the user chose that). A goal a routine
-        // pushed, or a cycle with no request, still asks first.
-        if user_goals {
-            engine.release_for_request();
+        // it runs at once, without the Confirm tap (the user chose that), if the user's own
+        // skills chose it. A click or keystroke a peer's skill chose, an action a routine
+        // proposed, or a cycle with no request still asks first.
+        if let Some(chosen) = out.awaiting_confirmation.as_ref().filter(|_| user_goals) {
+            // This device and the user's paired devices; never a peer, however well rated.
+            let mut own = a.store.paired_devices().unwrap_or_default();
+            own.push(a.identity.author_pubkey());
+            engine.release_chosen_for_request(chosen, |author| own.contains(author));
         }
-        for action in &requested {
-            engine.take_requested_action(action.trim()).map_err(err)?;
+        for action in requested.iter().map(|r| r.trim()) {
+            if spoken_now(a, action) || !engine.needs_confirmation(action) {
+                engine.take_requested_action(action).map_err(err)?;
+            } else {
+                desktop::DesktopAction::parse(action).transpose().map_err(err)?;
+                engine.propose_action(action);
+            }
         }
         // The user's own commands, so Sigma can notice ones they keep repeating.
         let skill_notice = super::skills::note_user_commands(&requested);
@@ -1085,6 +1138,7 @@ pub fn interpret_utterance(text: String, recognition_confidence: f32) -> Result<
         .filter(|p| !p.name.starts_with('@'))
         .collect();
     let i = language::interpret(&text, recognition_confidence, &predicates, &a.phrases.lock().unwrap());
+    note_spoken(a, &i);
     Ok(Interpretation {
         normalized: i.normalized,
         intent: i.intent.map(Into::into),
