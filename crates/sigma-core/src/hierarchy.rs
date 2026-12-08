@@ -10,8 +10,12 @@
 //!   reach it (the plan's chunks, or a plan) carry it out in a substate.
 //! * **A step for later plans.** Its schema is the plan's: the facts the plan needed that its
 //!   own steps did not bring about (preconditions, found by regressing through the steps),
-//!   and the facts it left changed (effects, the goal among them). A* finds it as one step of
-//!   cost 1 where the steps it stands for would cost more, so a plan for a bigger goal uses it.
+//!   and the facts it left changed (effects, the goal among them). A sequence in which a step
+//!   needs a value that an earlier step set otherwise, or that an earlier step needed
+//!   otherwise and nothing changed since, can never be taken as a whole, so it leaves no skill
+//!   behind. The step costs what the steps it stands for cost (see
+//!   [`SigmaEngine::learned_skill_cost`]): it makes a bigger plan shallower, so the planner's
+//!   bounds reach further, without making long routines look cheaper than they are.
 //! * **Nesting.** When that bigger plan succeeds in turn, its own skill has the smaller one as
 //!   a step: [`SigmaEngine::skill_tree`] shows the hierarchy. A goal's plan is kept while a
 //!   step's substate plans for the step's own goal, and is taken up again when that is done,
@@ -95,14 +99,25 @@ pub fn skill_name(goal: &str) -> String {
 }
 
 /// What a sequence of steps needs and does: the preconditions no earlier step brings about,
-/// and the facts left changed.
-pub fn regress(steps: &[&ActionSchema]) -> (Vec<Fact>, Vec<Fact>) {
+/// and the facts left changed. `None` when the sequence can never be taken as a whole: a step
+/// needs an atom to hold a value that an earlier step set it to otherwise, or that an earlier
+/// step needed it to hold otherwise with nothing changing it since.
+pub fn regress(steps: &[&ActionSchema]) -> Option<(Vec<Fact>, Vec<Fact>)> {
     let mut produced: BTreeMap<String, usize> = BTreeMap::new();
     let mut needed: Vec<Fact> = Vec::new();
     for s in steps {
         for f in &s.preconditions {
-            if !produced.contains_key(&f.0) && !needed.iter().any(|n| n.0 == f.0) {
-                needed.push(f.clone());
+            match produced.get(&f.0) {
+                // An earlier step brought it about.
+                Some(&x) if x == f.1 => {}
+                // An earlier step left it holding something else.
+                Some(_) => return None,
+                None => match needed.iter().find(|n| n.0 == f.0) {
+                    Some(n) if n.1 == f.1 => {}
+                    // Needed to hold something else before, and nothing changed it.
+                    Some(_) => return None,
+                    None => needed.push(f.clone()),
+                },
             }
         }
         for (atom, x) in &s.effects {
@@ -110,7 +125,7 @@ pub fn regress(steps: &[&ActionSchema]) -> (Vec<Fact>, Vec<Fact>) {
         }
     }
     needed.sort();
-    (needed, produced.into_iter().collect())
+    Some((needed, produced.into_iter().collect()))
 }
 
 impl SigmaEngine {
@@ -134,7 +149,7 @@ impl SigmaEngine {
             .map(|a| self.schemas.get(a).cloned().or_else(|| self.decomposed_step(a)))
             .collect::<Option<_>>()?;
         let refs: Vec<&ActionSchema> = schemas.iter().collect();
-        let (preconditions, mut effects) = regress(&refs);
+        let (preconditions, mut effects) = regress(&refs)?;
         effects.retain(|f| f.0 != goal_name);
         effects.push((goal_name.clone(), 1));
         effects.sort();
@@ -155,6 +170,29 @@ impl SigmaEngine {
         }
         self.install_learned_skill(&name).ok()?;
         Some(name)
+    }
+
+    /// What taking the learned skill `name` costs a plan: what its steps cost (each step's
+    /// expected tries, a nested skill's own cost), times the expected tries of the skill as a
+    /// whole once it has been seen to fail. `None` for anything but a learned skill.
+    pub fn learned_skill_cost(&self, name: &str) -> Option<f32> {
+        self.learned_skill_cost_at(name, 0)
+    }
+
+    fn learned_skill_cost_at(&self, name: &str, depth: usize) -> Option<f32> {
+        let skill = self.hierarchy.skills.get(name)?;
+        let steps: f32 = skill
+            .steps
+            .iter()
+            .map(|step| {
+                let nested = (depth < crate::operators::MAX_OPERATOR_DEPTH)
+                    .then(|| self.learned_skill_cost_at(step, depth + 1))
+                    .flatten();
+                nested.or_else(|| self.schemas.get(step).map(ActionSchema::cost)).unwrap_or(1.0)
+            })
+            .sum();
+        let reliability = self.schemas.get(name).map_or(1.0, |s| s.reliability().max(0.05));
+        Some(steps / reliability)
     }
 
     /// The schema of a decomposed operator with no schema of its own: it achieves its goal.

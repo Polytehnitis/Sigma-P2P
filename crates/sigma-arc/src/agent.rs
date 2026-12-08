@@ -8,18 +8,20 @@
 //!   [`Mask`]) is a state; every action taken from it is an edge to what followed. A state's
 //!   untried actions are its frontier.
 //! * **Try something new; if nothing is new here, go where something is.** In a state with
-//!   untried actions, Sigma takes the most promising one. When every action here has been tried,
-//!   it walks the shortest known path to the nearest state that still has an untried promising
-//!   action. If none can be reached, it starts the level again.
+//!   untried actions worth trying, Sigma's cognitive cycle decides which (see [`crate::sigma`]).
+//!   When every action here has been tried, Sigma's planner finds the cheapest known way to a
+//!   state that still has a promising untried action, weighing how far it is against how
+//!   promising. If none can be reached, it starts the level again.
 //! * **What is worth trying is learned.** Clicks are aimed at objects (one per segment), never at
 //!   pixels. How often clicking an object of a given color and size, or pressing a given key, has
-//!   changed anything is counted across the whole game, so a player that learned in level 1 that
-//!   gray walls do nothing does not click them in level 5. This is Sigma's action model, learned
-//!   from its own experience as its transition models are.
+//!   changed anything is learned across the whole game by Sigma's engine, as the reliability of
+//!   that kind of action's schema, so a player that learned in level 1 that gray walls do
+//!   nothing does not click them in level 5.
 //! * **Losing teaches too.** An action that ended the game is never taken again from that state.
 
 use crate::effects::Effects;
 use crate::frame::{Frame, Mask, Segment};
+use crate::sigma::Mind;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 /// An action Sigma can send: `RESET`, `ACTION1`–`ACTION5`, `ACTION7`, or a click (`ACTION6`).
@@ -59,6 +61,16 @@ enum Kind {
     },
 }
 
+impl Kind {
+    /// The name of Sigma's action for this kind.
+    fn name(self) -> String {
+        match self {
+            Kind::Key(k) => format!("key{k}"),
+            Kind::Click { color, size } => format!("click.c{color}.s{size}"),
+        }
+    }
+}
+
 fn size_class(n: usize) -> u8 {
     match n {
         0..=1 => 0,
@@ -68,20 +80,6 @@ fn size_class(n: usize) -> u8 {
         65..=256 => 4,
         257..=1024 => 5,
         _ => 6,
-    }
-}
-
-/// How often actions of a kind changed something.
-#[derive(Clone, Copy, Debug, Default)]
-struct Tally {
-    tried: u32,
-    changed: u32,
-}
-
-impl Tally {
-    /// The chance this kind of action changes something, with a prior that leans hopeful.
-    fn rate(self) -> f32 {
-        (self.changed as f32 + 1.0) / (self.tried as f32 + 1.5)
     }
 }
 
@@ -124,7 +122,8 @@ pub enum GameState {
 pub struct Player {
     mask: Mask,
     effects: Effects,
-    tallies: HashMap<Kind, Tally>,
+    /// Sigma's engine: what kinds of action do, what to try, and the way to the frontier.
+    pub mind: Mind,
     nodes: Vec<Node>,
     index: HashMap<u64, usize>,
     /// The state Sigma is in, and the frame it saw there.
@@ -145,6 +144,8 @@ pub struct Player {
     /// How many steps a try lasts before the game is lost whatever Sigma does (an energy bar
     /// running out), once two losses at the same step have shown it.
     life: Option<u32>,
+    /// Times a decision cycle selected nothing though something was on offer.
+    pub undecided: u32,
     /// Actions sent this level, and in all.
     pub level_actions: u32,
     pub actions: u32,
@@ -153,8 +154,10 @@ pub struct Player {
 /// The most recent actions a state can be told apart by.
 const MAX_MEMORY: usize = 3;
 
-/// Clicks below this learned chance of changing anything are left until all else is tried.
-const DULL: f32 = 0.12;
+/// Options whose salience times their kind's learned chance of changing anything is below this
+/// are left until all else is tried: for a kind never tried (a chance of a half, by Laplace's
+/// rule), an object less salient than 0.18.
+const DULL: f32 = 0.09;
 
 impl Player {
     pub fn new() -> Player {
@@ -182,6 +185,11 @@ impl Player {
     }
 
     fn decide(&mut self, obs: &Observation) -> Act {
+        if obs.levels_completed > self.level || obs.state != GameState::NotFinished {
+            // What the last action did is learned before the map moves on.
+            let visible = self.here.as_ref().map_or(0, |(_, prev)| self.mask.visible(&obs.frame.diff(prev)));
+            self.mind.observe(visible > 0);
+        }
         if obs.levels_completed > self.level {
             // The step that completed the level shows what the game wanted.
             if let (Some((_, prev)), Some((a, _))) = (&self.here, self.last) {
@@ -225,14 +233,9 @@ impl Player {
             if let (Some((Act::Key(k), _)), true) = (self.last, visible > 0) {
                 self.effects.observe_key(k, &prev_frame, &obs.frame, &self.mask);
             }
-            if let Some((a, kind)) = self.last {
-                if let Some(kind) = kind {
-                    let t = self.tallies.entry(kind).or_default();
-                    t.tried += 1;
-                    if visible > 0 {
-                        t.changed += 1;
-                    }
-                }
+            // Sigma learns what the action did (see [`crate::sigma`]).
+            self.mind.observe(visible > 0);
+            if let Some((a, _)) = self.last {
                 if !self.nodes.is_empty() && prev < self.nodes.len() {
                     let to = self.locate(obs);
                     let expected = self.nodes[prev].edges.insert(a, Outcome::To(to));
@@ -241,6 +244,9 @@ impl Player {
                     }
                 }
             }
+        } else {
+            // Nothing was done since the level started: nothing to learn.
+            self.mind.observe(false);
         }
         let here = self.locate(obs);
         self.here = Some((here, obs.frame.clone()));
@@ -249,15 +255,13 @@ impl Player {
         if let Some(a) = self.plan.pop_front() {
             if self.nodes[here].options.iter().any(|(o, _, _)| *o == a) {
                 let kind = self.kind_of(here, a);
-                self.last = Some((a, kind));
-                return a;
+                return self.take(a, kind);
             }
             self.plan.clear();
         }
 
-        // Something promising untried here?
-        if let Some((a, kind)) = self.best_untried(here, false) {
-            self.last = Some((a, Some(kind)));
+        // Something promising untried here? Sigma decides what.
+        if let Some(a) = self.choose(here, false) {
             return a;
         }
         // Walk to the nearest state that has, if it can be reached before the try runs out; else
@@ -266,8 +270,7 @@ impl Player {
         if let Some(path) = self.path_to_frontier(here, false, horizon) {
             return self.follow(here, path);
         }
-        if let Some((a, kind)) = self.best_untried(here, true) {
-            self.last = Some((a, Some(kind)));
+        if let Some(a) = self.choose(here, true) {
             return a;
         }
         if let Some(path) = self.path_to_frontier(here, true, horizon) {
@@ -295,8 +298,7 @@ impl Player {
             }
             self.deaths.clear();
             if cleared {
-                if let Some((a, kind)) = self.best_untried(here, true) {
-                    self.last = Some((a, Some(kind)));
+                if let Some(a) = self.choose(here, true) {
                     return a;
                 }
             }
@@ -310,8 +312,7 @@ impl Player {
             let options = &self.nodes[here].options;
             if !options.is_empty() {
                 let (a, kind, _) = options[self.actions as usize % options.len()];
-                self.last = Some((a, Some(kind)));
-                return a;
+                return self.take(a, Some(kind));
             }
         }
         // Nothing left to learn from here: start the level again.
@@ -356,16 +357,55 @@ impl Player {
             return Act::Key(obs.available.first().copied().unwrap_or(1));
         }
         let (a, kind, _) = options[self.actions as usize % options.len()];
-        self.last = Some((a, Some(kind)));
-        a
+        self.take(a, Some(kind))
     }
 
     fn follow(&mut self, here: usize, path: Vec<Act>) -> Act {
         self.plan = path.into();
         let a = self.plan.pop_front().expect("a path to elsewhere has a step");
         let kind = self.kind_of(here, a);
+        self.take(a, kind)
+    }
+
+    /// Takes `a` on the player's own account (a step on the way somewhere, or a last resort):
+    /// Sigma learns from it as from what it decided.
+    fn take(&mut self, a: Act, kind: Option<Kind>) -> Act {
+        if let Some(k) = kind {
+            self.mind.took(&k.name());
+        }
         self.last = Some((a, kind));
         a
+    }
+
+    /// A decision cycle over the kinds of untried action here worth trying (any untried one,
+    /// with `anything`): each offered with the salience of its best object here. The untried
+    /// action of the kind selected, its best object.
+    fn choose(&mut self, node: usize, anything: bool) -> Option<Act> {
+        let mut best: BTreeMap<Kind, (f32, Act)> = BTreeMap::new();
+        for &(a, k, p) in self.nodes[node].untried() {
+            let e = best.entry(k).or_insert((p, a));
+            if p > e.0 || (p == e.0 && a < e.1) {
+                *e = (p, a);
+            }
+        }
+        best.retain(|&k, &mut (p, _)| anything || self.score(k, p) >= DULL);
+        if best.is_empty() {
+            return None;
+        }
+        let offered: Vec<(String, f32)> = best.iter().map(|(k, (p, _))| (k.name(), *p)).collect();
+        let chosen = self.mind.decide(&offered);
+        let (k, a) = match chosen.and_then(|c| best.iter().find(|(k, _)| k.name() == c)) {
+            Some((&k, &(_, a))) => (k, a),
+            None => {
+                // The cycle selected nothing: the best by the same measure, on the player's
+                // own account (counted, so a log shows if it ever happens).
+                self.undecided += 1;
+                let (a, k) = self.best_untried(node, anything)?;
+                return Some(self.take(a, Some(k)));
+            }
+        };
+        self.last = Some((a, Some(k)));
+        Some(a)
     }
 
     fn forget_map(&mut self) {
@@ -449,73 +489,68 @@ impl Player {
 
     /// The prior salience of an option times what Sigma has learned about its kind.
     fn score(&self, kind: Kind, prior: f32) -> f32 {
-        let rate = self.tallies.get(&kind).copied().unwrap_or_default().rate();
-        prior * rate
+        prior * self.mind.reliability(&kind.name())
     }
 
     fn best_untried(&self, node: usize, anything: bool) -> Option<(Act, Kind)> {
+        self.best_untried_scored(node, anything).map(|(a, k, _)| (a, k))
+    }
+
+    /// The untried action here that scores best, with its score (only one worth trying, unless
+    /// `anything`).
+    fn best_untried_scored(&self, node: usize, anything: bool) -> Option<(Act, Kind, f32)> {
         self.nodes[node]
             .untried()
             .map(|&(a, k, p)| (a, k, self.score(k, p)))
             .filter(|&(_, _, s)| anything || s >= DULL)
             .max_by(|x, y| x.2.partial_cmp(&y.2).unwrap().then(y.0.cmp(&x.0)))
-            .map(|(a, k, _)| (a, k))
     }
 
-    /// The shortest known path to a state with a promising untried action (or any untried
-    /// action, with `anything`), preferring nearer states and better options.
-    fn path_to_frontier(&self, from: usize, anything: bool, horizon: Option<usize>) -> Option<Vec<Act>> {
-        let mut prev: HashMap<usize, (usize, Act)> = HashMap::new();
-        let mut dist: HashMap<usize, usize> = HashMap::from([(from, 0)]);
-        let mut queue = VecDeque::from([from]);
-        let mut best: Option<(f32, usize)> = None;
-        while let Some(n) = queue.pop_front() {
-            let d = dist[&n];
-            if n != from && horizon.is_none_or(|h| d < h) {
-                if let Some((_, k)) = self.best_untried(n, anything) {
-                    let prior = self.nodes[n].options.iter().find(|o| o.1 == k).map(|o| o.2).unwrap_or(1.0);
-                    let near = self.nodes[n].goal_distance.map_or(1.0, |g| 1.0 / (1.0 + g / 16.0));
-                    let value = self.score(k, prior) * near / (1.0 + d as f32 * 0.15);
-                    if best.is_none_or(|(b, _)| value > b) {
-                        best = Some((value, n));
-                    }
-                }
-            }
-            if best.is_some_and(|(b, _)| d as f32 > (1.0 / b.max(1e-3) - 1.0) / 0.15) {
-                break;
-            }
-            for (&a, &o) in &self.nodes[n].edges {
+    /// The cheapest known way to a state with a promising untried action (or any untried
+    /// action, with `anything`), within `horizon` steps, planned by Sigma's planner over the
+    /// map: a step costs 1, and trying something there costs more the less promising it is (an
+    /// option of value `v`, by its score and how near a goal-colored object the state is, is
+    /// worth `(1/v - 1) / 0.15` steps more than a sure one).
+    fn path_to_frontier(&mut self, from: usize, anything: bool, horizon: Option<usize>) -> Option<Vec<Act>> {
+        let targets: Vec<(usize, f32)> = (0..self.nodes.len())
+            .filter(|&n| n != from)
+            .filter_map(|n| {
+                let (_, _, score) = self.best_untried_scored(n, anything)?;
+                let near = self.nodes[n].goal_distance.map_or(1.0, |g| 1.0 / (1.0 + g / 16.0));
+                let value = (score * near).max(1e-3);
+                Some((n, ((1.0 / value - 1.0) / 0.15).max(0.0)))
+            })
+            .collect();
+        if targets.is_empty() {
+            return None;
+        }
+        let mut moves = Vec::new();
+        let mut acts = Vec::new();
+        for (n, node) in self.nodes.iter().enumerate() {
+            for (&a, &o) in &node.edges {
                 if let Outcome::To(m) = o {
-                    if m != n && !dist.contains_key(&m) {
-                        dist.insert(m, d + 1);
-                        prev.insert(m, (n, a));
-                        queue.push_back(m);
+                    if m != n {
+                        moves.push((n, m));
+                        acts.push(a);
                     }
                 }
             }
         }
-        let (_, mut target) = best?;
-        let mut path = Vec::new();
-        while target != from {
-            let (p, a) = prev[&target];
-            path.push(a);
-            target = p;
-        }
-        path.reverse();
-        Some(path)
+        // The way there and the try, within what is left of this try of the level.
+        let steps = horizon.unwrap_or(self.nodes.len() + 1);
+        let route = self.mind.plan_route(from, &moves, &targets, steps)?;
+        let path: Vec<Act> = route.into_iter().map(|i| acts[i]).collect();
+        (!path.is_empty()).then_some(path)
     }
 
     /// One line on what Sigma knows: for logs.
     pub fn summary(&self) -> String {
         let edges: usize = self.nodes.iter().map(|n| n.edges.len()).sum();
         let lost = self.nodes.iter().flat_map(|n| n.edges.values()).filter(|o| **o == Outcome::Lost).count();
-        let mut kinds: Vec<_> = self.tallies.iter().collect();
-        kinds.sort_by_key(|(k, _)| **k);
-        let kinds: Vec<String> = kinds.iter().map(|(k, t)| format!("{k:?}={}/{}", t.changed, t.tried)).collect();
         format!(
-            "{} | level {} memory {} | {} actions this level | {} states, {} edges, {} lost | masked rows {:?} cols {:?} | {}",
+            "{} | level {} memory {} | {} actions this level | {} states, {} edges, {} lost | masked rows {:?} cols {:?} | {} (undecided {})",
             self.effects.summary(), self.level, self.memory, self.level_actions, self.nodes.len(), edges, lost, self.mask.rows(), self.mask.cols(),
-            kinds.join(" ")
+            self.mind.summary(), self.undecided
         )
     }
 

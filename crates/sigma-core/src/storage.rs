@@ -353,6 +353,8 @@ impl FactorStore {
             tx.open_table(MEMORIES)?.insert("activation", postcard::to_allocvec(&engine.activation)?.as_slice())?;
             // So do the action schemas planning learned (see [`crate::planner`]).
             tx.open_table(MEMORIES)?.insert("schemas", postcard::to_allocvec(&engine.schemas)?.as_slice())?;
+            // With what learning them has counted, so a restart carries on from it.
+            tx.open_table(MEMORIES)?.insert("schema_learning", engine.schemas.learning_bytes().as_slice())?;
             // And the skills learned from solved plans (see [`crate::hierarchy`]).
             let hierarchy = postcard::to_allocvec(engine.learned_skills())?;
             tx.open_table(MEMORIES)?.insert("hierarchy", hierarchy.as_slice())?;
@@ -895,6 +897,9 @@ impl FactorStore {
         }
         if let Some(g) = memories.get("schemas")? {
             engine.schemas = crate::planner::ActionSchemas::decode(g.value());
+        }
+        if let Some(g) = memories.get("schema_learning")? {
+            engine.schemas.load_learning(g.value());
         }
         let hierarchy = memories.get("hierarchy")?.map(|g| crate::hierarchy::SkillHierarchy::decode(g.value()));
         if let Some(g) = memories.get("trace")? {

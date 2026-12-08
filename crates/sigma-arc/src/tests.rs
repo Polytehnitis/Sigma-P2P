@@ -242,3 +242,77 @@ fn keys_that_move_a_sprite_make_it_the_avatar_and_a_win_names_the_goal() {
     let after = fx.goal_distance_after(&f, &segs, (3, 0)).unwrap();
     assert!(after < now);
 }
+
+#[test]
+fn every_choice_of_what_to_try_is_a_decision_cycle_and_every_walk_a_plan() {
+    let mut game = Maze::new();
+    let mut player = Player::new();
+    let mut actions = 0;
+    while game.level < 2 && actions < 2000 {
+        let a = player.act(&game.observe());
+        game.step(a);
+        actions += 1;
+    }
+    assert_eq!(game.level, 2, "{}", player.summary());
+    // What to try was decided by Sigma's cognitive cycle each time (it used to be a loop over
+    // the options, and the engine was never run), and the way back to untried states was
+    // planned by Sigma's planner (it used to be a breadth-first search of the agent's own).
+    let mind = &player.mind;
+    assert!(mind.decisions > 10, "{}", player.summary());
+    assert_eq!(mind.decisions, mind.cycles, "{}", player.summary());
+    assert_eq!(player.undecided, 0);
+    assert!(mind.plans > 0, "{}", player.summary());
+    // And the engine learned what each key does: all four moved the dot at some point.
+    for k in 1..=4 {
+        let r = mind.reliability(&format!("key{k}"));
+        assert!(r > 0.5 && r < 1.0, "key{k}: {r}");
+    }
+}
+
+#[test]
+fn sigma_learns_which_kinds_of_action_do_something_and_weighs_that_with_what_it_sees() {
+    use crate::sigma::Mind;
+    let mut mind = Mind::new();
+    let offer = |a: f32, b: f32| vec![("a".to_string(), a), ("b".to_string(), b)];
+    // Nothing known: alike, so the first.
+    assert_eq!(mind.decide(&offer(1.0, 1.0)).as_deref(), Some("a"));
+    mind.observe(false);
+    // `a` did nothing: the engine learned it (a third, from a half), and now prefers `b`.
+    assert_eq!(mind.reliability("b"), 0.5);
+    assert!((mind.reliability("a") - 1.0 / 3.0).abs() < 1e-6);
+    assert_eq!(mind.decide(&offer(1.0, 1.0)).as_deref(), Some("b"));
+    mind.observe(true);
+    assert!((mind.reliability("b") - 2.0 / 3.0).abs() < 1e-6);
+    // What is seen counts too: `b`'s object here is so faint that `a`, half as likely to do
+    // anything, is the better bet (3 tries on average against 1.5 / 0.2 = 7.5).
+    assert_eq!(mind.decide(&offer(1.0, 0.2)).as_deref(), Some("a"));
+    mind.observe(false);
+    // What the player takes on its own account is learned from all the same.
+    mind.took("c");
+    mind.observe(false);
+    assert!((mind.reliability("c") - 1.0 / 3.0).abs() < 1e-6);
+    assert_eq!(mind.decisions, 3);
+}
+
+#[test]
+fn the_way_to_the_frontier_is_planned_however_long_and_weighs_distance_against_promise() {
+    use crate::sigma::Mind;
+    let mut mind = Mind::new();
+    // A corridor 0 - 1 - … - 30, both ways.
+    let mut moves = Vec::new();
+    for n in 0..30 {
+        moves.push((n, n + 1));
+        moves.push((n + 1, n));
+    }
+    // Far beyond the engine's own 12 steps, one promising state at the end.
+    let route = mind.plan_route(0, &moves, &[(30, 0.0)], 31).expect("a way");
+    assert_eq!(route.len(), 30);
+    assert!(route.iter().enumerate().all(|(i, &m)| moves[m] == (i, i + 1)));
+    // Not when the try runs out before (31 steps, the trying included).
+    assert_eq!(mind.plan_route(0, &moves, &[(30, 0.0)], 30), None);
+    // A near state with little promise against a farther, surer one: the cheaper in all.
+    let route = mind.plan_route(10, &moves, &[(12, 9.0), (16, 0.0)], 40).unwrap();
+    assert_eq!(route.len(), 6, "6 steps and a sure try (7) beat 2 steps and a doubtful one (12)");
+    let route = mind.plan_route(10, &moves, &[(12, 3.0), (16, 0.0)], 40).unwrap();
+    assert_eq!(route.len(), 2);
+}

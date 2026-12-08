@@ -247,7 +247,7 @@ fn compose(steps: &[&ActionSchema]) -> Option<ActionSchema> {
         }
         produced.extend(s.effects.iter().map(|(a, x)| (a.as_str(), *x)));
     }
-    let (preconditions, effects) = crate::hierarchy::regress(steps);
+    let (preconditions, effects) = crate::hierarchy::regress(steps)?;
     if effects.is_empty()
         || preconditions.len() > crate::planner::MAX_FACTS
         || effects.len() > crate::planner::MAX_FACTS

@@ -9,13 +9,28 @@
 //! deeper substate (up to [`MAX_SUBSTATE_DEPTH`]). Candidates are valued by the discounted
 //! probability of reaching the (sub)goal the impasse arose for.
 //!
+//! Imagining an action predicts what it brings about: the stacked (sub)goals it makes likely,
+//! and every other predicate its learned transition model (see [`crate::graph_memory`]) says
+//! it changes, to whatever value (a door shut, a light turned off, a context Sigma is in).
+//!
 //! A substate that settles the impasse returns its result, the selected action, to the state
 //! above and is removed. One that does not stays on the state stack, and keeps reasoning in
 //! the following cycles, looking one step further each time (up to [`MAX_HORIZON`]). When the
 //! impasse goes away or changes (other goal, other candidates, other kind), every lower state
 //! is deleted.
+//!
+//! A settled substate is compiled into a chunk (see [`SigmaEngine::chunk`]) that tests the
+//! facts its result was traced to: the result is replayed with facts withheld, observed ones
+//! and the defaults of closed-world predicates alike, and the memories built from the
+//! situation as it was (the backed-up utilities of this state, the episodic cues of what was
+//! observed) are built again without them, so a fact the result rests on is not hidden in a
+//! memory. A chunk sure the action should be taken settles a conflict over it from then on: it
+//! is the conclusion of the substate that reasoned that conflict out, so the conflict does not
+//! open a substate again every cycle.
 
-use crate::graph_memory::{next_name, transition_name, Q_WEIGHT, REWARD_WEIGHT};
+use crate::graph_memory::{
+    internal, next_name, transition_name, EPISODIC_SKILL, Q_WEIGHT, REWARD_WEIGHT, UTILITY_SKILL,
+};
 use crate::program::{Conditional, Function, Pattern, PredicateDef, Program, Skill, Term, TypeDef};
 use crate::{
     ImpasseKind, NodeIdentity, PatternKind, PredicateRole, PredicateSchema, SigmaEngine, SkillPackage, MAX_TABLE_LEN,
@@ -362,7 +377,7 @@ impl SigmaEngine {
             if let Some(deps) = &trace {
                 substate.dependencies = deps
                     .iter()
-                    .map(|&v| format!("{}={}", self.vars[v].schema.name, self.vars[v].evidence.unwrap_or(0)))
+                    .map(|&v| format!("{}={}", self.vars[v].schema.name, self.fact_value(v).unwrap_or(0)))
                     .collect();
             }
             self.chunk_trace = Some((e.top, a, trace));
@@ -373,14 +388,16 @@ impl SigmaEngine {
         (selected, resolved, substate)
     }
 
-    /// The observed context a chunk may test: linked to the goal, the root goal or the action.
+    /// The context a chunk may test: linked to the goal, the root goal or the action, and
+    /// observed, or holding a closed-world predicate's default (a fact too: the result may rest
+    /// on something being absent).
     fn chunk_candidates(&self, top: usize, root: usize, action: usize) -> Vec<usize> {
         let mut conditions: Vec<usize> = Vec::new();
         for start in [top, root, action] {
             for v in self.reachable(start).1 {
                 let n = &self.vars[v];
                 if n.schema.role == PredicateRole::Context
-                    && n.evidence.is_some()
+                    && self.fact_value(v).is_some()
                     && n.range.is_none()
                     && !crate::graph_memory::internal(&n.schema.name)
                     && !conditions.contains(&v)
@@ -414,13 +431,9 @@ impl SigmaEngine {
             return Some(all.into_iter().take(MAX_CHUNK_CONDITIONS).collect());
         }
         let settles = |kept: &[usize]| {
-            let mut h = self.hypothetical();
-            for &v in all.iter().filter(|v| !kept.contains(v)) {
-                h.vars[v].evidence = None;
-                h.exact.remove(&v);
-                h.multi.remove(&v);
-                h.percepts.remove(&v);
-            }
+            let withheld: Vec<usize> = all.iter().copied().filter(|v| !kept.contains(v)).collect();
+            let h = self.withholding(&withheld);
+            let (state, features) = (h.state_key(), h.q_features());
             let mut search = Search { budget: SIMULATION_BUDGET, deepest: 1 };
             let mut values: Vec<(usize, f32)> = candidates
                 .iter()
@@ -430,7 +443,10 @@ impl SigmaEngine {
                     } else {
                         h.imagine(a, root, candidates, horizon, 1, &[], &mut search)
                     };
-                    (a, (v + REWARD_WEIGHT * self.reward_advantage(a) + Q_WEIGHT * self.utility(a)).max(0.0))
+                    // The backed-up utility of the action in the situation without the withheld
+                    // facts, not in the one it was learned for.
+                    let q = self.models.q_value(&self.vars[a].schema.name, &state, &features);
+                    (a, (v + REWARD_WEIGHT * self.reward_advantage(a) + Q_WEIGHT * q).max(0.0))
                 })
                 .collect();
             values.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -446,6 +462,58 @@ impl SigmaEngine {
             }
         }
         (kept.len() <= MAX_TRACED_CONDITIONS).then_some(kept)
+    }
+
+    /// [`Self::hypothetical`] without the facts of `withheld`: observed ones are unobserved,
+    /// and a closed-world one's default (0) is no longer assumed. The memory factors built from
+    /// the situation as it was are built again for the situation without them: the backed-up
+    /// utilities of this state (for the state without the facts), and the episodic cues on what
+    /// was observed (none on a withheld fact). Otherwise a result resting on a withheld fact
+    /// would still follow from a memory that had it baked in, and the fact would be traced as
+    /// not needed.
+    fn withholding(&self, withheld: &[usize]) -> SigmaEngine {
+        let mut h = self.hypothetical();
+        for &v in withheld {
+            if h.vars[v].evidence.take().is_none() {
+                h.open_world.insert(v);
+            }
+            h.exact.remove(&v);
+            h.multi.remove(&v);
+            h.percepts.remove(&v);
+        }
+        // Factor indices stay as they are (masks over them are copied): stale memory factors
+        // are made neutral, and the utilities of the new state are added at the end.
+        for f in h.factors.iter_mut().filter(|f| f.memory) {
+            let name = f.skill.skill_name.as_str();
+            let cue_on_withheld = name == EPISODIC_SKILL
+                && f.vars.len() == 2
+                && f.kinds[1] == PatternKind::Condition
+                && withheld.contains(&f.vars[1]);
+            if name == UTILITY_SKILL || cue_on_withheld {
+                f.table.fill(1.0);
+            }
+        }
+        if let Some(b) = self.utility_factors_for(&h.state_key(), &h.q_features()) {
+            h.factors.extend(b.factors);
+        }
+        h
+    }
+
+    /// Whether `v` holds its closed-world default: unobserved, of a closed-world predicate, and
+    /// not withheld.
+    fn closed_world_default(&self, v: usize) -> bool {
+        let n = &self.vars[v];
+        n.evidence.is_none()
+            && n.range.is_none()
+            && !self.multi.contains_key(&v)
+            && !self.percepts.contains_key(&v)
+            && !self.open_world.contains(&v)
+            && self.options_of(v).closed_world
+    }
+
+    /// What working memory holds of `v` as a fact: its evidence, or its closed-world default.
+    fn fact_value(&self, v: usize) -> Option<usize> {
+        self.vars[v].evidence.or_else(|| self.closed_world_default(v).then_some(0))
     }
 
     /// A copy of this state's knowledge, working memory and goals to reason in (no memories,
@@ -473,6 +541,7 @@ impl SigmaEngine {
             vector: self.vector.clone(),
             multi: self.multi.clone(),
             appraisal_priors: self.appraisal_priors.clone(),
+            open_world: self.open_world.clone(),
             knowledge: self.knowledge.clone(),
             knowledge_atoms: self.knowledge_atoms.clone(),
             ontologies: self.ontologies.clone(),
@@ -556,13 +625,13 @@ impl SigmaEngine {
         let (top, top_idle) = (predict(true, true), predict(false, true));
         let mut next = self.hypothetical();
         let (mut confidence, mut changed) = (1.0, false);
+        let an = &self.vars[action].schema.name;
         for g in &self.goal_stack {
             let v = self.index[g];
             let (p, idle) = if goals.contains(&v) { (&top, &top_idle) } else { (&sub, &sub_idle) };
             let (mut q, mut q0) = (p[v].get(1).copied().unwrap_or(0.0), idle[v].get(1).copied().unwrap_or(0.0));
             // The learned action and transition models' predictions, where they say more. The
             // transition model reads the predicate's current value; doing nothing leaves it.
-            let an = &self.vars[action].schema.name;
             if let Some(&m) = self.index.get(&next_name(g, an)) {
                 let (mq, mq0) = (sub[m].get(1).copied().unwrap_or(0.0), sub_idle[m].get(1).copied().unwrap_or(0.0));
                 if mq - mq0 > q - q0 {
@@ -580,6 +649,35 @@ impl SigmaEngine {
             if !self.satisfied(v) && q > SUBGOAL_PROMOTION && q - q0 >= TIE_MARGIN {
                 confidence *= q;
                 next.vars[v].evidence = Some(1);
+                changed = true;
+            }
+        }
+        // Every other predicate the action's learned transition model says it changes, to any
+        // value: a context Sigma brings about or undoes on the way (the door shut, the light
+        // off). Doing nothing leaves a predicate as it is, so any change is the action's.
+        for f in self.memory_factors() {
+            // A transition model of this action: [action, p now, parents now…, p next].
+            let k = f.vars.len();
+            if k < 3 || f.vars[0] != action {
+                continue;
+            }
+            let (v, m) = (f.vars[1], f.vars[k - 1]);
+            let n = &self.vars[v];
+            if n.schema.role == PredicateRole::Action
+                || internal(&n.schema.name)
+                || n.range.is_some()
+                || self.goal_stack.contains(&n.schema.name)
+                || self.vars[m].schema.name != transition_name(&n.schema.name, an)
+            {
+                continue;
+            }
+            let Some(now) = self.fact_value(v) else { continue };
+            let Some((x, &q)) = sub[m].iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)) else { continue };
+            // An unlearned (uniform) transition model never passes this.
+            if x != now && q > SUBGOAL_PROMOTION {
+                confidence *= q;
+                next.vars[v].evidence = Some(x);
+                next.open_world.remove(&v);
                 changed = true;
             }
         }
@@ -638,10 +736,11 @@ impl SigmaEngine {
                 c
             }
         };
-        // A traced fact no longer observed (`chunk` is public, so evidence may have changed
-        // since the substate settled) leaves no rule rather than one over a guessed value.
+        // A traced fact no longer known (`chunk` is public, so evidence may have changed since
+        // the substate settled) leaves no rule rather than one over a guessed value. A
+        // closed-world default is a fact too.
         let conditions: Vec<(usize, usize)> =
-            conditions.iter().map(|&v| self.vars[v].evidence.map(|x| (v, x))).collect::<Option<_>>()?;
+            conditions.iter().map(|&v| self.fact_value(v).map(|x| (v, x))).collect::<Option<_>>()?;
         self.rule_chunk(top, root, &conditions, action)
     }
 
@@ -889,6 +988,12 @@ impl SigmaEngine {
 
     /// A conflict: among the factors that send `action` a message, some are sure it should be
     /// taken and others sure it should not (Sigma's operator both accepted and rejected).
+    ///
+    /// A chunk sure it should be taken settles it: a chunk is what a substate concluded, and one
+    /// that applies here was compiled from this conflict (or one like it). Its vote is not one
+    /// more side of the conflict but its resolution, as a Soar chunk returns the preference
+    /// that resolved the impasse. Without this, the opposing factor keeps the conflict open,
+    /// and every cycle opens a substate again to reach the same conclusion.
     fn conflicted(&self, action: usize, e: &Elaboration) -> bool {
         let clamp = |v: usize| match self.vars[v].schema.role {
             _ if e.stacked.contains(&v) => Some(1),
@@ -896,11 +1001,17 @@ impl SigmaEngine {
             _ => None,
         };
         let votes = self.support(action, &clamp);
-        votes.iter().any(|&p| p >= CONFLICT_SURE) && votes.iter().any(|&p| p <= 1.0 - CONFLICT_SURE)
+        let chunk = |fi: usize| self.factors[fi].skill.skill_name.starts_with(CHUNK_PREFIX);
+        if votes.iter().any(|&(fi, p)| chunk(fi) && p >= CONFLICT_SURE) {
+            return false;
+        }
+        let others = || votes.iter().filter(|(fi, _)| !chunk(*fi)).map(|v| v.1);
+        others().any(|p| p >= CONFLICT_SURE) && others().any(|p| p <= 1.0 - CONFLICT_SURE)
     }
 
-    /// P(true) of each factor-to-variable message into binary `v` (grid or exact messages).
-    fn support(&self, v: usize, clamp: &dyn Fn(usize) -> Option<usize>) -> Vec<f32> {
+    /// Each factor that sends binary `v` a message, with that message's P(true) (grid or
+    /// exact messages).
+    fn support(&self, v: usize, clamp: &dyn Fn(usize) -> Option<usize>) -> Vec<(usize, f32)> {
         if self.vars[v].schema.domain_size != 2 || self.particle_count.is_some() {
             return Vec::new();
         }
@@ -917,9 +1028,9 @@ impl SigmaEngine {
             })
             .collect();
         if let Some(state) = self.exact_state(clamp) {
-            return slots.iter().map(|&(fi, s)| state.message_mass(fi, s, 1)).collect();
+            return slots.iter().map(|&(fi, s)| (fi, state.message_mass(fi, s, 1))).collect();
         }
         let (_, msgs) = self.propagate(clamp);
-        slots.iter().map(|&(fi, s)| msgs[fi][s][1]).collect()
+        slots.iter().map(|&(fi, s)| (fi, msgs[fi][s][1])).collect()
     }
 }
