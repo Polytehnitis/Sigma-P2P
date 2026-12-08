@@ -170,7 +170,8 @@ pub trait Screen: Send {
     /// The focused app's name, if the platform tells.
     fn focused_app(&mut self) -> Option<String>;
     /// The named things on screen: the front window (Sigma's own left out) and the desktop
-    /// icons, front window first.
+    /// icons, front window first. An error when the platform names nothing, so Sigma reads
+    /// the buttons by sight instead.
     fn items(&mut self) -> Result<Vec<ScreenItem>, String> {
         Err("I can only read what is on the screen on Windows, macOS and Linux (X11)".into())
     }

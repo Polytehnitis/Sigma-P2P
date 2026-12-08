@@ -94,6 +94,16 @@ impl InputDevice for EnigoInput {
     }
 }
 
+/// The items of what the accessibility API names. None named is an error, so Sigma reads
+/// the screen's buttons by sight instead: some apps tell the accessibility API nothing.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn named_items<E>(found: Vec<(crate::ScreenItem, E)>) -> Result<Vec<crate::ScreenItem>, String> {
+    if found.is_empty() {
+        return Err("nothing on the screen is named to the accessibility API".into());
+    }
+    Ok(found.into_iter().map(|(item, _)| item).collect())
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 mod xcap_screen {
     use super::*;
@@ -165,7 +175,7 @@ mod xcap_screen {
 
         #[cfg(target_os = "macos")]
         fn items(&mut self) -> Result<Vec<crate::ScreenItem>, String> {
-            Ok(super::mac::named_elements()?.into_iter().map(|(i, _)| i).collect())
+            named_items(super::mac::named_elements()?)
         }
 
         #[cfg(target_os = "macos")]
@@ -608,7 +618,8 @@ mod x11_screen {
                 return Ok(stacking);
             }
             let list = self.words(self.root, "_NET_CLIENT_LIST", AtomEnum::WINDOW);
-            if list.is_empty() {
+            // An empty list is no window open, from a window manager that lists them.
+            if list.is_empty() && !self.supports("_NET_CLIENT_LIST") {
                 return Err("the window manager does not list its windows".into());
             }
             Ok(list)
@@ -760,7 +771,7 @@ mod x11_screen {
         }
 
         fn items(&mut self) -> Result<Vec<crate::ScreenItem>, String> {
-            Ok(self.named_elements()?.into_iter().map(|(i, _)| i).collect())
+            named_items(self.named_elements()?)
         }
 
         /// Closes the window as its close button would: the window manager is asked
@@ -932,6 +943,11 @@ pub(crate) mod linux_tests {
         assert!(screen.windows().unwrap().iter().all(|w| w.title != "Sigma Fixture"));
         assert!(screen.focus_window("sigma fixture").is_err());
         assert_eq!(screen.close_window(None).unwrap(), "Other Fixture");
+
+        // With no window left nothing is named, which is an error: Sigma then reads the
+        // screen's buttons by sight.
+        wait_for("every window to close", || screen.windows().ok()?.is_empty().then_some(()));
+        assert!(screen.items().is_err());
     }
 
     /// Real input on a real window: XTEST stands in for the user (the test's display has no

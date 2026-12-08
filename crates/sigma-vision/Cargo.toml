@@ -21,7 +21,7 @@ windows = { version = "0.62", optional = true, features = [
 # macOS: the Vision framework's text recognition (Live Text's engine), on the device.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { version = "0.6", optional = true }
-objc2-foundation = { version = "0.3.2", optional = true, default-features = false, features = ["std", "NSArray", "NSDictionary", "NSError", "NSObject", "NSRange", "NSString"] }
+objc2-foundation = { version = "0.3.2", optional = true, default-features = false, features = ["std", "NSArray", "NSDictionary", "NSEnumerator", "NSError", "NSObject", "NSRange", "NSString"] }
 objc2-core-foundation = { version = "0.3.2", optional = true, default-features = false, features = ["std", "CFCGTypes", "CFData"] }
 objc2-core-graphics = { version = "0.3.2", optional = true, default-features = false, features = ["std", "CGColorSpace", "CGDataProvider", "CGImage"] }
 objc2-vision = { version = "0.3.2", optional = true, default-features = false, features = [
