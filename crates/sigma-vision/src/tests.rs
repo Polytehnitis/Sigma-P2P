@@ -313,3 +313,87 @@ fn a_dark_video_with_soft_edges_is_a_picture() {
     let f = s.find("the picture").unwrap();
     assert!(f.element.rect.covered_by(&Rect::new(100, 100, 600, 300)) > 0.9, "{f:?}");
 }
+
+/// A binary PGM (`P5`, 8-bit) as an RGBA image's bytes: width, height, pixels.
+fn pgm(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+    let mut fields = Vec::new();
+    let mut i = 0;
+    while fields.len() < 4 {
+        while bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let start = i;
+        while !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        fields.push(std::str::from_utf8(&bytes[start..i]).unwrap().to_string());
+    }
+    assert_eq!(fields[0], "P5");
+    let (w, h): (u32, u32) = (fields[1].parse().unwrap(), fields[2].parse().unwrap());
+    let gray = &bytes[i + 1..];
+    assert_eq!(gray.len(), (w * h) as usize);
+    (w, h, gray.iter().flat_map(|&g| [g, g, g, 255]).collect())
+}
+
+/// The device's own text reader reads a picture of screen-sized text, and says where each
+/// word is: Windows.Media.Ocr, Vision on macOS, Tesseract on Linux. CI runs it on each.
+#[test]
+#[ignore = "needs the device's OCR (on Linux, tesseract-ocr)"]
+fn the_devices_own_reader_reads_text_where_it_is() {
+    let (w, h, rgba) = pgm(include_bytes!("ocr_fixture.pgm"));
+    let image = Image::new(w, h, &rgba).unwrap();
+    let mut reader = crate::native_reader().expect("this device reads text");
+    let lines = reader.read(&image).unwrap();
+    let text: Vec<String> = lines.iter().map(TextLine::text).collect();
+    assert!(text.iter().any(|l| l.contains("Sigma reads this screen")), "{text:?}");
+    assert!(text.iter().any(|l| l.contains("Save the letter")), "{text:?}");
+    let word = |t: &str| lines.iter().flat_map(|l| &l.words).find(|w| w.text == t).unwrap().rect;
+    // "Save" starts the second line, 15 px in, its letters 12 px tall above y = 70 (the
+    // readers' boxes differ by a few pixels of margin).
+    let save = word("Save");
+    assert!((8..=20).contains(&save.x) && (50..=62).contains(&save.y), "{save:?}");
+    assert!((28..=54).contains(&save.w) && (8..=24).contains(&save.h), "{save:?}");
+    assert!(word("Sigma").y < 30 && word("letter").x > save.x + save.w, "{lines:?}");
+}
+
+#[cfg(all(target_os = "linux", feature = "native"))]
+mod tesseract {
+    use crate::ocr::tesseract::{languages, parse_tsv, ppm};
+    use crate::{Image, Rect};
+
+    #[test]
+    fn the_users_languages_are_read_when_installed_english_too() {
+        let installed = ["eng", "ell", "deu"];
+        assert_eq!(languages(&installed, "el_GR.UTF-8"), "ell+eng");
+        assert_eq!(languages(&installed, "de:el_GR.UTF-8:en_US.UTF-8"), "deu+ell+eng");
+        assert_eq!(languages(&installed, "ja_JP.UTF-8"), "eng");
+        assert_eq!(languages(&["fra"], ""), "fra");
+    }
+
+    #[test]
+    fn tesseracts_table_becomes_lines_of_words_in_screen_pixels() {
+        let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+                   1\t1\t0\t0\t0\t0\t0\t0\t840\t180\t-1\t\n\
+                   4\t1\t1\t1\t1\t0\t28\t40\t400\t30\t-1\t\n\
+                   5\t1\t1\t1\t1\t1\t28\t40\t100\t30\t96.5\tSigma\n\
+                   5\t1\t1\t1\t1\t2\t140\t40\t90\t30\t91\treads\n\
+                   5\t1\t1\t1\t1\t3\t240\t40\t20\t30\t12\t|\n\
+                   5\t1\t2\t1\t1\t1\t28\t120\t80\t28\t95\tSave\n\
+                   5\t1\t2\t1\t1\t2\t120\t120\t10\t28\t90\t \n";
+        let lines = parse_tsv(tsv, 2);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text(), "Sigma reads");
+        assert_eq!(lines[0].words[0].rect, Rect::new(14, 20, 50, 15));
+        assert_eq!(lines[1].text(), "Save");
+    }
+
+    #[test]
+    fn the_picture_is_enlarged_pixel_by_pixel() {
+        let rgba = [1, 2, 3, 255, 4, 5, 6, 255];
+        let out = ppm(&Image::new(2, 1, &rgba).unwrap(), 2);
+        let header = b"P6\n4 2\n255\n";
+        assert_eq!(&out[..header.len()], header);
+        let row = [1, 2, 3, 1, 2, 3, 4, 5, 6, 4, 5, 6];
+        assert_eq!(&out[header.len()..], [row, row].concat());
+    }
+}

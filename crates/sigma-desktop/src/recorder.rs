@@ -7,44 +7,69 @@
 //! when the user says "done" or "cancel" (or presses Stop):
 //!
 //! * clicks on something with a name (a button, a list item, a desktop icon) carry that name,
-//!   read with UI Automation, so the learned skill clicks it by name later;
+//!   read through the accessibility interface (UI Automation, AT-SPI, the macOS
+//!   Accessibility API), so the learned skill clicks it by name later;
 //! * Sigma's own window is left out (the Done button, the microphone, the chat box);
-//! * what is typed into a password box is never recorded, only that something was;
+//! * what is typed into a password box is never recorded, only that something was. Whether
+//!   typing goes into one is asked at every character, and when it can't be told the
+//!   character is taken for a password;
 //! * input that a program made up (Sigma's own actions included) is left out;
 //! * the events stay in memory and are dropped once turned into steps.
 //!
-//! Only Windows for now: low-level keyboard and mouse hooks on a thread of their own.
+//! How it watches:
+//!
+//! * Windows: low-level keyboard and mouse hooks on a thread of their own.
+//! * Linux (X11): the RECORD extension, with AT-SPI for names and password boxes.
+//! * macOS: a listen-only event tap, with the Accessibility API for names and password
+//!   boxes. It needs the Accessibility permission; macOS itself also hides typing into
+//!   password boxes from every tap (secure input).
 
 use sigma_core::procedures::DemoEvent;
 
 /// Most events one demonstration keeps.
 pub const MAX_EVENTS: usize = 5000;
 
+#[cfg(all(feature = "native", target_os = "linux"))]
+#[path = "recorder_x11.rs"]
+pub(crate) mod x11;
+
+#[cfg(all(feature = "native", target_os = "macos"))]
+#[path = "recorder_mac.rs"]
+mod mac;
+
 /// Watches the user's mouse and keyboard until [`Recorder::finish`].
 pub struct Recorder {
     #[cfg(all(feature = "native", windows))]
     inner: imp::Recorder,
+    #[cfg(all(feature = "native", target_os = "linux"))]
+    inner: x11::Recorder,
+    #[cfg(all(feature = "native", target_os = "macos"))]
+    inner: mac::Recorder,
 }
 
 impl Recorder {
     /// Whether this build can watch the user on this platform.
     pub fn supported() -> bool {
-        cfg!(all(feature = "native", windows))
+        cfg!(all(feature = "native", any(windows, target_os = "linux", target_os = "macos")))
     }
 
     /// Starts watching. Only one recorder runs at a time.
     pub fn start() -> Result<Self, String> {
         #[cfg(all(feature = "native", windows))]
         return imp::Recorder::start().map(|inner| Recorder { inner });
+        #[cfg(all(feature = "native", target_os = "linux"))]
+        return x11::Recorder::start(false).map(|inner| Recorder { inner });
+        #[cfg(all(feature = "native", target_os = "macos"))]
+        return mac::Recorder::start().map(|inner| Recorder { inner });
         #[allow(unreachable_code)]
-        Err("I can only watch what you do on Windows for now. You can still tell me the steps: \
+        Err("I can't watch what you do on this device. You can still tell me the steps: \
              \"to make a note, open Notepad, then type hello\"."
             .into())
     }
 
     /// Stops watching and returns what the user did, oldest first.
     pub fn finish(self) -> Vec<DemoEvent> {
-        #[cfg(all(feature = "native", windows))]
+        #[cfg(all(feature = "native", any(windows, target_os = "linux", target_os = "macos")))]
         return self.inner.finish();
         #[allow(unreachable_code)]
         Vec::new()
