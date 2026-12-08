@@ -165,7 +165,8 @@ impl EpisodicMemory {
         while self.episodes.len() >= self.capacity.max(1) {
             self.episodes.pop_front();
         }
-        self.clock += 1;
+        // After every episode kept, so the episodes stay in time order (`at` searches them).
+        self.clock = self.clock.max(self.episodes.back().map_or(0, |e| e.time)) + 1;
         let episode = Episode { time: self.clock, goals, state, action, reward: 0.0 };
         self.last = Some(identity(&episode));
         self.episodes.push_back(episode);
@@ -203,8 +204,11 @@ impl EpisodicMemory {
             }
         }
         let skip = all.len().saturating_sub(self.capacity.max(1));
+        // The Lamport clock never runs behind a time it has seen, the episodes' own included
+        // (a replica whose clock lags its episodes would stamp its next one out of order).
+        let newest = all.keys().next_back().map_or(0, |k| k.0);
         let episodes: VecDeque<Episode> = all.into_values().skip(skip).collect();
-        let clock = self.clock.max(other.clock);
+        let clock = self.clock.max(other.clock).max(newest);
         let changed = episodes != self.episodes || clock != self.clock;
         self.episodes = episodes;
         self.clock = clock;
