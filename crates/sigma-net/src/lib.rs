@@ -349,31 +349,29 @@ impl SkillMeshNode {
         let offer_slots = Arc::new(Semaphore::new(MAX_CONCURRENT_OFFERS));
         let listener = tokio::spawn(async move {
             while let Some(Ok(event)) = receiver.next().await {
-                match event {
-                    Event::NeighborUp(_) => _ = count.fetch_add(1, Ordering::Relaxed),
-                    Event::NeighborDown(_) => _ = count.fetch_sub(1, Ordering::Relaxed),
-                    Event::Received(msg) => {
-                        let Some(query) = decode_query(&msg.content) else { continue };
-                        if query.requester == ep.id() || !s.should_answer(&query) {
-                            continue;
-                        }
-                        let offers = matching_skills(&skills, &query.impasse);
-                        if offers.is_empty() {
-                            continue;
-                        }
-                        // A bounded number of offers at a time, each bounded in time.
-                        let Ok(permit) = offer_slots.clone().try_acquire_owned() else { continue };
-                        let proofs = s.proofs_for(&ep.id(), &offers);
-                        let (ep, to) = (ep.clone(), query.requester);
-                        tokio::spawn(async move {
-                            let offer = offer_skills(ep, to, proofs, offers);
-                            if tokio::time::timeout(OFFER_TIMEOUT, offer).await.is_err() {
-                                eprintln!("sigma-net: offering skills to {} timed out", to.fmt_short());
-                            }
-                            drop(permit);
-                        });
+                // The receiver keeps the set of neighbors. Counting up and down here instead
+                // wrapped below zero when a `Lagged` event had swallowed a `NeighborUp`.
+                count.store(receiver.neighbors().count(), Ordering::Relaxed);
+                if let Event::Received(msg) = event {
+                    let Some(query) = decode_query(&msg.content) else { continue };
+                    if query.requester == ep.id() || !s.should_answer(&query) {
+                        continue;
                     }
-                    _ => {}
+                    let offers = matching_skills(&skills, &query.impasse);
+                    if offers.is_empty() {
+                        continue;
+                    }
+                    // A bounded number of offers at a time, each bounded in time.
+                    let Ok(permit) = offer_slots.clone().try_acquire_owned() else { continue };
+                    let proofs = s.proofs_for(&ep.id(), &offers);
+                    let (ep, to) = (ep.clone(), query.requester);
+                    tokio::spawn(async move {
+                        let offer = offer_skills(ep, to, proofs, offers);
+                        if tokio::time::timeout(OFFER_TIMEOUT, offer).await.is_err() {
+                            eprintln!("sigma-net: offering skills to {} timed out", to.fmt_short());
+                        }
+                        drop(permit);
+                    });
                 }
             }
         });
