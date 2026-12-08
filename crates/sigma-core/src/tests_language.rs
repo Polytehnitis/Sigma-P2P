@@ -297,3 +297,23 @@ fn desktop_commands_are_understood() {
     assert_eq!(intent("yes"), Some(Intent::ConfirmRequested));
     assert_eq!(intent("undo that"), Some(Intent::Undo));
 }
+
+/// The folded text is lower case with straight apostrophes, and every place in it is a place
+/// in the original, on a character boundary, whatever the letters' lengths in UTF-8.
+#[test]
+fn folded_text_cuts_the_original_at_its_own_places() {
+    use crate::language::Folded;
+    let said = "Here’s İzmir, ẞtraße and \u{212A}elvin";
+    let f = Folded::new(said);
+    assert_eq!(f.as_str(), "here's i\u{307}zmir, ßtraße and kelvin");
+    let at = f.as_str().find(", ").unwrap();
+    assert_eq!(f.original(0, at), "Here’s İzmir");
+    assert_eq!(f.original_from(at + 2), "ẞtraße and \u{212A}elvin");
+    let k = f.as_str().find("kelvin").unwrap();
+    assert_eq!(f.original_from(k), "\u{212A}elvin");
+    // Every place, even inside what one letter folds to, is a boundary in the original.
+    for i in 0..=f.as_str().len() {
+        assert!(said.is_char_boundary(f.original_at(i)), "{i}");
+        let _ = f.original(0, i);
+    }
+}

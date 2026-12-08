@@ -262,3 +262,80 @@ fn learned_skills_are_kept_and_synced() {
     let bad = Procedure { steps: vec![Step::Action("desktop.launch(rockets)".into())], ..p };
     assert!(a.save_procedure(&bad).is_err());
 }
+
+/// A lesson is cut where it was said, whatever its letters: a curly apostrophe ("Here’s") is
+/// one character but three bytes, and lower case is longer or shorter in UTF-8 for some
+/// letters ('İ' 2 bytes, "i̇" 3; 'ẞ' 3, 'ß' 2; the Kelvin sign 3, 'k' 1).
+#[test]
+fn lessons_are_cut_where_they_were_said_whatever_the_letters() {
+    let p = teach("Here’s how to make a note: open notepad and type hi", &[]).unwrap();
+    assert_eq!(
+        (p.name.as_str(), actions(&p.steps)),
+        ("make a note", vec!["desktop.open(notepad)".into(), "desktop.type(hi)".into()])
+    );
+    for name in ["İzmir note", "ẞtraße note", "\u{212A}elvin note", "Jürgen’s note", "l’éé note"] {
+        let p = teach(&format!("{name} means open notepad and type hi"), &[]).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(p.name, name);
+        assert_eq!(actions(&p.steps), ["desktop.open(notepad)", "desktop.type(hi)"], "{name}");
+    }
+    let p = teach("O\u{212A}, to make a note: open notepad and type hi", &[]).unwrap();
+    assert_eq!(p.name, "make a note");
+    // Steps are split at "then" and commas after such letters too.
+    for typed in ["hello İlker", "İé", "Grüße an ẞtefan", "İ and ẞ", "\u{212A}"] {
+        let p = teach(&format!("To greet, open notepad, then type {typed}, then press enter"), &[])
+            .unwrap_or_else(|e| panic!("{typed}: {e}"));
+        assert_eq!(
+            actions(&p.steps),
+            ["desktop.open(notepad)".to_string(), format!("desktop.type({typed})"), "desktop.key(enter)".into()],
+            "{typed}"
+        );
+    }
+}
+
+/// A name that says one placeholder many times ("put X on X on X …") has one parameter but
+/// many places for it: it is refused, and one that arrives anyway (an older store, a paired
+/// device) neither panics nor makes matching what was said take exponential time.
+#[test]
+fn a_placeholder_said_many_times_is_refused_and_never_slow() {
+    let err = teach("To put X on X on X, open notepad, type X", &[]).unwrap_err();
+    assert!(err.contains("once"), "{err}");
+    let many = |name: &str| Procedure {
+        name: name.into(),
+        slots: vec!["X".into()],
+        steps: vec![Step::Action("desktop.type(sigmaslot1)".into())],
+        learned: Learned::Told,
+        declined: false,
+    };
+    assert!(many("put X on X").validate().is_err());
+    let known = vec![
+        many("X X X X X X X X X X X X X X X X end"),
+        many("X X X X X X X X"),
+        many("put X on X on X on X on X on X on X"),
+    ];
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let said: Vec<String> = (0..60).map(|i| format!("w{i}")).collect();
+        let long = find_invocation(&said.join(" "), &known).map(|(p, a)| (p.name.clone(), a.len()));
+        let eight = find_invocation(&said[..8].join(" "), &known).map(|(p, a)| (p.name.clone(), a.len()));
+        let put =
+            find_invocation("put a on b on c on d on e on f on g", &known).map(|(p, a)| (p.name.clone(), a.len()));
+        let _ = tx.send((long, eight, put));
+    });
+    let (long, eight, put) =
+        rx.recv_timeout(std::time::Duration::from_secs(10)).expect("matching finished quickly, without a panic");
+    assert_eq!((long, eight, put), (None, None, None));
+    // A well-formed skill with its four parameters side by side is still found quickly.
+    let four = Procedure {
+        name: "X Y Z something".into(),
+        slots: vec!["X".into(), "Y".into(), "Z".into(), "something".into()],
+        steps: vec![Step::Action("desktop.type(sigmaslot1 sigmaslot2 sigmaslot3 sigmaslot4)".into())],
+        learned: Learned::Told,
+        declined: false,
+    };
+    four.validate().unwrap();
+    let said: Vec<String> = (0..64).map(|i| format!("w{i}")).collect();
+    let start = std::time::Instant::now();
+    let (_, args) = find_invocation(&said.join(" "), std::slice::from_ref(&four)).unwrap();
+    assert_eq!(args.len(), 4);
+    assert!(start.elapsed() < std::time::Duration::from_secs(1), "{:?}", start.elapsed());
+}

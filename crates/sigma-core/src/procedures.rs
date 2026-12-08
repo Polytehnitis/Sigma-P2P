@@ -31,8 +31,9 @@
 //! user's own apps, files and text.
 
 use crate::desktop::{self, DesktopAction, Key, MouseButton};
-use crate::language::normalize;
+use crate::language::{normalize, Folded};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 /// Most learned skills kept.
 pub const MAX_PROCEDURES: usize = 200;
@@ -46,6 +47,8 @@ pub const MAX_DEPTH: usize = 8;
 pub const MAX_EXPANDED: usize = 256;
 /// Most parameters one skill may take.
 pub const MAX_SLOTS: usize = 4;
+/// Most words one parameter takes when the skill is asked for.
+pub const MAX_SLOT_WORDS: usize = 16;
 /// How long an app is given to open before the next step (milliseconds).
 pub const OPEN_SETTLE_MS: u32 = 1500;
 /// How many times a sequence of commands is repeated before Sigma learns it on its own.
@@ -122,6 +125,9 @@ impl Procedure {
         if self.slots.len() > MAX_SLOTS || self.slots != placeholders(&self.name) {
             return Err("the parameters do not match the name".into());
         }
+        if slots_said(&self.name) != self.slots.len() {
+            return Err(ONCE.into());
+        }
         for step in &self.steps {
             match step {
                 Step::Action(a) => match DesktopAction::parse(&fill(a, &vec!["x".to_string(); MAX_SLOTS])) {
@@ -195,6 +201,14 @@ pub fn placeholders(name: &str) -> Vec<String> {
     }
     out
 }
+
+/// How many times the name says a placeholder, repeats counted.
+fn slots_said(name: &str) -> usize {
+    name.split_whitespace().filter(|t| placeholder(t).is_some()).count()
+}
+
+/// Why a name that says a placeholder twice is refused.
+const ONCE: &str = "a skill's name says each thing to work on once";
 
 fn placeholder(token: &str) -> Option<String> {
     let t = token.trim_matches(|c: char| !c.is_alphanumeric() && c != '<' && c != '>');
@@ -320,23 +334,50 @@ fn pattern(name: &str) -> Vec<Pat> {
     out
 }
 
-/// Matches `words` against `pat`; each slot takes one or more words. Returns the word
-/// ranges the slots took.
-fn match_pattern(pat: &[Pat], words: &[Said], from: usize, out: &mut Vec<(usize, usize)>) -> bool {
-    let Some((first, rest)) = pat.split_first() else { return from == words.len() };
-    match first {
-        Pat::Word(w) => words.get(from).is_some_and(|s| &s.norm == w) && match_pattern(rest, words, from + 1, out),
-        Pat::Slot => {
-            for end in (from + 1)..=words.len().min(from + 16) {
-                out.push((from, end));
-                if match_pattern(rest, words, end, out) {
-                    return true;
-                }
-                out.pop();
-            }
-            false
+/// Matches `words` against `pat`; each slot takes 1 to [`MAX_SLOT_WORDS`] words, the fewest
+/// that let the rest match. Returns the word ranges the slots took.
+///
+/// Where the rest of the pattern cannot match from a word is remembered, so each (pattern
+/// position, word) is tried once: the time is at most patterns × words × [`MAX_SLOT_WORDS`],
+/// where trying every split again would be [`MAX_SLOT_WORDS`] to the power of the slots.
+fn match_pattern(pat: &[Pat], words: &[Said]) -> Option<Vec<(usize, usize)>> {
+    fn go(
+        pat: &[Pat],
+        at: usize,
+        words: &[Said],
+        from: usize,
+        out: &mut Vec<(usize, usize)>,
+        failed: &mut HashSet<(usize, usize)>,
+    ) -> bool {
+        let Some(first) = pat.get(at) else { return from == words.len() };
+        if failed.contains(&(at, from)) {
+            return false;
         }
+        let matched = match first {
+            Pat::Word(w) => {
+                words.get(from).is_some_and(|s| &s.norm == w) && go(pat, at + 1, words, from + 1, out, failed)
+            }
+            Pat::Slot => ((from + 1)..=words.len().min(from + MAX_SLOT_WORDS)).any(|end| {
+                out.push((from, end));
+                let ok = go(pat, at + 1, words, end, out, failed);
+                if !ok {
+                    out.pop();
+                }
+                ok
+            }),
+        };
+        if !matched {
+            failed.insert((at, from));
+        }
+        matched
     }
+    let slots = pat.iter().filter(|p| matches!(p, Pat::Slot)).count();
+    let fixed = pat.len() - slots;
+    if words.len() < fixed + slots || words.len() > fixed + slots * MAX_SLOT_WORDS {
+        return None;
+    }
+    let mut out = Vec::new();
+    go(pat, 0, words, 0, &mut out, &mut HashSet::new()).then_some(out)
 }
 
 /// The learned skill `text` asks for, with its parameters as said: "search the web for red
@@ -350,10 +391,11 @@ pub fn find_invocation<'a>(text: &str, procedures: &'a [Procedure]) -> Option<(&
     let mut best: Option<(&Procedure, Vec<String>, (usize, usize))> = None;
     for p in procedures.iter().filter(|p| !p.declined) {
         let pat = pattern(&p.name);
-        let mut ranges = Vec::new();
-        if !match_pattern(&pat, &words, 0, &mut ranges) {
+        // One place for each parameter (a name that repeats one never runs).
+        if pat.iter().filter(|p| matches!(p, Pat::Slot)).count() != p.slots.len() || p.slots.len() > MAX_SLOTS {
             continue;
         }
+        let Some(ranges) = match_pattern(&pat, &words) else { continue };
         let args: Vec<String> = ranges
             .iter()
             .map(|&(a, b)| {
@@ -363,7 +405,7 @@ pub fn find_invocation<'a>(text: &str, procedures: &'a [Procedure]) -> Option<(&
             })
             .collect();
         let fixed = pat.iter().filter(|p| matches!(p, Pat::Word(_))).count();
-        let score = (MAX_SLOTS + 1 - ranges.len(), fixed);
+        let score = ((MAX_SLOTS + 1).saturating_sub(ranges.len()), fixed);
         if best.as_ref().is_none_or(|b| score > b.2) {
             best = Some((p, args, score));
         }
@@ -580,12 +622,13 @@ pub fn teaching(text: &str) -> Option<SkillCommand> {
     let text = text.trim().trim_end_matches(['.', '!']).trim();
     let mut body = text;
     // "Sigma, …", "Please …".
+    // Words are found in the folded text and cut from the text as said (see [`Folded`]).
     loop {
-        let lower = body.to_lowercase();
+        let folded = Folded::new(body);
         let before = body.len();
         for lead in ["sigma, ", "sigma ", "please ", "ok, ", "okay, "] {
-            if lower.starts_with(lead) {
-                body = body[lead.len()..].trim_start();
+            if folded.as_str().starts_with(lead) {
+                body = folded.original_from(lead.len()).trim_start();
                 break;
             }
         }
@@ -593,7 +636,8 @@ pub fn teaching(text: &str) -> Option<SkillCommand> {
             break;
         }
     }
-    let lower = body.to_lowercase().replace('’', "'");
+    let folded = Folded::new(body);
+    let lower = folded.as_str();
     let leads: [(&str, bool); 15] = [
         ("here is how to ", true),
         ("here's how to ", true),
@@ -615,7 +659,7 @@ pub fn teaching(text: &str) -> Option<SkillCommand> {
         if !lower.starts_with(lead) {
             continue;
         }
-        let rest = &body[lead.len()..];
+        let rest = folded.original_from(lead.len());
         // The name ends at the first colon, else the first comma.
         let cut = rest.find(':').or_else(|| rest.find(','))?;
         let name = rest[..cut].trim().trim_matches(['"', '\'', '“', '”']).trim();
@@ -629,8 +673,8 @@ pub fn teaching(text: &str) -> Option<SkillCommand> {
     // "Make a note means open notepad and type hello."
     if !text.ends_with('?') {
         if let Some(i) = lower.find(" means ") {
-            let name = body[..i].trim().trim_matches(['"', '\'', '“', '”']).trim();
-            let steps = body[i + 7..].trim();
+            let name = folded.original(0, i).trim().trim_matches(['"', '\'', '“', '”']).trim();
+            let steps = folded.original_from(i + 7).trim();
             let first = normalize(name);
             let question = ["what", "who", "which", "how", "why", "it", "that", "this"]
                 .iter()
@@ -743,46 +787,43 @@ fn read_step(piece: &str, resolve: &dyn Fn(&str) -> Option<Step>) -> Option<Step
 }
 
 /// Splits at the separators, outside quotes. Returns the pieces and the separators between.
+/// Separators are found in the folded text, and pieces cut from the text as said (see
+/// [`Folded`]).
 fn split_pieces(text: &str) -> (Vec<String>, Vec<String>) {
     let mut pieces = Vec::new();
     let mut seps = Vec::new();
-    let mut cur = String::new();
+    let folded = Folded::new(text);
+    let lower = folded.as_str();
     let mut quote: Option<char> = None;
-    let lower = text.to_lowercase();
-    // Byte offsets line up: lowercasing ASCII separators does not move them, and other
-    // characters are compared only where `text` and `lower` agree.
-    let same_len = lower.len() == text.len();
+    let mut start = 0;
     let mut i = 0;
-    while i < text.len() {
-        let c = text[i..].chars().next().expect("in bounds");
+    while i < lower.len() {
+        let c = lower[i..].chars().next().expect("in bounds");
         match quote {
             Some(q) => {
                 if c == q || (q == '“' && c == '”') {
                     quote = None;
                 }
-                cur.push(c);
                 i += c.len_utf8();
                 continue;
             }
             None if c == '"' || c == '“' => {
                 quote = Some(c);
-                cur.push(c);
                 i += c.len_utf8();
                 continue;
             }
             None => {}
         }
-        if same_len {
-            if let Some(sep) = SEPARATORS.iter().find(|s| lower[i..].starts_with(*s)) {
-                pieces.push(std::mem::take(&mut cur));
-                seps.push(text[i..i + sep.len()].to_string());
-                i += sep.len();
-                continue;
-            }
+        if let Some(sep) = SEPARATORS.iter().find(|s| lower[i..].starts_with(*s)) {
+            pieces.push(folded.original(start, i).to_string());
+            seps.push(folded.original(i, i + sep.len()).to_string());
+            i += sep.len();
+            start = i;
+            continue;
         }
-        cur.push(c);
         i += c.len_utf8();
     }
+    let cur = folded.original_from(start).to_string();
     pieces.push(cur);
     // Empty pieces ("a, , b") join their neighbours' separators.
     let mut out_p: Vec<String> = Vec::new();
@@ -830,6 +871,9 @@ pub fn learn_from_teaching(
     let slots = placeholders(name);
     if slots.len() > MAX_SLOTS {
         return Err(format!("a skill takes at most {MAX_SLOTS} things to work on"));
+    }
+    if slots_said(name) != slots.len() {
+        return Err(ONCE.into());
     }
     let steps = read_steps(steps, &slots, resolve).map_err(|bad| {
         if bad.is_empty() {

@@ -103,3 +103,65 @@ fn a_routine_can_open_an_app() {
     assert_eq!(r.then, vec!["desktop.open(notepad)".to_string()]);
     assert!(crate::routines::describe(&r).contains("I will open \"notepad\""));
 }
+
+/// Letters whose lower case is longer or shorter in UTF-8 ('İ' is 2 bytes and "i̇" 3, 'ẞ' 3
+/// and 'ß' 2, the Kelvin sign 3 and 'k' 1) and curly apostrophes never cut a routine in the
+/// wrong place, whether it is said or arrives as a synced `routine/` register.
+#[test]
+fn routines_are_cut_where_they_were_said_whatever_the_letters() {
+    for name in ["İzmir", "ẞtraße", "\u{212A}elvin", "Jürgen’s", "İİİ ẞẞ \u{212A}\u{212A}"] {
+        let s = format!("When the {name} office opens, back up my files");
+        assert_eq!(read(&s).unwrap_err(), format!("I don't know when \"the {name} office opens\" happens."), "{s}");
+        let s = format!("Feed the {name} cat whenever the door is open");
+        assert_eq!(read(&s).unwrap_err(), format!("I don't know how to \"Feed the {name} cat\"."), "{s}");
+        let s = format!("Back up my files whenever the {name} office opens");
+        assert_eq!(read(&s).unwrap_err(), format!("I don't know when \"the {name} office opens\" happens."), "{s}");
+        let s = format!("If the door is open then feed the {name} cat");
+        assert_eq!(read(&s).unwrap_err(), format!("I don't know how to \"feed the {name} cat\"."), "{s}");
+    }
+    let r = read("When the door’s open, back up my files").unwrap();
+    assert_eq!((r.when, r.then), (vec![("DoorOpen".to_string(), 1)], vec!["GoalBackup".to_string()]));
+
+    // From a paired device: read again, never a panic, and what is not understood is said.
+    let mut e = engine();
+    let synced = [
+        "When ẞ door is open, back up my files".to_string(),
+        "When the \u{212A} office opens, back up".to_string(),
+        "Back up whenever the İİİ door is open".to_string(),
+    ];
+    let failed = e.load_routines(&synced, &PhraseBook::default());
+    assert_eq!(e.routines().len() + failed.len(), synced.len());
+    assert!(failed.iter().any(|(_, why)| why.contains("the \u{212A} office opens")), "{failed:?}");
+}
+
+/// The guard against a consequence asking for something else ("delete the backups" is not
+/// `GoalBackup`) holds for verbs that are nouns too ("kill", "drop", "wipe", "format"), and
+/// for one that comes after the goal's own words.
+#[test]
+fn a_consequence_with_another_verb_is_not_the_goal() {
+    for c in [
+        "remove the backups",
+        "wipe the backups",
+        "kill the backup",
+        "drop the backups",
+        "format the backup",
+        "burn the backups",
+        "close the backup",
+        "stop the backup",
+        "trash the backups",
+        "purge the backups",
+        "skip the backup",
+        "back up then wipe the disk",
+        "back up my files then format them",
+        "please kill the backup",
+    ] {
+        let s = format!("When the door is open, {c}");
+        assert!(read(&s).is_err(), "{s} read as {:?}", read(&s).map(|r| r.then));
+    }
+    for c in
+        ["back up my files", "back up", "back up quickly", "please back up my files", "do a backup", "water the plants"]
+    {
+        let s = format!("When the door is open, {c}");
+        assert!(read(&s).is_ok(), "{s}: {:?}", read(&s));
+    }
+}

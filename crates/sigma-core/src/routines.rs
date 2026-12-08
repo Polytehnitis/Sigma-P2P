@@ -20,9 +20,12 @@
 //! the user to their paired devices and nowhere else; each device reads them again against
 //! its own predicates.
 
-use crate::language::{interpret, Intent, PhraseBook, Route};
+use crate::language::{interpret, Folded, Intent, PhraseBook, Route};
+use crate::parse::Grammar;
+use crate::wordnet::Pos;
 use crate::{PredicateSchema, SigmaEngine};
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 /// Most routines kept.
 pub const MAX_ROUTINES: usize = 200;
@@ -42,21 +45,24 @@ pub struct Routine {
     pub then: Vec<String>,
 }
 
-/// Splits "When A, B" / "If A then B" / "B when A".
+/// Splits "When A, B" / "If A then B" / "B when A". The words are found in the folded text
+/// and the parts cut from the text as said (see [`Folded`]).
 fn split(text: &str) -> Option<(String, String)> {
     let text = text.trim().trim_end_matches(['.', '!']).trim();
-    let lower = text.to_lowercase();
+    let folded = Folded::new(text);
+    let lower = folded.as_str();
     for lead in ["whenever ", "when ", "if ", "once ", "as soon as "] {
         if let Some(rest) = lower.strip_prefix(lead) {
-            let rest_orig = &text[text.len() - rest.len()..];
             let cut = rest.find(", then ").map(|i| (i, 7)).or_else(|| rest.find(", ").map(|i| (i, 2)));
-            let cut = cut.or_else(|| rest.find(" then ").map(|i| (i, 6)))?;
-            return Some((rest_orig[..cut.0].to_string(), rest_orig[cut.0 + cut.1..].to_string()));
+            let (at, len) = cut.or_else(|| rest.find(" then ").map(|i| (i, 6)))?;
+            let at = lead.len() + at;
+            return Some((folded.original(lead.len(), at).to_string(), folded.original_from(at + len).to_string()));
         }
     }
     for mid in [" whenever ", " when ", " if ", " as soon as "] {
         if let Some(i) = lower.find(mid) {
-            return Some((text[i + mid.len()..].to_string(), text[..i].trim_end_matches(',').to_string()));
+            let condition = folded.original_from(i + mid.len()).to_string();
+            return Some((condition, folded.original(0, i).trim_end_matches(',').to_string()));
         }
     }
     None
@@ -68,27 +74,45 @@ fn parts(text: &str) -> Vec<String> {
     text.split(" and ").map(|p| p.trim().trim_start_matches("then ").to_string()).filter(|p| !p.is_empty()).collect()
 }
 
-/// Whether `said` has a verb the goal's name does not ("delete the backups" is not
-/// `GoalBackup`), so it asks for something else.
+/// Verbs that only ask for the goal's own doing ("do a backup", "please back up", "run the
+/// backup"), not for something else.
+const ASKING: &[&str] = &[
+    "do", "does", "make", "run", "start", "perform", "get", "take", "go", "please", "try", "let", "lets", "can",
+    "could", "would", "will", "should", "must", "need", "want", "have", "be", "is", "are",
+];
+
+/// Whether `said` asks for a doing the goal's name does not ("delete the backups", "kill the
+/// backup", "back up then wipe the disk" are not `GoalBackup`), so it asks for something else.
+///
+/// A word asks for a doing when it can be a verb and is one here: the parse of the words takes
+/// it for one, or it is the first word of the command, or WordNet knows it only as a verb.
+/// Most verbs are nouns too ("kill", "drop", "wipe", "format", "close"), so being a noun
+/// never lets a verb through.
 fn other_verb(said: &str, goal: &str) -> bool {
+    static GRAMMAR: OnceLock<Grammar> = OnceLock::new();
     let wn = crate::wordnet::wordnet();
     let goal_words: Vec<String> = crate::language::name_words(goal).into_iter().filter(|w| w != "goal").collect();
-    let words: Vec<String> = crate::language::normalize(said).split(' ').map(String::from).collect();
+    let words: Vec<String> =
+        crate::language::normalize(said).split(' ').filter(|w| !w.is_empty()).map(String::from).collect();
     let matches = |w: &str| {
         goal_words.iter().any(|g| {
             g == w
                 || g.starts_with(w)
-                || crate::wordnet::Pos::ALL
-                    .into_iter()
-                    .any(|p| wn.lemma(w, p).is_some_and(|l| wn.lemma(g, p) == Some(l)))
+                || Pos::ALL.into_iter().any(|p| wn.lemma(w, p).is_some_and(|l| wn.lemma(g, p) == Some(l)))
                 || wn.same_meaning_any(w, g) >= 0.8
         })
     };
+    let parse = GRAMMAR.get_or_init(Grammar::english).parse(&words);
+    let first = words.iter().position(|w| !ASKING.contains(&w.as_str()));
     words.iter().enumerate().any(|(k, w)| {
         let joined = |a: &str, b: &str| goal_words.iter().any(|g| *g == format!("{a}{b}"));
         let in_pair = words.get(k + 1).is_some_and(|n| joined(w, n)) || k > 0 && joined(&words[k - 1], w);
+        if matches(w) || in_pair || ASKING.contains(&w.as_str()) {
+            return false;
+        }
         let pos = wn.parts_of_speech(w);
-        !matches(w) && !in_pair && pos.contains(&crate::wordnet::Pos::Verb) && !pos.contains(&crate::wordnet::Pos::Noun)
+        let tagged = parse.as_ref().is_some_and(|p| p.tag(k) == "VERB");
+        pos.contains(&Pos::Verb) && (tagged || first == Some(k) || !pos.contains(&Pos::Noun))
     })
 }
 

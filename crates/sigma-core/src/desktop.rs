@@ -447,11 +447,12 @@ pub fn from_words(text: &str) -> Option<DesktopAction> {
     // Politeness and the agent's name around the command.
     let mut rest = text;
     loop {
-        let lower = rest.to_lowercase();
+        // Found in the folded words, cut from the words as said (see `Folded`).
+        let folded = crate::language::Folded::new(rest);
         let before = rest.len();
         for lead in ["please ", "sigma ", "sigma, ", "can you ", "could you ", "would you ", "now ", "then "] {
-            if lower.starts_with(lead) {
-                rest = rest[lead.len()..].trim_start();
+            if folded.as_str().starts_with(lead) {
+                rest = folded.original_from(lead.len()).trim_start();
                 break;
             }
         }
@@ -461,8 +462,8 @@ pub fn from_words(text: &str) -> Option<DesktopAction> {
     }
     let mut rest = rest.to_string();
     for tail in [" please", " for me", " now"] {
-        if rest.to_lowercase().ends_with(tail) {
-            rest.truncate(rest.len() - tail.len());
+        if let Some(head) = crate::web::strip_suffix_ci(&rest, tail).map(str::len) {
+            rest.truncate(head);
         }
     }
     let words: Vec<String> = rest
@@ -490,8 +491,8 @@ pub fn from_words(text: &str) -> Option<DesktopAction> {
             let said: Vec<&str> = rest.split_whitespace().skip(rest.split_whitespace().count() - args.len()).collect();
             let mut said = said.join(" ");
             for lead in ["on ", "at "] {
-                if said.to_lowercase().starts_with(lead) {
-                    said = said[lead.len()..].to_string();
+                if let Some(after) = crate::web::strip_prefix_ci(&said, lead) {
+                    said = after.to_string();
                 }
             }
             let said = said.replace(['(', ')'], "");

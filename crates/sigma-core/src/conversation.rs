@@ -2853,10 +2853,10 @@ fn join_and(items: &[String]) -> String {
 
 /// "a dog" -> "the dog": how to refer back to something.
 fn definite(text: &str) -> String {
-    let lower = text.to_lowercase();
+    let folded = crate::language::Folded::new(text);
     for d in ["a ", "an ", "some "] {
-        if lower.starts_with(d) {
-            return format!("the {}", &text[d.len()..]);
+        if folded.as_str().starts_with(d) {
+            return format!("the {}", folded.original_from(d.len()));
         }
     }
     text.to_string()
@@ -3422,9 +3422,10 @@ fn imperative(text: &str) -> bool {
 }
 
 /// "Tell me about X", "what do you know about X": X.
-fn tell_me_about(text: &str) -> Option<String> {
+pub(crate) fn tell_me_about(text: &str) -> Option<String> {
     let t = text.trim().trim_end_matches(['?', '.', '!']);
-    let lower = t.to_lowercase();
+    // Found in the folded words, cut from the words as said (see `Folded`).
+    let folded = crate::language::Folded::new(t);
     for lead in [
         "tell me about ",
         "what do you know about ",
@@ -3432,9 +3433,8 @@ fn tell_me_about(text: &str) -> Option<String> {
         "talk about ",
         "tell me more about ",
     ] {
-        if lower.starts_with(lead) {
-            // The lead is ASCII, so its length is the same in the original words.
-            let Some(rest) = t.get(lead.len()..) else { continue };
+        if folded.as_str().starts_with(lead) {
+            let rest = folded.original_from(lead.len());
             if !rest.trim().is_empty() {
                 return Some(rest.trim().to_string());
             }
