@@ -203,3 +203,32 @@ fn a_finished_backup_is_checked_file_by_file() {
     let again = back_up(&plan).unwrap();
     assert!(verify(&plan, &again).is_empty());
 }
+
+#[test]
+fn undo_takes_the_newest_of_runs_made_in_one_millisecond() {
+    // Two runs in the same millisecond get ids `ms` and `ms-1`. `-` sorts before `.`, so a
+    // plain sort of the log names put the second run first and undid the older one.
+    let (_base, plan) = setup("same-ms");
+    let first = back_up(&plan).unwrap().run;
+    write(&plan.sources[0].join("letter.txt"), "edited");
+    touch_later(&plan.sources[0].join("letter.txt"), 10);
+    let second = back_up(&plan).unwrap().run;
+    let meta = plan.destination.join(ROOT_DIR).join(META_DIR);
+    for (dir, ext) in [("runs", ".log"), ("versions", "")] {
+        let from = meta.join(dir).join(format!("{second}{ext}"));
+        if from.exists() {
+            fs::rename(&from, meta.join(dir).join(format!("{first}-1{ext}"))).unwrap();
+        }
+    }
+    let u = undo_last_backup(&plan.destination).unwrap();
+    assert_eq!(u.run, format!("{first}-1"));
+    assert_eq!((u.removed, u.restored), (0, 1));
+    assert_eq!(read(&backup(&plan).join("letter.txt")), "dear sigma");
+    // Numbered runs also go by number, not by text: 10 after 9.
+    let order = |names: &[&str]| {
+        let mut logs: Vec<PathBuf> = names.iter().map(|n| PathBuf::from(format!("{n}.log"))).collect();
+        logs.sort_by_key(|p| run_order(p));
+        logs.iter().map(|p| p.file_stem().unwrap().to_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(order(&["005-10", "005-9", "005", "004-2", "006"]), ["004-2", "005", "005-9", "005-10", "006"]);
+}
