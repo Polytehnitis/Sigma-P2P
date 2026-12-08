@@ -312,6 +312,16 @@ fn new_run_id(root: &Path) -> String {
     id
 }
 
+/// Where a run's log sorts among the others: by its millisecond, then by the number a later run
+/// in the same millisecond gets (`ms-1`, `ms-2`, …; see [`new_run_id`]). Sorting the names as
+/// text put `ms-1` before `ms` (`-` comes before `.`) and `ms-10` before `ms-9`, so undo could
+/// pick an older run than the newest.
+fn run_order(log: &Path) -> (u128, u64, PathBuf) {
+    let stem = log.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+    let (ms, n) = stem.split_once('-').unwrap_or((stem, "0"));
+    (ms.parse().unwrap_or(0), n.parse().unwrap_or(0), log.to_path_buf())
+}
+
 struct Copier<'a> {
     root: &'a Path,
     canonical_root: &'a Path,
@@ -486,7 +496,7 @@ pub fn undo_last_backup(destination: &Path) -> Result<UndoSummary, String> {
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().is_some_and(|x| x == "log"))
         .collect();
-    logs.sort();
+    logs.sort_by_key(|p| run_order(p));
     let (log, text) = logs
         .iter()
         .rev()
