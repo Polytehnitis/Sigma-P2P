@@ -481,6 +481,9 @@ pub struct SigmaEngine {
     pub gpu: bool,
     /// Soft evidence on the appraisal predicates from the last cycle's appraisal.
     appraisal_priors: HashMap<usize, Vec<f32>>,
+    /// Closed-world atoms whose default (0) is not assumed: withheld while a substate replays
+    /// its reasoning to find what its result depends on (see [`substate`]).
+    open_world: HashSet<usize>,
     /// Predicates (by name) whose working memory action patterns replace each cycle.
     replace: HashSet<String>,
     /// Vector predicates (by name): beliefs normalized to unit length.
@@ -545,6 +548,9 @@ pub struct SigmaEngine {
     pub schemas: planner::ActionSchemas,
     /// Whether a none impasse is settled by planning.
     pub planning: planner::Planning,
+    /// What guides plan search: the additive heuristic (fast, plans need not be the cheapest,
+    /// the default) or h_max (admissible: the cheapest plan within bounds). See [`planner`].
+    pub heuristic: planner::Heuristic,
     /// Plans only with each action's own schema, never with general ones learned across
     /// actions of the same name (see [`lifted`]). Off by default.
     pub ground_schemas_only: bool,
@@ -1795,7 +1801,7 @@ impl SigmaEngine {
         if let Some(p) = self.percepts.get(&v).or_else(|| self.appraisal_priors.get(&v)) {
             return p.clone();
         }
-        if self.vars[v].range.is_none() && self.options_of(v).closed_world {
+        if self.vars[v].range.is_none() && self.options_of(v).closed_world && !self.open_world.contains(&v) {
             return one_hot(0, d);
         }
         vec![1.0; d]
@@ -2445,6 +2451,8 @@ mod tests_actions;
 mod tests_activation;
 #[cfg(test)]
 mod tests_affine;
+#[cfg(test)]
+mod tests_architecture;
 #[cfg(test)]
 mod tests_autonomy;
 #[cfg(test)]

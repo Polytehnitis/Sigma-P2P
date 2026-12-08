@@ -12,6 +12,13 @@
 //! * The appraisal predicates stay in the graph through the next cycle, and they are the only
 //!   internal predicates a skill may use, so behaviour can depend on affect through ordinary
 //!   conditionals (a surprised agent investigates, a stuck one asks for help).
+//! * Knowledge bears on affect the same way: the emotion is the MAP value of `@Emotion` by
+//!   max-product over the part of the graph connected to it, the appraisal factor *and* every
+//!   skill over an appraisal predicate, with working memory as evidence. A skill that says a
+//!   threat is surprising (or frightening) makes the emotion so when the threat is seen, even
+//!   if the measured appraisal alone would not. With no such skill, that part of the graph is
+//!   the appraisal factor alone, and the emotion follows from the measures (goal outcomes
+//!   first, then surprise, then coping).
 
 use crate::graph_memory::Builder;
 use crate::mind::{Appraisal, Emotion};
@@ -93,25 +100,37 @@ impl SigmaEngine {
     }
 
     /// Appraises the cycle in the graph: the measures become soft evidence on the appraisal
-    /// predicates (kept for the next cycle), and the emotion is the MAP value of `@Emotion`.
+    /// predicates (kept for the next cycle), and the emotion is the MAP value of `@Emotion`
+    /// given everything connected to it in the graph (see the module docs).
     pub(crate) fn appraise(&mut self, mut a: Appraisal, stuck: bool) -> Appraisal {
         self.set_appraisal_priors(&a, Some(stuck));
         let Some(vars) = self.appraisal_vars() else { return a };
-        // The emotion: max-product over the appraisal factor alone (a tree, so exact).
-        let mut local = SigmaEngine::new();
-        let local_vars: Vec<usize> = PREDICATES
-            .iter()
-            .map(|&(n, _)| local.register_predicate(&appraisal_schema(n).expect("known")).expect("fresh"))
-            .collect();
-        local.appraisal_priors = vars
-            .iter()
-            .zip(&local_vars)
-            .filter_map(|(v, &l)| Some((l, self.appraisal_priors.get(v)?.clone())))
-            .collect();
-        let factor = local.appraisal_factor();
-        local.factors.extend(factor.factors);
-        local.inference = Inference::MaxProduct;
-        let belief = local.infer(|_| None).swap_remove(local_vars[5]);
+        let emotion = vars[5];
+        // The part of the graph connected to `@Emotion`: the appraisal factor and every skill
+        // (or chunk) over an appraisal predicate, and whatever those reach.
+        let component = self.component_mask(emotion);
+        let mut factors: Vec<crate::FactorNode> =
+            self.factors.iter().zip(&component).filter(|(_, &m)| m).map(|(f, _)| f.clone()).collect();
+        if !factors.iter().any(|f| f.skill.skill_name == APPRAISAL_SKILL) {
+            // Not in the graph yet (no cycle has rebuilt the memory factors).
+            factors.extend(self.appraisal_factor().factors);
+        }
+        let g = SigmaEngine {
+            vars: self.vars.clone(),
+            index: self.index.clone(),
+            factors,
+            percepts: self.percepts.clone(),
+            exact: self.exact.clone(),
+            multi: self.multi.clone(),
+            options: self.options.clone(),
+            replace: self.replace.clone(),
+            vector: self.vector.clone(),
+            appraisal_priors: self.appraisal_priors.clone(),
+            tabulate_continuous: self.tabulate_continuous,
+            inference: Inference::MaxProduct,
+            ..SigmaEngine::default()
+        };
+        let belief = g.infer(|_| None).swap_remove(emotion);
         let best = belief.iter().copied().fold(0.0f32, f32::max);
         a.emotion = EMOTIONS[belief.iter().position(|&x| x == best).unwrap_or(0)];
         a
