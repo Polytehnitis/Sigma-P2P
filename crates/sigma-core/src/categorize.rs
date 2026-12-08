@@ -11,7 +11,8 @@
 //!   colors are compared in CIELAB, sizes on a log scale, habitats by humidity, temperature,
 //!   altitude and vegetation, so "dark orange" is close to "orange" and a desert is far from
 //!   the arctic. Cues the description does not give are not held against anyone. An exemplar
-//!   wins a tie with a prototype, as DUAL-PECCS lets the exemplars answer first.
+//!   wins a tie with a prototype (and only a tie), as DUAL-PECCS lets the exemplars answer
+//!   first.
 //! * **A check against the ontology (its System 2).** A description may say what kind of
 //!   thing it is ("a bird that …", "a fish …"). A concept the ontology says is one of those
 //!   fits that cue fully, one it does not know about fits it halfway, and the best guess is
@@ -40,8 +41,6 @@ const LEXICON: &str = include_str!("../knowledge/categories/lexicon.tsv");
 const MIN_CUES: usize = 2;
 /// Lowest fit an answer may have.
 const MIN_FIT: f32 = 0.5;
-/// How much an exemplar is favored over a prototype that fits as well.
-const EXEMPLAR_EDGE: f32 = 0.01;
 /// Most guesses the check may drop before giving up (DUAL-PECCS retries three times).
 const MAX_DROPPED: usize = 3;
 /// Color difference (CIELAB ΔE) at which two colors are judged about a third alike.
@@ -98,7 +97,16 @@ fn list(cell: &str) -> Vec<String> {
 }
 
 fn number(cell: &str, n: usize) -> Result<f32, String> {
-    cell.parse().map_err(|_| format!("line {n}: {cell:?} is not a number"))
+    cell.parse().ok().filter(|x: &f32| x.is_finite()).ok_or_else(|| format!("line {n}: {cell:?} is not a number"))
+}
+
+/// A size: a number above 0 (a size is compared by its logarithm).
+fn size(cell: &str, n: usize) -> Result<f32, String> {
+    number(cell, n).ok().filter(|&x| positive(x)).ok_or_else(|| format!("line {n}: {cell:?} is not a size above 0"))
+}
+
+fn positive(x: f32) -> bool {
+    x.is_finite() && x > 0.0
 }
 
 impl Knowledge {
@@ -115,10 +123,13 @@ impl Knowledge {
         }
         for (n, c) in rows(lexicon) {
             let [word, slot, value] = c[..] else { return Err(format!("lexicon line {n}: expected 3 columns")) };
+            if slot == "size" {
+                size(value, n).map_err(|e| format!("lexicon {e}"))?;
+            }
             k.lexicon.entry(word.into()).or_default().push((slot.into(), value.into()));
         }
         for (n, c) in rows(concepts) {
-            let [name, of, cyc, size, colors, habitats, diet, moves, parts, traits] = c[..] else {
+            let [name, of, cyc, size_cell, colors, habitats, diet, moves, parts, traits] = c[..] else {
                 return Err(format!("concepts line {n}: expected 10 columns"));
             };
             let mut parsed = Vec::new();
@@ -137,7 +148,7 @@ impl Knowledge {
                 name: name.into(),
                 exemplar_of: (!of.is_empty()).then(|| of.to_string()),
                 cyc: cyc.into(),
-                size: (!size.is_empty()).then(|| number(size, n)).transpose()?,
+                size: (!size_cell.is_empty()).then(|| self::size(size_cell, n)).transpose()?,
                 colors: list(colors),
                 habitats: list(habitats),
                 diet: (!diet.is_empty()).then(|| diet.to_string()),
@@ -305,7 +316,10 @@ pub fn read_description(text: &str, k: &Knowledge) -> Description {
                 d.cues.push(Cue::Habitat(phrase.clone()));
             } else if let Some((slot, value)) = lexical {
                 match slot.as_str() {
-                    "size" => d.cues.push(Cue::Size(value.parse().unwrap_or(0.0))),
+                    "size" => match value.parse() {
+                        Ok(s) if positive(s) => d.cues.push(Cue::Size(s)),
+                        _ => continue,
+                    },
                     "diet" => d.cues.push(Cue::Diet(value.clone())),
                     "move" if negated => d.cues.push(Cue::CannotMove(value.clone())),
                     "move" => d.cues.push(Cue::Moves(value.clone())),
@@ -377,12 +391,34 @@ fn habitat_fit(k: &Knowledge, a: &str, b: &str) -> f32 {
     (1.0 - d).max(0.0)
 }
 
+/// Whether a cue says anything: a size that is not above 0 has no logarithm to compare.
+fn informative(cue: &Cue) -> bool {
+    !matches!(cue, Cue::Size(s) if !positive(*s))
+}
+
+/// A fit as a number from 0 to 1; not a number is no fit.
+fn bounded(f: f32) -> f32 {
+    if f.is_nan() {
+        0.0
+    } else {
+        f.clamp(0.0, 1.0)
+    }
+}
+
 /// How well a concept fits one cue, from 0 to 1. A feature the concept does not record fits
-/// halfway: not known is not the same as wrong.
+/// halfway: not known is not the same as wrong. So does a cue that says nothing (a size that
+/// is not above 0), which [`rank`] leaves out.
 pub fn fit(k: &Knowledge, c: &Concept, cue: &Cue) -> f32 {
+    bounded(raw_fit(k, c, cue))
+}
+
+fn raw_fit(k: &Knowledge, c: &Concept, cue: &Cue) -> f32 {
     let best = |it: &mut dyn Iterator<Item = f32>| it.fold(0.0f32, f32::max);
     match cue {
-        Cue::Size(s) => c.size.map_or(0.5, |size| (-(size / s).ln().abs() / 1.5).exp()),
+        Cue::Size(s) => match c.size {
+            Some(size) if positive(size) && positive(*s) => (-(size / s).ln().abs() / 1.5).exp(),
+            _ => 0.5,
+        },
         Cue::Color(want) => {
             let all = c.colors.iter().chain(c.parts.iter().filter_map(|p| p.color.as_ref()));
             best(&mut all.map(|have| color_fit(k, want, have)))
@@ -440,7 +476,7 @@ pub fn fit(k: &Knowledge, c: &Concept, cue: &Cue) -> f32 {
 #[derive(Clone, Debug)]
 pub struct Guess<'a> {
     pub concept: &'a Concept,
-    /// The mean fit over the cues, with an exemplar's edge.
+    /// The mean fit over the cues (and the kinds the description names), from 0 to 1.
     pub score: f32,
     /// The cues it fits well, as indexes into the description's cues.
     pub matched: Vec<usize>,
@@ -448,22 +484,38 @@ pub struct Guess<'a> {
 
 /// Every concept, best fit first. `kind_fit` says how well a concept fits a kind the
 /// description names ("a bird that …"): 1 when the ontology says it is one, less when it does
-/// not know.
+/// not know (a value that is not a number counts as 0).
+///
+/// An exemplar is put before a prototype only when they tie: when their scores are the same.
+/// The fits are added smallest first (in `f64`), so the order the cues were given in never
+/// makes a tie out of a near one, or the other way round.
 pub fn rank<'a>(k: &'a Knowledge, d: &Description, kind_fit: &dyn Fn(&Concept, &str) -> f32) -> Vec<Guess<'a>> {
     let mut out: Vec<Guess> = k
         .concepts
         .iter()
         .map(|c| {
-            let fits: Vec<f32> = d.cues.iter().map(|cue| fit(k, c, cue)).collect();
-            let kinds = d.kinds.iter().map(|kind| kind_fit(c, kind));
-            let total = fits.iter().sum::<f32>() + kinds.sum::<f32>();
-            let mean = total / (fits.len() + d.kinds.len()).max(1) as f32;
-            let edge = if c.exemplar_of.is_some() { EXEMPLAR_EDGE } else { 0.0 };
-            let matched = fits.iter().enumerate().filter(|(_, f)| **f >= 0.6).map(|(n, _)| n).collect();
-            Guess { concept: c, score: mean + edge, matched }
+            // A cue that says nothing is left out, rather than counted as a half fit.
+            let fits: Vec<(usize, f32)> = d
+                .cues
+                .iter()
+                .enumerate()
+                .filter(|(_, cue)| informative(cue))
+                .map(|(n, cue)| (n, fit(k, c, cue)))
+                .collect();
+            let mut all: Vec<f64> = fits.iter().map(|(_, f)| f64::from(*f)).collect();
+            all.extend(d.kinds.iter().map(|kind| f64::from(bounded(kind_fit(c, kind)))));
+            all.sort_by(f64::total_cmp);
+            let mean = if all.is_empty() { 0.0 } else { all.iter().sum::<f64>() / all.len() as f64 };
+            let matched = fits.iter().filter(|(_, f)| *f >= 0.6).map(|(n, _)| *n).collect();
+            Guess { concept: c, score: mean as f32, matched }
         })
         .collect();
-    out.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.concept.name.cmp(&b.concept.name)));
+    out.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| b.concept.exemplar_of.is_some().cmp(&a.concept.exemplar_of.is_some()))
+            .then_with(|| a.concept.name.cmp(&b.concept.name))
+    });
     out
 }
 
@@ -530,7 +582,7 @@ impl SigmaEngine {
         let ranked = rank(k, d, &kind_fit);
         let mut dropped = Vec::new();
         for g in ranked {
-            if g.score < MIN_FIT || dropped.len() > MAX_DROPPED {
+            if !g.score.is_finite() || g.score < MIN_FIT || dropped.len() > MAX_DROPPED {
                 return None;
             }
             match d.kinds.iter().find_map(|kind| self.ruled_out(g.concept, kind)) {

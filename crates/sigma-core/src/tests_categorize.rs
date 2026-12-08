@@ -151,3 +151,94 @@ fn everyday_descriptions_are_named() {
         assert!(a.starts_with(&format!("It sounds like {want}")), "{q:?} -> {a}");
     }
 }
+
+#[test]
+fn a_size_that_is_not_positive_never_ranks_first() {
+    // A size of zero or less has no logarithm. It must not turn into a NaN score that sorts
+    // above every real one and passes for a fit.
+    let e = engine();
+    let k = knowledge();
+    let stripes = read_description("a carnivore with orange fur and black stripes", k);
+    for bad in [0.0, -0.0, -250.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut d = stripes.clone();
+        d.cues.insert(0, Cue::Size(bad));
+        d.said.insert(0, "odd".into());
+        let ranked = rank(k, &d, &|_, _| 0.5);
+        assert!(ranked.iter().all(|g| g.score.is_finite()), "size {bad}: {:?}", ranked[0]);
+        assert_eq!(ranked[0].concept.name, "tiger", "size {bad}");
+        let (g, _) = e.name_described(k, &d).unwrap();
+        assert_eq!(g.concept.name, "tiger", "size {bad}");
+        assert!(!g.matched.contains(&0), "a size that says nothing matches nothing");
+        for c in &k.concepts {
+            let f = fit(k, c, &Cue::Size(bad));
+            assert!((0.0..=1.0).contains(&f), "{} fits size {bad} by {f}", c.name);
+        }
+    }
+    // Sizes, colors and habitats that are not finite (or sizes that are not positive) are
+    // refused when the knowledge is read.
+    for size in ["0", "-3", "NaN", "inf"] {
+        let concepts = format!("x\t\tdog\t{size}\t\t\t\t\t\t\n");
+        assert!(Knowledge::parse(&concepts, "", "", "").is_err(), "size {size}");
+    }
+    assert!(Knowledge::parse("", "red\tNaN\t0\t0\n", "", "").is_err());
+    assert!(Knowledge::parse("", "", "lake\t1\tinf\t0\t0\n", "").is_err());
+    for size in ["0", "-1", "huge"] {
+        assert!(Knowledge::parse("", "", "", &format!("big\tsize\t{size}\n")).is_err(), "lexicon size {size}");
+    }
+    // A kind fit that is not a number counts as no fit.
+    let d = read_description("a bird that cannot fly and lives in the antarctica", k);
+    let ranked = rank(k, &d, &|c, _| if c.name == "camel" { f32::NAN } else { 0.5 });
+    assert!(ranked.iter().all(|g| g.score.is_finite()));
+    assert_eq!(ranked[0].concept.name, "penguin");
+}
+
+/// A dog that is white, with an exemplar, a grey dog, whose color is `grey` in CIELAB.
+fn dogs(grey: [f32; 3]) -> Knowledge {
+    let colors = format!("white\t100\t0\t0\nblack\t0\t0\t0\ngrey\t{}\t{}\t{}\n", grey[0], grey[1], grey[2]);
+    let concepts = "dog\t\tdog\t60\twhite\t\t\t\t\tloyal\ngrey dog\tdog\tdog\t60\tgrey\t\t\t\t\tloyal\n";
+    Knowledge::parse(concepts, &colors, "", "").unwrap()
+}
+
+#[test]
+fn an_exemplar_wins_only_a_true_tie() {
+    let white = Description { cues: vec![Cue::Color("white".into())], said: vec!["white".into()], kinds: vec![] };
+    // The grey is almost white: the exemplar fits a little worse (0.99), and must not
+    // overtake the prototype by its edge.
+    let k = dogs([99.7, 0.0, 0.0]);
+    let ranked = rank(&k, &white, &|_, _| 0.5);
+    assert_eq!(ranked[0].concept.name, "dog", "{ranked:?}");
+    assert!(ranked[0].score > ranked[1].score);
+    assert_eq!(ranked[0].score, 1.0, "the score is the mean fit, with nothing added");
+    // When both fit exactly as well, the exemplar answers first, as in DUAL-PECCS, whatever
+    // order the cues were given in.
+    let loyal = Description { cues: vec![Cue::Trait("loyal".into())], said: vec!["loyal".into()], kinds: vec![] };
+    let ranked = rank(&k, &loyal, &|_, _| 0.5);
+    assert_eq!(ranked[0].concept.name, "grey dog");
+    assert_eq!(ranked[0].score, ranked[1].score);
+    let both = |cues: Vec<Cue>| Description { said: vec![String::new(); cues.len()], cues, kinds: vec![] };
+    let k = dogs([0.0, 0.0, 0.0]);
+    // dog fits white 1 and black ~0.04; grey dog (black here) the other way round.
+    for cues in [
+        vec![Cue::Color("white".into()), Cue::Color("black".into()), Cue::Trait("loyal".into())],
+        vec![Cue::Trait("loyal".into()), Cue::Color("black".into()), Cue::Color("white".into())],
+    ] {
+        let ranked = rank(&k, &both(cues), &|_, _| 0.5);
+        assert_eq!(ranked[0].score, ranked[1].score);
+        assert_eq!(ranked[0].concept.name, "grey dog");
+    }
+}
+
+#[test]
+fn an_exemplar_below_the_lowest_fit_is_no_answer() {
+    // The grey fits white at 0.495, under the lowest fit an answer may have (0.5): the edge
+    // an exemplar has in a tie must not lift it over.
+    let e = engine();
+    let mut k = dogs([100.0 - 30.0 * 0.495f32.ln().abs(), 0.0, 0.0]);
+    k.concepts.iter_mut().find(|c| c.name == "dog").unwrap().colors = vec!["black".into()];
+    let grey = k.concepts.iter().find(|c| c.name == "grey dog").unwrap();
+    let f = fit(&k, grey, &Cue::Color("white".into()));
+    assert!((0.49..0.5).contains(&f), "{f}");
+    let white = Description { cues: vec![Cue::Color("white".into())], said: vec!["white".into()], kinds: vec![] };
+    assert!(rank(&k, &white, &|_, _| 0.5)[0].score < 0.5);
+    assert!(e.name_described(&k, &white).is_none());
+}

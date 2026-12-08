@@ -1,6 +1,6 @@
 //! OWL 2 functional-style syntax and OWL/XML, both read into the same tree of axioms.
 
-use super::{resolve, Sx};
+use super::{resolve, too_deep, Sx, MAX_NESTING};
 use roxmltree::Node;
 use std::collections::HashMap;
 
@@ -119,18 +119,23 @@ enum Raw {
     Eq,
 }
 
-fn tree(toks: &[Tok], i: &mut usize) -> Result<Raw, String> {
+/// One item at nesting `depth` (a top-level one is at 1): at most [`MAX_NESTING`] deep, so
+/// the recursion (and the recursive drop of the tree it builds) stays small.
+fn tree(toks: &[Tok], i: &mut usize, depth: usize) -> Result<Raw, String> {
     let t = toks.get(*i).ok_or("unexpected end of the file")?.clone();
     *i += 1;
     Ok(match t {
         Tok::Name(n) if toks.get(*i) == Some(&Tok::Open) => {
+            if depth > MAX_NESTING {
+                return Err(too_deep());
+            }
             *i += 1;
             let mut kids = Vec::new();
             while toks.get(*i) != Some(&Tok::Close) {
                 if *i >= toks.len() {
                     return Err(format!("unclosed {n}("));
                 }
-                kids.push(tree(toks, i)?);
+                kids.push(tree(toks, i, depth + 1)?);
             }
             *i += 1;
             Raw::Node(n, kids)
@@ -177,7 +182,7 @@ pub(super) fn parse(src: &str, base: &str) -> Result<Vec<Sx>, String> {
     let mut i = 0;
     let mut raws = Vec::new();
     while i < toks.len() {
-        raws.push(tree(&toks, &mut i).map_err(|e| format!("functional syntax: {e}"))?);
+        raws.push(tree(&toks, &mut i, 1).map_err(|e| format!("functional syntax: {e}"))?);
     }
     let mut prefixes = default_prefixes();
     for r in &raws {
@@ -208,17 +213,21 @@ pub(super) fn parse_owl_xml(doc: &roxmltree::Document, base: &str) -> Result<Vec
         Some((p, l)) => prefixes.get(p).map_or(a.to_string(), |ns| format!("{ns}{l}")),
         None => a.to_string(),
     };
-    fn convert(n: Node, base: &str, abbreviated: &dyn Fn(&str) -> String) -> Sx {
+    /// Element `n`, at nesting `depth` (the root is at 1).
+    fn convert(n: Node, base: &str, abbreviated: &dyn Fn(&str) -> String, depth: usize) -> Result<Sx, String> {
+        if depth > MAX_NESTING {
+            return Err(too_deep());
+        }
         let tag = n.tag_name().name().to_string();
         let text = || n.text().unwrap_or("").trim().to_string();
         match tag.as_str() {
-            "IRI" => return Sx::Iri(resolve(base, &text())),
-            "AbbreviatedIRI" => return Sx::Iri(abbreviated(&text())),
+            "IRI" => return Ok(Sx::Iri(resolve(base, &text()))),
+            "AbbreviatedIRI" => return Ok(Sx::Iri(abbreviated(&text()))),
             "Literal" => {
                 let lang = n.attribute(("http://www.w3.org/XML/1998/namespace", "lang")).map(str::to_lowercase);
-                return Sx::Lit(n.text().unwrap_or("").to_string(), lang.filter(|l| !l.is_empty()));
+                return Ok(Sx::Lit(n.text().unwrap_or("").to_string(), lang.filter(|l| !l.is_empty())));
             }
-            "AnonymousIndividual" => return Sx::Blank(n.attribute("nodeID").unwrap_or("").to_string()),
+            "AnonymousIndividual" => return Ok(Sx::Blank(n.attribute("nodeID").unwrap_or("").to_string())),
             _ => {}
         }
         let mut kids = Vec::new();
@@ -227,10 +236,12 @@ pub(super) fn parse_owl_xml(doc: &roxmltree::Document, base: &str) -> Result<Vec
         } else if let Some(a) = n.attribute("abbreviatedIRI") {
             kids.push(Sx::Iri(abbreviated(a)));
         }
-        kids.extend(n.children().filter(Node::is_element).map(|c| convert(c, base, abbreviated)));
-        Sx::Node(tag, kids)
+        for c in n.children().filter(Node::is_element) {
+            kids.push(convert(c, base, abbreviated, depth + 1)?);
+        }
+        Ok(Sx::Node(tag, kids))
     }
-    let mut ontology = convert(root, &base, &abbreviated);
+    let mut ontology = convert(root, &base, &abbreviated, 1).map_err(|e| format!("OWL/XML: {e}"))?;
     // The ontology's IRI is an attribute in OWL/XML.
     if let (Sx::Node(_, kids), Some(iri)) = (&mut ontology, root.attribute("ontologyIRI")) {
         kids.insert(0, Sx::Iri(iri.to_string()));

@@ -1,6 +1,6 @@
 //! RDF/XML into triples.
 
-use super::{resolve, Term, Triple, RDF};
+use super::{resolve, too_deep, Term, Triple, MAX_NESTING, RDF};
 use roxmltree::Node;
 
 const XML: &str = "http://www.w3.org/XML/1998/namespace";
@@ -37,7 +37,12 @@ impl Reader {
         Term::Blank(format!("x{}", self.blanks))
     }
 
-    fn node_element(&mut self, n: Node, doc_base: &str) -> Term {
+    /// A node element at nesting `depth` (the document element is at 1): at most
+    /// [`MAX_NESTING`] deep, so the recursion stays small.
+    fn node_element(&mut self, n: Node, doc_base: &str, depth: usize) -> Result<Term, String> {
+        if depth > MAX_NESTING {
+            return Err(too_deep());
+        }
         let base = base_of(&n, doc_base);
         let subject = if let Some(about) = rdf_attr(&n, "about") {
             Term::Iri(resolve(&base, about))
@@ -68,12 +73,15 @@ impl Reader {
             self.out.push((subject.clone(), p, Term::Literal { text: a.value().to_string(), lang: lang.clone() }));
         }
         for child in n.children().filter(Node::is_element) {
-            self.property_element(child, &subject, doc_base);
+            self.property_element(child, &subject, doc_base, depth + 1)?;
         }
-        subject
+        Ok(subject)
     }
 
-    fn property_element(&mut self, n: Node, subject: &Term, doc_base: &str) {
+    fn property_element(&mut self, n: Node, subject: &Term, doc_base: &str, depth: usize) -> Result<(), String> {
+        if depth > MAX_NESTING {
+            return Err(too_deep());
+        }
         let base = base_of(&n, doc_base);
         let p = name(&n);
         let object = if let Some(r) = rdf_attr(&n, "resource") {
@@ -85,19 +93,19 @@ impl Reader {
                 Some("Resource") => {
                     let b = self.fresh();
                     for child in n.children().filter(Node::is_element) {
-                        self.property_element(child, &b, doc_base);
+                        self.property_element(child, &b, doc_base, depth + 1)?;
                     }
                     b
                 }
                 Some("Collection") => {
                     for child in n.children().filter(Node::is_element) {
-                        self.node_element(child, doc_base);
+                        self.node_element(child, doc_base, depth + 1)?;
                     }
                     self.fresh()
                 }
                 Some(_) => Term::Literal { text: n.text().unwrap_or("").to_string(), lang: None },
                 None => match n.children().find(Node::is_element) {
-                    Some(child) => self.node_element(child, doc_base),
+                    Some(child) => self.node_element(child, doc_base, depth + 1)?,
                     None => {
                         let text: String = n.children().filter_map(|c| c.text()).collect();
                         let lang = inherited(&n, "lang").filter(|l| !l.is_empty());
@@ -107,6 +115,7 @@ impl Reader {
             }
         };
         self.out.push((subject.clone(), p, object));
+        Ok(())
     }
 }
 
@@ -116,10 +125,10 @@ pub(super) fn parse(doc: &roxmltree::Document, doc_base: &str) -> Result<Vec<Tri
     let mut r = Reader { blanks: 0, out: Vec::new() };
     if name(&root) == format!("{RDF}RDF") {
         for child in root.children().filter(Node::is_element) {
-            r.node_element(child, doc_base);
+            r.node_element(child, doc_base, 2)?;
         }
     } else {
-        r.node_element(root, doc_base);
+        r.node_element(root, doc_base, 1)?;
     }
     Ok(r.out)
 }

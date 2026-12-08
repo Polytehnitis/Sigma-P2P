@@ -62,6 +62,10 @@ const MAX_VALUES_PER_FACT: usize = 32;
 /// Longest literal and comment kept, in characters.
 const MAX_LITERAL: usize = 160;
 const MAX_COMMENT: usize = 400;
+/// Longest label kept, in characters.
+const MAX_LABEL: usize = 2 * MAX_LITERAL;
+/// Most properties one entity keeps.
+const MAX_PROPERTIES: usize = 256;
 /// Longest ontology name.
 const MAX_NAME: usize = 64;
 /// Most ontologies installed at once.
@@ -70,6 +74,11 @@ pub const MAX_ONTOLOGIES: usize = 32;
 const MAX_VISITS: usize = 512;
 /// Longest entity name matched in a question, in words.
 const MAX_WORDS: usize = 6;
+/// Deepest nesting a file may have: of parentheses in functional syntax, of elements in
+/// RDF/XML and OWL/XML, of blank nodes and lists in Turtle. Real ontologies nest a few levels
+/// (a restriction in an intersection in a restriction); this bounds the parsers' recursion,
+/// so a hostile or broken file is refused instead of overflowing the stack.
+pub const MAX_NESTING: usize = 256;
 
 /// The attribute of a class's superclasses.
 pub const GENLS: &str = "genls";
@@ -152,6 +161,11 @@ pub(crate) enum Sx {
     Iri(String),
     Lit(String, Option<String>),
     Blank(String),
+}
+
+/// Why a file nested deeper than [`MAX_NESTING`] is refused.
+pub(crate) fn too_deep() -> String {
+    format!("nested more than {MAX_NESTING} levels deep")
 }
 
 /// Resolves a relative IRI reference against `base`.
@@ -531,18 +545,23 @@ impl Builder {
             if word.is_empty() {
                 word = "entity".into();
             }
-            let base = word.clone();
+            // Within the bounds `validate` checks, and unique, with room for the number that
+            // tells apart two that read alike.
+            let base = clip_words(&word, MAX_LITERAL);
+            let mut word = base.clone();
             let mut n = 2;
             while !taken.insert(word.clone()) {
-                word = format!("{base} {n}");
+                let number = format!(" {n}");
+                word = format!("{}{number}", clip_words(&base, MAX_LITERAL - number.len()));
                 n += 1;
             }
-            let label = if label.is_empty() { word.clone() } else { label };
+            let label = if label.is_empty() { word.clone() } else { truncate(&label, MAX_LABEL) };
             word_of.insert(iri.clone(), word);
             label_of.insert(iri.clone(), label);
         }
         let property_word = |p: &str| -> String {
             let w = to_word(&pick_english(self.labels.get(p)).unwrap_or_else(|| local_words(p, false)));
+            let w = clip_words(&w, MAX_LITERAL);
             if w.is_empty() {
                 "related to".into()
             } else {
@@ -553,7 +572,7 @@ impl Builder {
             match v {
                 Value::Iri(i) => word_of.get(i).cloned().or_else(|| {
                     let w = clean_value(&local_words(i, true));
-                    (!w.is_empty()).then_some(w)
+                    (!w.is_empty()).then(|| truncate(&w, MAX_LITERAL))
                 }),
                 Value::Literal(t) => {
                     let t = t.split('\u{0}').next().unwrap_or("");
@@ -601,6 +620,7 @@ impl Builder {
                 .remove(iri.as_str())
                 .unwrap_or_default()
                 .into_iter()
+                .take(MAX_PROPERTIES)
                 .map(|(p, vs)| (p, vs.into_iter().take(MAX_VALUES_PER_FACT).collect()))
                 .collect();
             entities.push(Entity {
@@ -736,6 +756,31 @@ fn clean_name(text: &str) -> String {
     t.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The first words of `text` (words as [`to_word`] makes them) that fit in `max` characters;
+/// a first word longer than that is cut.
+fn clip_words(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut len = 0;
+    for w in text.split(' ') {
+        let more = w.chars().count() + usize::from(!out.is_empty());
+        if len + more > max {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(w);
+        len += more;
+    }
+    if out.is_empty() {
+        out = text.chars().take(max).collect();
+    }
+    out
+}
+
 fn truncate(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
@@ -789,7 +834,7 @@ pub fn parse_ontology(source: &str, file_name: &str) -> Result<(Ontology, Format
             let opts = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
             let doc = roxmltree::Document::parse_with_options(source, opts).map_err(|e| format!("XML: {e}"))?;
             if format == Format::RdfXml {
-                b.triples(rdfxml::parse(&doc, &base)?);
+                b.triples(rdfxml::parse(&doc, &base).map_err(|e| format!("RDF/XML: {e}"))?);
             } else {
                 b.axioms(&functional::parse_owl_xml(&doc, &base)?);
             }
@@ -824,7 +869,7 @@ impl Ontology {
         }
         let ok = |v: &str, max: usize| !v.is_empty() && v.chars().count() <= max && !v.contains(['(', ')', ',']);
         for e in &self.entities {
-            if !ok(&e.word, MAX_LITERAL) || to_word(&e.word) != e.word || !ok(&e.label, MAX_LITERAL * 2) {
+            if !ok(&e.word, MAX_LITERAL) || to_word(&e.word) != e.word || !ok(&e.label, MAX_LABEL) {
                 return Err(format!("bad entity {:?}", e.word));
             }
             if e.parents.len() > MAX_VALUES_PER_FACT
@@ -832,7 +877,7 @@ impl Ontology {
             {
                 return Err(format!("{}: unknown parent", e.word));
             }
-            if e.comment.as_ref().is_some_and(|c| c.chars().count() > MAX_COMMENT) || e.facts.len() > 256 {
+            if e.comment.as_ref().is_some_and(|c| c.chars().count() > MAX_COMMENT) || e.facts.len() > MAX_PROPERTIES {
                 return Err(format!("{}: too long", e.word));
             }
             for (p, vs) in &e.facts {
@@ -844,10 +889,14 @@ impl Ontology {
         Ok(())
     }
 
-    /// The prefix of its knowledge bases' names (`owl-<name>-<n>`).
+    /// The prefix of its knowledge bases' names (`owl-<slug>-<n>`): the words of its name, to
+    /// read, and a hash of the exact name, so names that differ only in case or punctuation
+    /// ("Geo", "geo", "ge-o", "-") never share knowledge bases. (A clash of the hashes too is
+    /// refused when it is installed.)
     fn slug(&self) -> String {
         let s: String = self.name.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
-        s.split('-').filter(|w| !w.is_empty()).collect::<Vec<_>>().join("-")
+        let hash = blake3::hash(self.name.as_bytes()).to_hex();
+        s.split('-').filter(|w| !w.is_empty()).chain([&hash[..8]]).collect::<Vec<_>>().join("-")
     }
 
     /// The ontology as knowledge bases of up to [`CHUNK`] identifiers each.
@@ -1004,6 +1053,14 @@ impl SigmaEngine {
             return Err(format!("at most {MAX_ONTOLOGIES} ontologies can be imported"));
         }
         let bases = ontology.knowledge()?;
+        // Its knowledge bases replace only its own older version's.
+        let own: HashSet<&str> =
+            self.installed(&ontology.name).map(|o| o.bases.iter().map(String::as_str).collect()).unwrap_or_default();
+        if let Some(kb) =
+            bases.iter().find(|kb| !own.contains(kb.name.as_str()) && self.knowledge.iter().any(|k| k.name == kb.name))
+        {
+            return Err(format!("its knowledge base {} clashes with one already installed", kb.name));
+        }
         self.remove_ontology(&ontology.name);
         let mut at = HashMap::new();
         let index: HashMap<&str, usize> =
