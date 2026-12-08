@@ -125,3 +125,40 @@ async fn paired_devices_sync_offline_first_and_strangers_get_nothing() {
         n.shutdown().await.unwrap();
     }
 }
+
+/// A NAS keeping the most episodes any device may keep (2^20) syncs them to a new device,
+/// though their encoding is larger than the whole-state protocol's 64 MB ceiling: delta sync
+/// sends them in bounded parts. The new device then holds every one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_episodic_memory_crosses_in_delta_parts() {
+    use sigma_core::memory::MAX_EPISODIC_CAPACITY;
+    let lookup = MemoryLookup::new();
+    let nas = device(&lookup, vec![]).await;
+    let pc = device(&lookup, vec![nas.node.node_id()]).await;
+    pc.node.pair(&nas.node.pairing_code()).await.unwrap();
+
+    let mut engine = SigmaEngine::new();
+    engine.episodic.set_capacity(MAX_EPISODIC_CAPACITY);
+    for i in 0..MAX_EPISODIC_CAPACITY {
+        let state = (0..4).map(|k| (format!("sensor-{k}-{}", i % 1000), i % 3)).collect();
+        engine.episodic.record(vec!["GoalBackup".into()], state, Some("ActionMountNAS".into()));
+    }
+    nas.store.save_memories(&engine).unwrap();
+    // The PC keeps as many.
+    let mut pc_engine = SigmaEngine::new();
+    pc_engine.episodic.set_capacity(MAX_EPISODIC_CAPACITY);
+    pc.store.save_memories(&pc_engine).unwrap();
+    let whole = postcard::to_allocvec(&nas.store.export_sync_state().unwrap()).unwrap().len();
+    assert!(whole > sigma_net::sync::MAX_SYNC_BYTES, "{whole} bytes fit the whole-state ceiling");
+
+    assert_eq!(pc.node.sync_now().await, 1);
+    let synced = pc.store.export_sync_state().unwrap();
+    assert_eq!(synced.episodic.episodes.len(), MAX_EPISODIC_CAPACITY);
+    assert_eq!(synced.episodic.episodes, nas.store.export_sync_state().unwrap().episodic.episodes);
+    // Once in step, nothing more is sent.
+    assert!(nas.store.sync_delta(&pc.store.sync_summary().unwrap(), 1 << 20).unwrap().is_empty());
+
+    for n in [pc.node, nas.node] {
+        n.shutdown().await.unwrap();
+    }
+}
