@@ -142,6 +142,9 @@ impl Shared {
         open.retain(|o| o.until > now);
         anyhow::ensure!(!open.is_empty(), "no impasse is open");
         let mut reason = "skill answers no open impasse";
+        // A skill is accepted only when `ImpasseEvent::admits` passes: it answers the impasse
+        // and carries no other goal and no rule unconnected to it. Whether the skill mentions
+        // the missing predicate only picks which refusal to report.
         for o in open.iter() {
             match o.impasse.admits(skill) {
                 Ok(()) if o.accepted < MAX_SKILLS_PER_IMPASSE => return Ok(()),
