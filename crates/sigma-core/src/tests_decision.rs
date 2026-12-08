@@ -79,6 +79,45 @@ fn preferences_settle_what_knowledge_leaves_tied() {
     assert_eq!(out.selected_action, None);
 }
 
+#[test]
+fn preference_conditions_read_closed_world_defaults_and_inferred_beliefs() {
+    use PreferenceKind::*;
+    let id = NodeIdentity::generate();
+    let decide = |closed_world: bool, smoke: Option<usize>, when: (&str, usize)| {
+        let mut engine = tied(&id);
+        if closed_world {
+            let options = PredicateOptions { closed_world: true, ..PredicateOptions::default() };
+            engine.set_predicate_options("Cue", options).unwrap();
+        }
+        // Smoke is a strong cue (a skill infers Cue from it).
+        let smoke_cue =
+            signed(&id, "smoke-cue", vec![bin("Smoke", Context), bin("Cue", Context)], vec![1.0, 1.0, 0.01, 100.0]);
+        engine.compile_skill(smoke_cue).unwrap();
+        if let Some(x) = smoke {
+            engine.set_evidence("Smoke", x).unwrap();
+        }
+        engine.add_preference(Preference::new("A", Reject).when(when.0, when.1)).unwrap();
+        let out = engine.cognitive_cycle();
+        (out.selected_action, out.decision_impasse.map(|d| d.kind))
+    };
+    let b = (Some("B".to_string()), None);
+    let tie = (None, Some(ImpasseKind::Tie));
+    // A closed-world predicate working memory does not hold has its default value (false).
+    assert_eq!(decide(true, None, ("Cue", 0)), b);
+    assert_eq!(decide(true, None, ("Cue", 1)), tie);
+    // An open-world one has what is inferred of it: Cue from Smoke ...
+    assert_eq!(decide(false, Some(1), ("Cue", 1)), b);
+    assert_eq!(decide(false, Some(1), ("Cue", 0)), tie);
+    // ... and nothing when the belief is even.
+    assert_eq!(decide(false, Some(0), ("Cue", 1)), tie);
+    assert_eq!(decide(false, Some(0), ("Cue", 0)), tie);
+    // Working memory still settles what it holds.
+    let mut engine = tied(&id);
+    engine.add_preference(Preference::new("A", Reject).when("Cue", 0)).unwrap();
+    engine.set_evidence("Cue", 0).unwrap();
+    assert_eq!(engine.cognitive_cycle().selected_action.as_deref(), Some("B"));
+}
+
 /// How often each of `ranked` is selected in `n` decisions.
 fn frequencies(engine: &mut SigmaEngine, ranked: &[(usize, f32)], n: usize) -> Vec<f32> {
     let p = Preferred { ranked: ranked.to_vec(), indifferent: Vec::new() };

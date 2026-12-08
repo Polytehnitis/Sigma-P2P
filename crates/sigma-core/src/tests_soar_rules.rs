@@ -158,3 +158,171 @@ sp {mention (state <s> ^io.input-link.direction north ^io.input-link.direction s
     engine.set_evidence("IoInputLinkDirection(south)", 1).unwrap();
     assert_eq!(engine.cognitive_cycle().selected_action.as_deref(), Some("Move(south)"));
 }
+
+/// Parses `src` into an agent with goal `Goal<name>`, every rule read, and installs it.
+fn installed(name: &str, src: &str) -> (SoarAgent, SigmaEngine) {
+    let agent = SoarAgent::parse(name, &format!("Goal{name}"), src).unwrap();
+    assert!(agent.skipped.is_empty(), "{:?}", agent.skipped);
+    let mut engine = SigmaEngine::new();
+    engine.install_soar_agent(&agent, &NodeIdentity::generate()).unwrap();
+    (agent, engine)
+}
+
+/// Two operators that tie unless a preference settles it, proposed while `^ready yes`.
+const LEFT_RIGHT: &str = r#"
+sp {propose*left (state <s> ^ready yes) --> (<s> ^operator <o> +) (<o> ^name left)}
+sp {propose*right (state <s> ^ready yes) --> (<s> ^operator <o> +) (<o> ^name right)}
+"#;
+
+#[test]
+fn negated_closed_world_conditions_fire_preferences() {
+    let src = format!(
+        "{LEFT_RIGHT}\nsp {{prefer*left (state <s> ^operator <o> + -^blocked yes) (<o> ^name left) --> (<s> ^operator <o> >)}}"
+    );
+    let decide = |blocked: bool| {
+        let (_, mut engine) = installed("Neg", &src);
+        engine.set_evidence("Ready(yes)", 1).unwrap();
+        if blocked {
+            engine.set_evidence("Blocked(yes)", 1).unwrap();
+        }
+        let out = engine.cognitive_cycle();
+        (out.selected_action, out.decision_impasse.map(|d| d.kind))
+    };
+    // `^blocked yes` is not in working memory, so it is false (closed world): left is best.
+    assert_eq!(decide(false), (Some("Left".to_string()), None));
+    // Once it is there, the preference does not hold and the operators tie.
+    assert_eq!(decide(true).1, Some(ImpasseKind::Tie));
+}
+
+#[test]
+fn elaborated_attributes_fire_preferences() {
+    let src = format!(
+        "{LEFT_RIGHT}
+sp {{elaborate*safe (state <s> ^door open) --> (<s> ^safe yes)}}
+sp {{prefer*left (state <s> ^operator <o> + ^safe yes) (<o> ^name left) --> (<s> ^operator <o> >)}}
+sp {{prefer*right (state <s> ^operator <o> + -^safe yes) (<o> ^name right) --> (<s> ^operator <o> >)}}"
+    );
+    let decide = |door: bool| {
+        let (agent, mut engine) = installed("Elab", &src);
+        assert!(!agent.options.iter().any(|(p, _)| p == "Safe"), "`^safe` is derived, not closed world");
+        engine.set_evidence("Ready(yes)", 1).unwrap();
+        if door {
+            engine.set_evidence("Door(open)", 1).unwrap();
+        }
+        let out = engine.cognitive_cycle();
+        (out.selected_action, out.decision_impasse.map(|d| d.kind))
+    };
+    // The open door elaborates `^safe yes`, which prefers left; without it, right.
+    assert_eq!(decide(true), (Some("Left".to_string()), None));
+    assert_eq!(decide(false), (Some("Right".to_string()), None));
+}
+
+#[test]
+fn elaborated_and_negated_conditions_fire_application_rules() {
+    let src = r#"
+sp {elaborate*safe (state <s> ^door open) --> (<s> ^safe yes)}
+sp {propose*go (state <s> ^ready yes) --> (<s> ^operator <o> +) (<o> ^name go)}
+sp {apply*go*safe (state <s> ^operator <o> ^safe yes) (<o> ^name go) --> (<s> ^moved yes)}
+sp {apply*go*unsafe (state <s> ^operator <o> -^safe yes) (<o> ^name go) --> (<s> ^hurt yes)}
+sp {apply*go*unlocked (state <s> ^operator <o> -^locked yes) (<o> ^name go) --> (<s> ^tried yes)}
+"#;
+    let changes = |door: bool| {
+        let (agent, mut engine) = installed("Go", src);
+        engine.set_evidence("Ready(yes)", 1).unwrap();
+        if door {
+            engine.set_evidence("Door(open)", 1).unwrap();
+        }
+        assert_eq!(engine.cognitive_cycle().selected_action.as_deref(), Some("Go"));
+        let mut changes = agent.apply(&mut engine, "Go");
+        changes.sort();
+        changes
+    };
+    let changed = |names: [&str; 2]| names.map(|n| (n.to_string(), 1));
+    // The elaboration derives `^safe yes` from the open door; `^locked yes` is absent.
+    assert_eq!(changes(true), changed(["Moved(yes)", "Tried(yes)"]));
+    // Without the door, `^safe yes` is not derived.
+    assert_eq!(changes(false), changed(["Hurt(yes)", "Tried(yes)"]));
+}
+
+#[test]
+fn a_state_level_halt_stops_the_agent_without_a_selected_operator() {
+    let src = r#"
+sp {propose*switch (state <s> ^light off) --> (<s> ^operator <o> +) (<o> ^name switch)}
+sp {apply*switch (state <s> ^operator <o> ^light off) (<o> ^name switch) --> (<s> ^light off - ^light on)}
+sp {halt*when*lit (state <s> ^light on) --> (halt)}
+"#;
+    let (agent, mut engine) = installed("Lit", src);
+    let halts: Vec<(&str, Vec<(String, bool)>)> = agent
+        .halts
+        .iter()
+        .map(|h| (h.rule.as_str(), h.conditions.iter().map(|(a, p)| (a.name(), *p)).collect()))
+        .collect();
+    assert_eq!(halts, [("halt*when*lit", vec![("Light(on)".to_string(), true)])]);
+    // A host that applies the action itself sees the goal achieved among the changes.
+    engine.set_evidence("Light(off)", 1).unwrap();
+    assert_eq!(engine.cognitive_cycle().selected_action.as_deref(), Some("Switch"));
+    let changes = agent.apply(&mut engine, "Switch");
+    assert_eq!(changes.last(), Some(&(agent.goal.clone(), 1)), "{changes:?}");
+    // In a run, the application turns the light on, and the halt rule then achieves the goal.
+    let (agent, mut engine) = installed("Lit", src);
+    engine.set_evidence("Light(off)", 1).unwrap();
+    let run = engine.run_soar_agent(&agent, 5);
+    let actions: Vec<Option<&str>> = run.iter().map(|o| o.selected_action.as_deref()).collect();
+    assert_eq!(actions, [Some("Switch")]);
+    assert!(!engine.goal_stack.contains(&agent.goal), "the halt rule achieves the goal");
+    // When its conditions hold from the start, the agent halts before any decision.
+    let (agent, mut engine) = installed("Lit", src);
+    engine.set_evidence("Light(on)", 1).unwrap();
+    assert!(engine.run_soar_agent(&agent, 5).is_empty());
+    assert!(!engine.goal_stack.contains(&agent.goal));
+    // An elaborated attribute can halt the agent too.
+    let src = r#"
+sp {elaborate*safe (state <s> ^door open) --> (<s> ^safe yes)}
+sp {halt*when*safe (state <s> ^safe yes) --> (halt)}
+"#;
+    let (agent, mut engine) = installed("Safe", src);
+    engine.set_evidence("Door(open)", 1).unwrap();
+    assert!(engine.run_soar_agent(&agent, 5).is_empty());
+    assert!(!engine.goal_stack.contains(&agent.goal));
+    // Not while nothing derives it.
+    let (agent, mut engine) = installed("Safe", src);
+    assert!(!agent.halt_if_done(&mut engine));
+    assert!(engine.goal_stack.contains(&agent.goal));
+}
+
+#[test]
+fn a_halt_on_a_proposed_operator_is_not_guessed_at() {
+    // Without a selected operator, the halt would hold whatever is proposed.
+    let src = r#"
+sp {propose*done (state <s> ^ready yes) --> (<s> ^operator <o> +) (<o> ^name done)}
+sp {halt*proposed (state <s> ^operator <o> +) (<o> ^name done) --> (halt)}
+sp {mark*proposed (state <s> ^operator <o> +) (<o> ^name done) --> (<s> ^marked yes)}
+"#;
+    let agent = SoarAgent::parse("proposed", "GoalProposed", src).unwrap();
+    let skipped: Vec<&str> = agent.skipped.iter().map(|s| s.0.as_str()).collect();
+    assert_eq!(skipped, ["halt*proposed", "mark*proposed"], "{:?}", agent.skipped);
+}
+
+#[test]
+fn a_worse_preference_is_read_once_per_pair() {
+    let src = r#"
+sp {propose*move (state <s> ^dir <d>) --> (<s> ^operator <o> +) (<o> ^name move ^to <d>)}
+sp {propose*wait (state <s> ^ready yes) --> (<s> ^operator <o> +) (<o> ^name wait)}
+sp {wait*worse
+   (state <s> ^operator <o1> + ^operator <o2> +)
+   (<o1> ^name wait)
+   (<o2> ^name move)
+-->
+   (<s> ^operator <o1> < <o2>)}
+sp {mention (state <s> ^dir north ^dir south ^dir east) --> (<s> ^seen all)}
+"#;
+    let (agent, mut engine) = installed("Worse", src);
+    let prefs: Vec<(&str, &PreferenceKind)> =
+        agent.preferences.iter().map(|p| (p.operator.as_str(), &p.kind)).collect();
+    let wait = PreferenceKind::Better { other: "Wait".into() };
+    // `<o1> < <o2>`: every move is better than waiting, once each.
+    assert_eq!(prefs, [("Move(east)", &wait), ("Move(north)", &wait), ("Move(south)", &wait)]);
+    engine.set_evidence("Ready(yes)", 1).unwrap();
+    engine.set_evidence("Dir(south)", 1).unwrap();
+    assert_eq!(engine.cognitive_cycle().selected_action.as_deref(), Some("Move(south)"));
+}

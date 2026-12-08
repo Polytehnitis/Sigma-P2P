@@ -4,9 +4,10 @@
 //! * **Operators.** The candidates for the deepest open (sub)goal form the operator
 //!   distribution: each candidate's posterior of being taken, after preferences, normalized.
 //!   `CycleOutcome::operators` reports it.
-//! * **Preferences** (Soar and Sigma style), each optionally conditioned on working memory:
-//!   *reject* removes a candidate, *best* restricts the choice to the best candidates, *worst*
-//!   keeps a candidate only when nothing else is left, *better(a, b)* removes `b` while `a` is a
+//! * **Preferences** (Soar and Sigma style), each optionally conditioned on the situation
+//!   (working memory, the goal stack, and what the agent believes of the rest): *reject*
+//!   removes a candidate, *best* restricts the choice to the best candidates, *worst* keeps a
+//!   candidate only when nothing else is left, *better(a, b)* removes `b` while `a` is a
 //!   candidate, and *indifferent* lets tied candidates be chosen between without a tie impasse.
 //! * **Selection.** [`Selection::Best`] takes the most probable operator (ties impasse, as
 //!   before). [`Selection::ProbabilityMatching`] samples an operator in proportion to its
@@ -14,9 +15,10 @@
 //!   sampled choice never ties. Sampling is seeded (`selection_seed`), so a run is
 //!   reproducible.
 
-use crate::{SigmaEngine, TIE_MARGIN};
+use crate::{PredicateRole, SigmaEngine, TIE_MARGIN};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
+use std::cell::OnceCell;
 
 /// Most preferences an engine keeps.
 pub const MAX_PREFERENCES: usize = 1024;
@@ -68,8 +70,10 @@ pub enum PreferenceKind {
     Indifferent { other: Option<String> },
 }
 
-/// A preference about one operator, holding when every `(predicate, value)` of `when` does
-/// (a predicate in working memory with that value, or a goal on the stack with value 1).
+/// A preference about one operator, holding when every `(predicate, value)` of `when` does: a
+/// predicate in working memory with that value, a goal on the stack with value 1, or a context
+/// predicate working memory says nothing about whose closed-world default is that value, or
+/// whose posterior given working memory puts more than half its mass on it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preference {
     pub operator: String,
@@ -86,6 +90,62 @@ impl Preference {
     pub fn when(mut self, predicate: &str, value: usize) -> Self {
         self.when.push((predicate.into(), value));
         self
+    }
+}
+
+/// What holds now, for the conditions of preferences and of Soar application and halt rules
+/// (see [`crate::soar_rules`]). A predicate has a value when working memory holds it, or, for a
+/// goal, when the goal is on the stack (value 1). A context predicate working memory says
+/// nothing about has what the agent believes of it: its closed-world default, or else the value
+/// its posterior given working memory puts more than half its mass on, so attributes that
+/// skills derive (Soar's elaborations) are conditions like any other. Working memory and the
+/// posterior are read once, when first needed.
+pub(crate) struct Situation<'a> {
+    engine: &'a SigmaEngine,
+    wm: OnceCell<Vec<(String, usize)>>,
+    posterior: OnceCell<Vec<Vec<f32>>>,
+}
+
+impl<'a> Situation<'a> {
+    pub(crate) fn new(engine: &'a SigmaEngine) -> Self {
+        Self { engine, wm: OnceCell::new(), posterior: OnceCell::new() }
+    }
+
+    /// Whether `name` has `value`, when that is settled without inference.
+    pub(crate) fn settled(&self, name: &str, value: usize) -> Option<bool> {
+        let e = self.engine;
+        let wm = self.wm.get_or_init(|| e.working_memory());
+        if wm.iter().any(|(n, x)| n == name && *x == value) || (value == 1 && e.goal_stack.iter().any(|g| g == name)) {
+            return Some(true);
+        }
+        let Some(&v) = e.index.get(name) else { return Some(false) };
+        // Working memory holds another value, or the predicate is not a believed attribute
+        // of the situation (goals, subgoals and actions; multi-valued predicates, whose values
+        // are the set working memory holds).
+        if wm.iter().any(|(n, _)| n == name)
+            || e.vars[v].schema.role != PredicateRole::Context
+            || !e.options_of(v).unique
+        {
+            return Some(false);
+        }
+        // What working memory says of it without evidence, when that is one value: a
+        // closed-world predicate's default.
+        let prior = e.open_prior(v);
+        let mut nonzero = prior.iter().enumerate().filter(|(_, &p)| p > 0.0);
+        match (nonzero.next(), nonzero.next()) {
+            (Some((x, _)), None) => Some(x == value),
+            _ => None,
+        }
+    }
+
+    /// Whether `name` has `value`.
+    pub(crate) fn holds(&self, name: &str, value: usize) -> bool {
+        self.settled(name, value).unwrap_or_else(|| {
+            let posterior = self.posterior.get_or_init(|| self.engine.infer(|_| None));
+            let p = &posterior[self.engine.index[name]];
+            let z: f32 = p.iter().sum();
+            p.get(value).is_some_and(|&x| x * 2.0 > z)
+        })
     }
 }
 
@@ -109,15 +169,14 @@ impl SigmaEngine {
         Ok(())
     }
 
-    /// The preferences that hold now.
-    fn active_preferences(&self) -> Vec<&Preference> {
-        let wm = self.working_memory();
+    /// The preferences that hold in `now`. What working memory settles is read first, so the
+    /// posterior is inferred only for a preference that still depends on it.
+    fn active_preferences(&self, now: &Situation) -> Vec<&Preference> {
         self.preferences
             .iter()
             .filter(|p| {
-                p.when
-                    .iter()
-                    .all(|(n, x)| wm.iter().any(|(m, y)| m == n && y == x) || (*x == 1 && self.goal_stack.contains(n)))
+                p.when.iter().all(|(n, x)| now.settled(n, *x) != Some(false))
+                    && p.when.iter().all(|(n, x)| now.holds(n, *x))
             })
             .collect()
     }
@@ -125,13 +184,13 @@ impl SigmaEngine {
     /// Applies the preferences that hold to ranked candidates, and leaves out actions that
     /// failed for a stacked goal in this situation (see [`crate::failures`]).
     pub(crate) fn apply_preferences(&self, ranked: &[(usize, f32)]) -> Preferred {
-        self.preferences_over(ranked, true)
+        self.preferences_over(ranked, true, &Situation::new(self))
     }
 
-    /// Applies the preferences that hold to ranked candidates; with `failures`, also leaves out
-    /// the actions a failure context rules out now.
-    pub(crate) fn preferences_over(&self, ranked: &[(usize, f32)], failures: bool) -> Preferred {
-        let prefs = self.active_preferences();
+    /// Applies the preferences that hold in `now` to ranked candidates; with `failures`, also
+    /// leaves out the actions a failure context rules out now.
+    pub(crate) fn preferences_over(&self, ranked: &[(usize, f32)], failures: bool, now: &Situation) -> Preferred {
+        let prefs = self.active_preferences(now);
         let name = |v: usize| self.vars[v].schema.name.as_str();
         let has =
             |v: usize, f: &dyn Fn(&PreferenceKind) -> bool| prefs.iter().any(|p| p.operator == name(v) && f(&p.kind));
