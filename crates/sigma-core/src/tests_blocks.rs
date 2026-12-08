@@ -1,7 +1,7 @@
 //! Building blocks Sigma invents from action sequences it keeps reusing.
 
 use super::*;
-use crate::blocks::{mine, unfold_name, ActionTrace, BLOCK_PREFIX};
+use crate::blocks::{mine, unfold_name, ActionTrace, Block, BLOCK_PREFIX};
 use crate::planner::{ActionSchema, State};
 use crate::storage::FactorStore;
 use PredicateRole::*;
@@ -264,4 +264,107 @@ fn the_trace_is_kept_on_the_device() {
     assert_eq!(again.action_trace(), e.action_trace());
     assert_eq!(again.building_blocks(), e.building_blocks());
     assert!(ActionTrace::decode(b"garbage").is_empty());
+}
+
+/// A block of `names.len()` steps, each on a variable of its own but the last, which is on
+/// the first step's.
+fn chain_block(names: &[&str]) -> Block {
+    let last = names.len() - 1;
+    let steps = names.iter().enumerate().map(|(i, n)| (n.to_string(), vec![if i == last { 0 } else { i }])).collect();
+    Block { steps, variables: last, uses: 2, groundings: 2 }
+}
+
+#[test]
+fn grounding_a_block_is_bounded_when_no_grounding_fits() {
+    use crate::blocks::{instances, MAX_BLOCK_STEPS};
+    // Six steps, each of 40 actions on objects of their own. Lighting (any `a`) makes the
+    // last step (any `f`, which needs the dark) impossible, so no grounding fits: every one of
+    // the 40^6 sequences has to be ruled out, unless the search is bounded.
+    const N: usize = 40;
+    let names = ["a", "b", "c", "d", "e", "f"];
+    assert_eq!(names.len(), MAX_BLOCK_STEPS);
+    let block = Block {
+        steps: names.iter().enumerate().map(|(i, n)| (n.to_string(), vec![i])).collect(),
+        variables: 6,
+        uses: 2,
+        groundings: 2,
+    };
+    let mut schemas = Vec::new();
+    for (k, n) in names.iter().enumerate() {
+        for i in 0..N {
+            let action = format!("{n}({n}{i})");
+            let done = format!("done({n}{i})");
+            schemas.push(match k {
+                0 => ActionSchema::new(&action, &[], &[("lit", 1), (&done, 1)]),
+                5 => ActionSchema::new(&action, &[("lit", 0)], &[(&done, 1)]),
+                _ => ActionSchema::new(&action, &[], &[(&done, 1)]),
+            });
+        }
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let refs: Vec<&ActionSchema> = schemas.iter().collect();
+        let _ = tx.send(instances(&block, &refs).len());
+    });
+    let found = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("grounding a block is bounded");
+    assert_eq!(found, 0);
+}
+
+#[test]
+fn a_block_is_still_grounded_among_many_actions_that_cannot_finish_it() {
+    use crate::blocks::instances;
+    // `light(?1) ; stir(?2) ; serve(?1)`: 300 lamps and 300 pots, but only the last lamp can be
+    // served. Each lamp that cannot is passed over at once, so the bound on the search is not
+    // spent on the 300 pots stirred after it.
+    const N: usize = 300;
+    let block = chain_block(&["light", "stir", "serve"]);
+    let mut schemas = Vec::new();
+    for i in 0..N {
+        schemas.push(ActionSchema::new(&format!("light(lamp{i})"), &[], &[(&format!("lit(lamp{i})"), 1)]));
+        schemas.push(ActionSchema::new(&format!("stir(pot{i})"), &[], &[(&format!("stirred(pot{i})"), 1)]));
+    }
+    let last = N - 1;
+    schemas.push(ActionSchema::new(
+        &format!("serve(lamp{last})"),
+        &[(&format!("lit(lamp{last})"), 1)],
+        &[("served", 1)],
+    ));
+    let refs: Vec<&ActionSchema> = schemas.iter().collect();
+    let found = instances(&block, &refs);
+    assert!(!found.is_empty());
+    assert!(
+        found.iter().all(|s| s.action.starts_with(&format!("{BLOCK_PREFIX}light(lamp{last}) ; stir("))
+            && s.action.ends_with(&format!("serve(lamp{last})"))),
+        "{:?}",
+        found.iter().map(|s| &s.action).collect::<Vec<_>>()
+    );
+    // The step needs nothing beyond what lighting brings about.
+    assert!(found[0].preconditions.is_empty(), "{:?}", found[0].preconditions);
+}
+
+#[test]
+fn a_block_step_is_never_one_whose_actions_cannot_be_taken_in_turn() {
+    use crate::blocks::instances;
+    let one = |steps: &[(&str, Vec<usize>)]| Block {
+        steps: steps.iter().map(|(n, v)| (n.to_string(), v.clone())).collect(),
+        variables: 1,
+        uses: 2,
+        groundings: 2,
+    };
+    // Shutting the door undoes what walking through it needs: there is no such step.
+    let shut = ActionSchema::new("shut(door)", &[("open(door)", 1)], &[("open(door)", 0), ("quiet", 1)]);
+    let through = ActionSchema::new("through(door)", &[("open(door)", 1)], &[("outside", 1)]);
+    assert!(instances(&one(&[("shut", vec![0]), ("through", vec![0])]), &[&shut, &through]).is_empty());
+    // Developing needs the dark and reading the light, with nothing between: none either.
+    let develop = ActionSchema::new("develop(film)", &[("lit(film)", 0)], &[("photo(film)", 1)]);
+    let read = ActionSchema::new("read(film)", &[("lit(film)", 1)], &[("read(film)", 1)]);
+    assert!(instances(&one(&[("develop", vec![0]), ("read", vec![0])]), &[&develop, &read]).is_empty());
+    // With the light switched on between, there is, and it needs the dark it starts in.
+    let on = ActionSchema::new("light(film)", &[], &[("lit(film)", 1)]);
+    let steps =
+        instances(&one(&[("develop", vec![0]), ("light", vec![0]), ("read", vec![0])]), &[&develop, &on, &read]);
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].preconditions, [("lit(film)".to_string(), 0)]);
+    // It costs what its three steps cost.
+    assert!((steps[0].cost() - 3.0).abs() < 1e-6, "{}", steps[0].cost());
 }
