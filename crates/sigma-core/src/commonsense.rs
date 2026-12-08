@@ -168,6 +168,9 @@ const IDS: TableDefinition<&str, u32> = TableDefinition::new("ids");
 const FORWARD: TableDefinition<(u32, u8, u32), f32> = TableDefinition::new("forward");
 const BACKWARD: TableDefinition<(u32, u8, u32), f32> = TableDefinition::new("backward");
 const META: TableDefinition<&str, &str> = TableDefinition::new("meta");
+/// `head|tail`: the WordNet senses an assertion is about, for those that have them. Stores
+/// imported before senses were kept have no such table, and every assertion is about any sense.
+const SENSES: TableDefinition<(u32, u8, u32), &str> = TableDefinition::new("senses");
 
 /// Counts and hashes what is read through it.
 struct Tap<R> {
@@ -195,6 +198,29 @@ pub fn concept_name(uri: &str) -> Option<String> {
     let name = term.replace('_', " ");
     let name = name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
     (!name.is_empty()).then_some(name)
+}
+
+/// The WordNet sense of a ConceptNet concept URI, when it names one: `/c/en/bank/n/wn/group`
+/// -> "group" (the money bank), `/c/en/bank/n/wn/object` -> "object" (the river bank).
+pub fn concept_sense(uri: &str) -> Option<&str> {
+    let mut parts = uri.strip_prefix("/c/en/")?.split('/').skip(1);
+    let (_pos, wn, sense) = (parts.next()?, parts.next()?, parts.next()?);
+    (wn == "wn" && !sense.is_empty()).then_some(sense)
+}
+
+/// The senses of one assertion's two concepts, merged over every line that states it: a side
+/// stated in two different senses is ambiguous ([`AMBIGUOUS`]), one never given a sense is
+/// `None`.
+type Senses = (Option<String>, Option<String>);
+const AMBIGUOUS: &str = "*";
+
+fn merge_sense(have: &mut Option<String>, new: Option<&str>) {
+    match (have.as_deref(), new) {
+        (_, None) => {}
+        (None, Some(n)) => *have = Some(n.to_string()),
+        (Some(h), Some(n)) if h != n => *have = Some(AMBIGUOUS.to_string()),
+        _ => {}
+    }
 }
 
 /// The `"weight": …` of an assertion's JSON, without parsing the rest.
@@ -226,6 +252,9 @@ pub fn import_conceptnet(
     let mut ids: HashMap<String, u32> = HashMap::new();
     let mut names: Vec<String> = Vec::new();
     let mut edges: Vec<(u32, u8, u32, f32)> = Vec::new();
+    // Which sense of each word an assertion is about, when WordNet says (the same word in two
+    // senses is one concept here: "bank" the river's and the money's).
+    let mut senses: HashMap<(u32, u8, u32), Senses> = HashMap::new();
     let mut p = Progress::default();
     {
         let source: Box<dyn Read + '_> =
@@ -277,6 +306,12 @@ pub fn import_conceptnet(
             }
             let (a, b) = (intern(a, &mut ids), intern(b, &mut ids));
             edges.push((a, rel as u8, b, w));
+            let (sa, sb) = (concept_sense(start), concept_sense(end));
+            if sa.is_some() || sb.is_some() {
+                let e = senses.entry((a, rel as u8, b)).or_default();
+                merge_sense(&mut e.0, sa);
+                merge_sense(&mut e.1, sb);
+            }
             p.kept += 1;
         }
     }
@@ -300,7 +335,7 @@ pub fn import_conceptnet(
         edges.truncate(limits.max_edges);
         edges.sort_by_key(|e| (e.0, e.1, e.2));
     }
-    write_store(dest, &names, &edges, &[("source", "ConceptNet 5.7"), ("digest", &digest)])?;
+    write_store_with_senses(dest, &names, &edges, &senses, &[("source", "ConceptNet 5.7"), ("digest", &digest)])?;
     let used: HashSet<u32> = edges.iter().flat_map(|e| [e.0, e.2]).collect();
     Ok(ImportReport { concepts: used.len() as u64, edges: edges.len() as u64, digest, source_bytes: read.get() })
 }
@@ -311,6 +346,18 @@ pub fn write_store(
     dest: &Path,
     names: &[String],
     edges: &[(u32, u8, u32, f32)],
+    meta: &[(&str, &str)],
+) -> Result<(), String> {
+    write_store_with_senses(dest, names, edges, &HashMap::new(), meta)
+}
+
+/// [`write_store`], with the WordNet senses of the assertions that have them (see
+/// [`concept_sense`]), so inheritance follows one sense of a word ([`Store::ancestors`]).
+fn write_store_with_senses(
+    dest: &Path,
+    names: &[String],
+    edges: &[(u32, u8, u32, f32)],
+    senses: &HashMap<(u32, u8, u32), Senses>,
     meta: &[(&str, &str)],
 ) -> Result<(), String> {
     let part = part_path(dest);
@@ -336,10 +383,15 @@ pub fn write_store(
             }
             let mut fw = tx.open_table(FORWARD).map_err(|x| e(&x))?;
             let mut bw = tx.open_table(BACKWARD).map_err(|x| e(&x))?;
-            for &(a, r, b, w) in edges {
-                let (a, b) = (renumber[&a], renumber[&b]);
+            let mut sn = tx.open_table(SENSES).map_err(|x| e(&x))?;
+            for &(oa, r, ob, w) in edges {
+                let (a, b) = (renumber[&oa], renumber[&ob]);
                 fw.insert((a, r, b), w).map_err(|x| e(&x))?;
                 bw.insert((b, r, a), w).map_err(|x| e(&x))?;
+                if let Some((sa, sb)) = senses.get(&(oa, r, ob)) {
+                    let both = format!("{}|{}", sa.as_deref().unwrap_or(""), sb.as_deref().unwrap_or(""));
+                    sn.insert((a, r, b), both.as_str()).map_err(|x| e(&x))?;
+                }
             }
             let mut m = tx.open_table(META).map_err(|x| e(&x))?;
             for (k, v) in meta {
@@ -501,13 +553,45 @@ impl Store {
             .collect()
     }
 
+    /// The WordNet senses one assertion is about (`head`, `tail`): `None` for a side stated
+    /// in no sense, or in more than one.
+    pub fn senses(&self, a: &str, rel: Rel, b: &str) -> (Option<String>, Option<String>) {
+        let lookup = || -> Option<String> {
+            let (a, b) = (self.id(a)?, self.id(b)?);
+            let tx = self.db.begin_read().ok()?;
+            let t = tx.open_table(SENSES).ok()?;
+            t.get((a, rel as u8, b)).ok()?.map(|v| v.value().to_string())
+        };
+        let Some(both) = lookup() else { return (None, None) };
+        let (sa, sb) = both.split_once('|').unwrap_or((both.as_str(), ""));
+        let side = |s: &str| (!s.is_empty() && s != AMBIGUOUS).then(|| s.to_string());
+        (side(sa), side(sb))
+    }
+
+    /// Whether an assertion about `name` fits the sense `name` was reached in: always when
+    /// either is unknown.
+    fn fits_sense(&self, name: &str, rel: Rel, target: &str, reached: Option<&str>) -> bool {
+        match (reached, self.senses(name, rel, target).0) {
+            (Some(r), Some(own)) => r == own,
+            _ => true,
+        }
+    }
+
     /// The ancestors of a concept along trusted `IsA` links, nearest first, each with the
     /// concept it was reached from (at most [`MAX_DEPTH`] links, [`MAX_ANCESTORS`] concepts).
     pub fn ancestors(&self, name: &str) -> Vec<(String, String)> {
-        let mut out: Vec<(String, String)> = Vec::new();
+        self.ancestors_in_sense(name).into_iter().map(|(a, from, _)| (a, from)).collect()
+    }
+
+    /// [`Self::ancestors`], each with the WordNet sense it was reached in when the links say.
+    /// A chain stays in one sense of each word: "a riverbank is a bank" is about the river's
+    /// bank, so the money bank's parents ("a bank is a financial institution") are not the
+    /// riverbank's.
+    fn ancestors_in_sense(&self, name: &str) -> Vec<(String, String, Option<String>)> {
+        let mut out: Vec<(String, String, Option<String>)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::from([name.to_string()]);
-        let mut queue = VecDeque::from([(name.to_string(), 0usize)]);
-        while let Some((c, depth)) = queue.pop_front() {
+        let mut queue: VecDeque<(String, usize, Option<String>)> = VecDeque::from([(name.to_string(), 0, None)]);
+        while let Some((c, depth, sense)) = queue.pop_front() {
             if depth >= MAX_DEPTH {
                 continue;
             }
@@ -515,9 +599,15 @@ impl Store {
                 if out.len() >= MAX_ANCESTORS {
                     return out;
                 }
+                let (from_sense, to_sense) = self.senses(&c, Rel::IsA, &p);
+                if let (Some(s), Some(f)) = (&sense, &from_sense) {
+                    if s != f {
+                        continue; // a link about another sense of the word
+                    }
+                }
                 if seen.insert(p.clone()) {
-                    out.push((p.clone(), c.clone()));
-                    queue.push_back((p, depth + 1));
+                    out.push((p.clone(), c.clone(), to_sense.clone()));
+                    queue.push_back((p, depth + 1, to_sense));
                 }
             }
         }
@@ -560,9 +650,12 @@ impl Store {
         if self.weight(name, rel, target).is_some() {
             return Some(vec![name.to_string()]);
         }
-        let found = self.ancestors(name);
-        let holder = found.iter().find(|(a, _)| self.weight(a, rel, target).is_some())?;
-        self.chain(name, &holder.0, &found)
+        let found = self.ancestors_in_sense(name);
+        let holder = found.iter().find(|(a, _, sense)| {
+            self.weight(a, rel, target).is_some() && self.fits_sense(a, rel, target, sense.as_deref())
+        })?;
+        let links: Vec<(String, String)> = found.iter().map(|(a, from, _)| (a.clone(), from.clone())).collect();
+        self.chain(name, &holder.0, &links)
     }
 
     /// Whether `name rel target` holds or its negation `neg` does, decided by the nearest
@@ -1336,8 +1429,8 @@ impl SigmaEngine {
                     }
                 }
             }
-            // The subject is known but the store says nothing either way.
-            return None;
+            // The store says nothing about this reading: a shorter subject may be the one meant
+            // ("can a cat walk on a fence?" is about a cat, not a catwalk).
         }
         None
     }
@@ -1397,7 +1490,7 @@ impl SigmaEngine {
                     }
                 }
             }
-            return None;
+            // Nothing about this reading: try a shorter subject.
         }
         None
     }

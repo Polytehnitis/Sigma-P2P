@@ -258,3 +258,76 @@ fn commands_are_not_remembered_as_facts() {
     kb.tell("Water is wet.").unwrap();
     kb.tell("Dogs bark.").unwrap();
 }
+
+/// "He", "she", "it" are the subject of the fact before, a thing and never its verb's event,
+/// whether the sentences are told one by one or loaded together.
+#[test]
+fn pronouns_refer_to_the_subject_not_its_event() {
+    let told = ["Colonel West sells missiles to Cuba.", "He is a soldier."];
+    let mut loaded = ToldKb::default();
+    assert!(loaded.load(&told.iter().map(|s| s.to_string()).collect::<Vec<_>>()).is_empty());
+    for kb in [kb(&told), loaded] {
+        assert_eq!(ask(&kb, "Is Colonel West a soldier?"), "Yes.");
+        assert_eq!(ask(&kb, "Who is a soldier?"), "Colonel West.");
+        let Clause::Fact { atoms, .. } = &kb.entries()[1].clause else { panic!() };
+        assert_eq!(atoms[0].to_string(), "soldier(colonel west)");
+    }
+}
+
+/// A denial is of its sentence as a whole: "Cuba is not a hostile nation" does not say Cuba is
+/// not a nation, nor that it is not hostile; with "Cuba is a nation" it does say the latter.
+#[test]
+fn a_denial_is_of_the_whole_sentence() {
+    let k = kb(&["Cuba is not a hostile nation."]);
+    assert_eq!(ask(&k, "Is Cuba a hostile nation?"), "No.");
+    assert!(ask(&k, "Is Cuba a nation?").starts_with("I don't know"), "{}", ask(&k, "Is Cuba a nation?"));
+    assert!(ask(&k, "Is Cuba hostile?").starts_with("I don't know"));
+    let k = kb(&["Cuba is a nation.", "Cuba is not a hostile nation."]);
+    assert_eq!(ask(&k, "Is Cuba a nation?"), "Yes.");
+    assert_eq!(ask(&k, "Is Cuba hostile?"), "No.");
+    let k = kb(&["Colonel West does not sell missiles to Cuba."]);
+    assert_eq!(ask(&k, "Does Colonel West sell missiles to Cuba?"), "No.");
+    assert!(ask(&k, "Does Colonel West sell missiles?").starts_with("I don't know"));
+    // Two denials do not add up to a third.
+    let k = kb(&["Rex does not chase cats.", "Rex does not bark at the mailman."]);
+    assert_eq!(ask(&k, "Does Rex chase cats?"), "No.");
+    assert!(ask(&k, "Does Rex bark?").starts_with("I don't know"));
+}
+
+/// A hedged sentence ("might", "rarely") is kept as one that may not hold: nothing is deduced
+/// from it as if it did, and what it alone would answer is a "Maybe" that cites it.
+#[test]
+fn hedged_sentences_are_maybes() {
+    let mut k = ToldKb::default();
+    for (s, hedge) in [
+        ("Colonel West might sell missiles to Cuba.", "might"),
+        ("Rex rarely barks.", "rarely"),
+        ("Tom probably owns a car.", "probably"),
+    ] {
+        let e = k.tell(s).unwrap();
+        assert!(matches!(&e.clause, Clause::Hedged { hedge: h, .. } if h == hedge), "{s}: {:?}", e.clause);
+    }
+    assert_eq!(
+        ask(&k, "Does Colonel West sell missiles to Cuba?"),
+        "Maybe. You told me \"Colonel West might sell missiles to Cuba\"."
+    );
+    assert_eq!(
+        ask(&k, "Who sells missiles?"),
+        "Maybe Colonel West. You told me \"Colonel West might sell missiles to Cuba\"."
+    );
+    assert_eq!(ask(&k, "Does Rex bark?"), "Maybe. You told me \"Rex rarely barks\".");
+    assert!(k.facts().next().is_none(), "nothing holds for certain");
+    // A rule applied to a maybe gives a maybe, citing what it rests on.
+    let mut west: Vec<&str> = WEST.to_vec();
+    west[3] = "Colonel West might sell missiles to Cuba.";
+    let k = kb(&west);
+    assert_eq!(
+        ask(&k, "Is Colonel West a criminal?"),
+        "Maybe. You told me \"Colonel West might sell missiles to Cuba\"."
+    );
+    // What is said outright is not a maybe, and a month is not a modal.
+    let k = kb(&["Rex barks.", "Tom visits Paris in May."]);
+    assert!(k.entries().iter().all(|e| !matches!(e.clause, Clause::Hedged { .. })));
+    assert_eq!(ask(&k, "Does Rex bark?"), "Yes.");
+    assert_eq!(ask(&k, "When does Tom visit Paris?"), "In May.");
+}
