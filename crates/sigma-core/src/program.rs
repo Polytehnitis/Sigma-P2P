@@ -384,8 +384,10 @@ pub struct PredicateOptions {
     /// (`set_evidence_values`), message passing maximizes over the predicate instead of
     /// summing, and the belief is a truth level per value (the largest scaled to 1).
     pub unique: bool,
-    /// Exponential: the belief is `exp` of the incoming product, as for utilities that a
-    /// Boltzmann choice reads.
+    /// Exponential: what reaches the predicate are additive utilities, and its belief is their
+    /// Boltzmann distribution `exp(Σ_i u_i(x))`, normalized: each factor's `u_i` is its expected
+    /// value at `x` under the other slots' beliefs, unnormalized, plus a percept's values (see
+    /// `SigmaEngine::boltzmann_beliefs`).
     pub exponential: bool,
     /// Normalize (the default): the belief sums to 1. Otherwise it is scaled so its largest
     /// value is 1.
@@ -514,6 +516,11 @@ pub struct Analytic {
     pub function: Function,
     /// Coordinates of the bound function variables (the leading dimensions).
     pub prefix: Vec<f32>,
+    /// Where the conditional's whole function starts in the skill's flat weights. Every
+    /// binding of its function variables is a slice of the same function (one Gaussian or one
+    /// net, read at that binding's coordinates), so all of them share this offset, and
+    /// learning its parameters (see [`crate::parametric`]) changes them for every slice.
+    pub function_offset: usize,
 }
 
 impl Analytic {
@@ -844,6 +851,7 @@ impl Program {
                             // Folded once here, so exact and particle inference see plain forms.
                             function: c.function.resolved().unwrap_or_else(|_| c.function.clone()),
                             prefix: fv.iter().map(|&i| arg_axis(var_type_names[i]).0[a[i]]).collect(),
+                            function_offset: offset,
                         })
                     }),
                     layout,
