@@ -81,7 +81,7 @@ pub fn is_watching() -> bool {
     session().recorder.is_some()
 }
 
-/// Whether this device can watch the user to learn a skill (Windows).
+/// Whether this device can watch the user to learn a skill (Windows, macOS, Linux on X11).
 #[flutter_rust_bridge::frb(sync)]
 pub fn can_watch() -> bool {
     Recorder::supported()

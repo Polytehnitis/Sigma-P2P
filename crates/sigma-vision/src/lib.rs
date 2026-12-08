@@ -1,16 +1,17 @@
-//! Sigma's eyes: what is on the screen beyond the names Windows gives things.
+//! Sigma's eyes: what is on the screen beyond the names the platform gives things.
 //!
 //! [`see`] turns one screenshot into a [`Scene`]:
 //!
-//! * **Text**, read by a [`TextReader`] on the device. On Windows that is the system's own
-//!   OCR (`Windows.Media.Ocr`, see [`native_reader`]): no model to download, nothing sent
-//!   anywhere, in the languages the user has installed.
+//! * **Text**, read by a [`TextReader`] on the device (see [`native_reader`]): the system's
+//!   own OCR on Windows (`Windows.Media.Ocr`) and macOS (Vision), Tesseract on Linux. Nothing
+//!   is sent anywhere.
 //! * **Icons, pictures and boxes**, found by [`layout::detect`] from the pixels alone:
 //!   edges, connected shapes and how they are filled. No model, no labels needed, so an
 //!   unnamed toolbar icon or a picture in a web page is still something Sigma can point at.
 //!   Each one gets its main colour, and icons get what they look like when
 //!   [`icons::recognize`] knows the shape (a gear, a magnifier, a cross).
-//! * **Named things** the caller already knows (Windows UI Automation's buttons and items).
+//! * **Named things** the caller already knows (the buttons and items of UI Automation,
+//!   the macOS Accessibility API or AT-SPI).
 //!
 //! A scene answers three kinds of question: [`Scene::find`] resolves what the user said ("the
 //! icon left of Save", "the second picture", "the red button at the top right", "the gear
@@ -24,6 +25,8 @@ mod ocr;
 mod question;
 mod reference;
 mod scene;
+#[cfg(all(target_os = "macos", feature = "native"))]
+mod vision_ocr;
 
 pub use ocr::native_reader;
 pub use question::Question;

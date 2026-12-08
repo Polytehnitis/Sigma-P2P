@@ -30,6 +30,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(all(feature = "native", target_os = "linux"))]
+mod atspi;
+#[cfg(all(feature = "native", target_os = "macos"))]
+mod ax;
 pub mod check;
 #[cfg(all(feature = "native", any(windows, target_os = "macos", target_os = "linux")))]
 mod native;
@@ -168,13 +172,13 @@ pub trait Screen: Send {
     /// The named things on screen: the front window (Sigma's own left out) and the desktop
     /// icons, front window first.
     fn items(&mut self) -> Result<Vec<ScreenItem>, String> {
-        Err("I can only read what is on the screen on Windows for now".into())
+        Err("I can only read what is on the screen on Windows, macOS and Linux (X11)".into())
     }
     /// Closes the window called `name` (title or app), or the front window that is not
     /// Sigma's own. Returns the closed window's title.
     fn close_window(&mut self, name: Option<&str>) -> Result<String, String> {
         let _ = name;
-        Err("I can only close windows on Windows for now".into())
+        Err("I can only close windows on Windows, macOS and Linux (X11)".into())
     }
     /// The open top-level windows that are not Sigma's own, front first (system pop-ups such
     /// as the Start menu left out). Used to check that a window opened or closed.
@@ -185,14 +189,15 @@ pub trait Screen: Send {
     /// it. Returns its title.
     fn focus_window(&mut self, name: &str) -> Result<String, String> {
         let _ = name;
-        Err("I can only bring a window to the front on Windows for now".into())
+        Err("I can only bring a window to the front on Windows, macOS and Linux (X11)".into())
     }
     /// Presses the thing on screen called `name` through the accessibility interface instead
-    /// of the mouse (UI Automation's Invoke on Windows): another way when a click did nothing.
+    /// of the mouse (UI Automation's Invoke on Windows, AXPress on macOS, an AT-SPI action on
+    /// Linux): another way when a click did nothing.
     /// Returns its name.
     fn invoke(&mut self, name: &str) -> Result<String, String> {
         let _ = name;
-        Err("I can only press things by name on Windows".into())
+        Err("I can only press things by name on Windows, macOS and Linux (X11)".into())
     }
 }
 

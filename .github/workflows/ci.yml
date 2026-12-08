@@ -29,13 +29,31 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - if: runner.os == 'Linux'
         run: cargo fmt --all --check
-      # sigma-desktop's keyboard (enigo) links libxkbcommon on Linux.
+      # sigma-desktop's keyboard (enigo) links libxkbcommon on Linux. The rest is for the
+      # desktop tests below: a virtual display, a window manager, the accessibility bus, GTK
+      # for a real window to work on, and Tesseract to read text.
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev
+          sudo apt-get install -y libxkbcommon-dev xvfb openbox at-spi2-core python3-gi gir1.2-gtk-3.0 tesseract-ocr
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # The real desktop: a GTK window is read by name (AT-SPI), pressed, brought to the
+      # front and closed (EWMH); a demonstration on it is recorded (RECORD) with its password
+      # left out; text is read with Tesseract.
+      - if: runner.os == 'Linux'
+        name: Desktop on a real X11 display
+        env:
+          SIGMA_PYTHON: /usr/bin/python3
+        run: |
+          xvfb-run -a -s "-screen 0 1280x800x24" dbus-run-session -- bash -c '
+            openbox & sleep 1
+            cargo test -p sigma-desktop --lib -- --ignored --test-threads=1 linux_tests &&
+            cargo test -p sigma-vision --lib -- --ignored the_devices_own_reader'
+      # macOS reads text with the Vision framework.
+      - if: runner.os == 'macOS'
+        name: Text recognition (Vision)
+        run: cargo test -p sigma-vision --lib -- --ignored the_devices_own_reader
 
   python:
     name: Python bindings
