@@ -285,6 +285,16 @@ fn delta_sync_sends_what_differs_and_reaches_the_full_merge() {
     assert!(sent <= 1 << sync::EPISODE_BUCKET_BITS, "sent {sent}");
     delta_sync(&a, &mut by_delta, 1 << 20);
     assert_eq!(by_delta.episodic.episodes, a.episodic.episodes);
+    // Each device learns as its own replica; once both have each other's tallies their
+    // summaries agree, so neither sends anything more.
+    by_delta.semantic.learn("c1", &[("color".into(), 2)]);
+    a.semantic.learn("c1", &[("color".into(), 1)]);
+    delta_sync(&a, &mut by_delta, 1 << 20);
+    delta_sync(&by_delta, &mut a, 1 << 20);
+    assert_ne!(a.semantic.replica(), by_delta.semantic.replica());
+    assert_eq!(a.semantic, by_delta.semantic);
+    assert_eq!(a.summary().semantic, by_delta.summary().semantic);
+    assert!(a.delta(&by_delta.summary(), 1 << 20).is_empty());
     // A full replica that keeps fewer episodes (a phone that keeps the newest 10) is not sent
     // the ones it would drop.
     let mut phone = a.clone();

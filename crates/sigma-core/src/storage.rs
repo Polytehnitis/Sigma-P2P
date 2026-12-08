@@ -1052,7 +1052,7 @@ fn memories_in(t: &impl ReadableTable<&'static str, &'static [u8]>) -> StoreResu
     if let Some(n) = stored_capacity(t)? {
         episodic.set_capacity(n);
     }
-    let semantic = read_semantic(&t)?;
+    let semantic = read_semantic(t)?;
     Ok((episodic, semantic.unwrap_or_default()))
 }
 

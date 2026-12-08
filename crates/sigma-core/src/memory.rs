@@ -605,16 +605,29 @@ impl SemanticMemory {
         changed
     }
 
-    /// This memory split by concept into `n` parts (a concept goes to the part its name's
-    /// BLAKE3 hash picks), each with every feature domain, so merging every part equals
-    /// merging the whole: delta sync compares and sends them separately.
+    /// This memory split by concept into `n` parts (every replica's tallies of a concept go to
+    /// the part its name's BLAKE3 hash picks), each with every feature domain, so merging every
+    /// part equals merging the whole: delta sync compares and sends them separately. A part
+    /// learns as no replica of its own (the legacy replica's id), so two devices that know the
+    /// same encode equal parts the same, whichever replica each learns as.
     pub fn parts(&self, n: usize) -> Vec<SemanticMemory> {
         let n = n.max(1);
-        let mut parts = vec![SemanticMemory { concepts: BTreeMap::new(), domains: self.domains.clone() }; n];
-        for (name, c) in &self.concepts {
-            let h = blake3::hash(name.as_bytes());
-            let i = (u64::from_le_bytes(h.as_bytes()[..8].try_into().expect("8 bytes")) % n as u64) as usize;
-            parts[i].concepts.insert(name.clone(), c.clone());
+        let empty = SemanticMemory {
+            tallies: BTreeMap::new(),
+            domains: self.domains.clone(),
+            replica: LEGACY_REPLICA,
+            concepts: BTreeMap::new(),
+        };
+        let mut parts = vec![empty; n];
+        for (replica, concepts) in &self.tallies {
+            for (name, c) in concepts {
+                let h = blake3::hash(name.as_bytes());
+                let i = (u64::from_le_bytes(h.as_bytes()[..8].try_into().expect("8 bytes")) % n as u64) as usize;
+                parts[i].tallies.entry(*replica).or_default().insert(name.clone(), c.clone());
+            }
+        }
+        for part in &mut parts {
+            part.recount();
         }
         parts
     }
