@@ -23,12 +23,19 @@
 //!   every time the effect followed and at none of the times it did not, or the other way
 //!   round. That fact is the effect's *condition*. Plans then count on the effect only where
 //!   the condition holds, which is a schema with one more precondition (see
-//!   [`crate::planner`]). A later case that contradicts it removes the condition.
+//!   [`crate::planner`]). A later case that contradicts it removes the condition. Conditions
+//!   only narrow effects the schema already has: an effect that mostly fails to follow is not
+//!   brought back by finding a situation where it did, which would make plans hopeful on the
+//!   strength of a coincidence.
 //!
 //! Conditions are held to a simplicity prior, so that one coincidence is not explained by
 //! another: only facts about the action's own arguments count (`edited(notepad)` for
-//! `open(notepad)`, never `window(sheets)`), and of several that would do, the first in order
-//! is taken. A miss counts only when the action did something else it is known for, so a
+//! `open(notepad)`, never `window(sheets)`), and when the effect is also about things the action
+//! does not name, the fact has to be about one of those too (the ball found in the kitchen
+//! after `drive(cellar,kitchen)` depends on something about the ball, not on where the book
+//! is), and it takes [`OTHER_THINGS_MISSES`] cases against such an effect instead of one, since an
+//! action could have effects on everything around it and more of them meet a condition by
+//! chance. Of several facts that would do, the first in order is taken. A miss counts only when the action did something else it is known for, so a
 //! crash or a pop-up that stops the whole action is not taken for a condition.
 //!
 //! The world model (see [`crate::world`]) makes the same distinction for changes to things an
@@ -53,6 +60,9 @@ pub const LATER_EFFECT_FOLLOWS: u32 = 2;
 /// How much likelier a candidate found later has to be to follow the action than other
 /// actions (its contingency, see [`Background`]).
 pub const MIN_CONTINGENCY: f32 = 0.5;
+/// Cases where an effect about things the action does not name failed to follow, before Sigma
+/// looks for a condition for it (one is enough for an effect about the action's own arguments).
+pub const OTHER_THINGS_MISSES: u32 = 2;
 /// Largest chance that a candidate found later followed as often as it did only at the rate it
 /// comes about under other actions (a binomial test).
 pub const MAX_CHANCE_LEVEL: f64 = 0.01;
@@ -64,6 +74,9 @@ const MAX_WATCHED: usize = 1024;
 struct Candidate {
     /// Among the changes of the first case the schema was learned from.
     original: bool,
+    /// Its cases were watched on this device from the first (not a schema restored with its
+    /// effects only), so its counts can be judged.
+    watched: bool,
     /// Times the action worked while the fact did not hold already.
     chances: u32,
     /// Of those, the times it followed.
@@ -105,6 +118,7 @@ impl Causes {
                 f.clone(),
                 Candidate {
                     original: true,
+                    watched: true,
                     chances: 1,
                     followed: 1,
                     held_when_followed: Some(facts(before)),
@@ -135,6 +149,7 @@ impl Causes {
                 self.candidates.insert(
                     f.clone(),
                     Candidate {
+                        watched: true,
                         held_when_followed: None,
                         seen_when_followed: Some(BTreeSet::new()),
                         ..Default::default()
@@ -171,15 +186,17 @@ impl Causes {
     }
 
     /// The candidates that are effects of their own, every time: established, and followed at
-    /// least half of the times they could have. One found after the first case also has to
-    /// follow this action much more often than it comes about under other actions, more often
-    /// than chance would explain (a clock that ticks whatever Sigma does is no effect of
-    /// anything): `elsewhere(f)` is how often it does, unknown until other actions have been
-    /// seen where it could have.
+    /// least half of the times they could have (a time when it held already is no case against
+    /// it). One found after the first case also has to follow this action much more often than
+    /// it comes about under other actions, more often than chance would explain (a clock that
+    /// ticks whatever Sigma does is no effect of anything): `elsewhere(f)` is how often it does,
+    /// unknown until other actions have been seen where it could have. A candidate whose cases
+    /// were not watched on this device (a schema restored after a restart) is not judged here:
+    /// the schema's own effect counts keep or drop it (see [`crate::planner`]).
     pub(crate) fn effects(&self, elsewhere: impl Fn(&Fact) -> Option<f32>) -> Vec<Fact> {
         self.candidates
             .iter()
-            .filter(|(_, c)| c.established() && 2 * c.followed >= c.chances)
+            .filter(|(_, c)| c.watched && c.established() && 2 * c.followed >= c.chances)
             .filter(|(f, c)| {
                 c.original
                     || elsewhere(f).is_some_and(|r| {
@@ -201,14 +218,24 @@ impl Causes {
     /// arguments `args` that tells the two apart (see the module docs). With no arguments, any
     /// fact may tell them apart.
     pub(crate) fn conditions(&self, args: &[&str]) -> BTreeMap<Fact, Fact> {
-        let relevant = |atom: &str| {
-            args.is_empty() || crate::lifted::split_call(atom).is_some_and(|(_, a)| a.iter().any(|x| args.contains(x)))
-        };
         let mut out = BTreeMap::new();
         for (f, c) in &self.candidates {
-            if !c.established() || c.followed == 0 || c.misses() == 0 {
+            // The things the effect is about that the action does not name (the ball found in the
+            // kitchen after driving there): a condition has to be about them too, or it is a
+            // coincidence about something else (the book in the cellar).
+            let effect_things = things(&f.0);
+            let others: Vec<&str> = effect_things.iter().copied().filter(|x| !args.contains(x)).collect();
+            // Such an effect is one of many an action could have on all the things around it, so
+            // more of them meet a condition by chance: it takes more cases against it.
+            let needed = if others.is_empty() { 1 } else { OTHER_THINGS_MISSES };
+            if !c.established() || c.followed == 0 || c.misses() < needed {
                 continue;
             }
+            let relevant = |atom: &str| {
+                let own = things(atom);
+                (args.is_empty() || own.iter().any(|x| args.contains(x)))
+                    && (others.is_empty() || own.iter().any(|x| others.contains(x)))
+            };
             let (Some(held_f), Some(seen_f), Some(held_m)) =
                 (&c.held_when_followed, &c.seen_when_followed, &c.held_when_missed)
             else {
@@ -346,6 +373,12 @@ fn ln_factorial(n: u32) -> f64 {
         + 1.0 / (1260.0 * x3 * x2)
 }
 
+/// The things an atom is about: its arguments (`found(kitchen,ball)` is about the kitchen and
+/// the ball), none for an atom without them.
+fn things(atom: &str) -> Vec<&str> {
+    crate::lifted::split_call(atom).map(|(_, a)| a).unwrap_or_default()
+}
+
 fn facts(state: &State) -> BTreeSet<Fact> {
     state.iter().take(MAX_SEEN).map(|(a, x)| (a.clone(), *x)).collect()
 }
@@ -431,6 +464,7 @@ mod tests {
         c.candidates.insert(
             window.clone(),
             Candidate {
+                watched: true,
                 chances: 3000,
                 followed: 3000,
                 held_when_followed: Some(BTreeSet::new()),
@@ -442,6 +476,62 @@ mod tests {
         // And noise, at the rate it has anywhere, is still no effect with as many cases.
         c.candidates.get_mut(&window).unwrap().followed = 1520;
         assert!(!c.effects(|_| Some(0.5)).contains(&window));
+    }
+
+    /// An effect about something the action does not name (driving to the kitchen and the ball
+    /// being found there) only takes a condition about that thing, never one about something
+    /// else that happened to tell the cases apart (where the book was).
+    #[test]
+    fn a_condition_is_about_what_the_effect_is_about() {
+        let robot = fact("robot(kitchen)", 1);
+        let ball = fact("found(kitchen,ball)", 1);
+        let mut c = Causes::first(&state(&["gripping(ball)", "found(cellar,book)"]), &[robot.clone(), ball.clone()]);
+        c.worked(
+            &state(&["found(cellar,book)", "gripping(ball)"]),
+            &state(&["robot(kitchen)", "found(kitchen,ball)"]),
+            &[robot.clone(), ball.clone()],
+        );
+        // Without the ball, and with the book elsewhere (twice, as an effect on something the
+        // action does not name takes): the book tells the cases apart as well as the ball
+        // does, but only the ball is about the effect.
+        let miss = |c: &mut Causes| {
+            c.worked(
+                &state(&["found(attic,book)"]),
+                &state(&["found(attic,book)", "robot(kitchen)"]),
+                std::slice::from_ref(&robot),
+            )
+        };
+        miss(&mut c);
+        miss(&mut c);
+        let conditions = c.conditions(&["cellar", "kitchen"]);
+        assert_eq!(conditions.get(&ball), None, "gripping(ball) names no room of the action: {conditions:?}");
+        assert!(conditions.values().all(|g| !g.0.contains("book")), "{conditions:?}");
+        // A fact about both the ball and the action's rooms does tell it, once there are two
+        // cases against the effect.
+        let mut c = Causes::first(&state(&["found(cellar,ball)"]), &[robot.clone(), ball.clone()]);
+        miss(&mut c);
+        assert_eq!(c.conditions(&["cellar", "kitchen"]).get(&ball), None, "one case against it is not enough");
+        miss(&mut c);
+        assert_eq!(c.conditions(&["cellar", "kitchen"]).get(&ball), Some(&fact("found(cellar,ball)", 1)));
+    }
+
+    /// A schema restored after a restart has its effects but not their cases: its counts are
+    /// not judged here, so it learns as the schema's own counts say, the same as on a device
+    /// that never restarted.
+    #[test]
+    fn effects_restored_without_their_cases_are_not_judged() {
+        let printed = fact("printed", 1);
+        let tick = fact("tick", 1);
+        let mut c = Causes::unwatched(&[printed.clone(), tick.clone()], 2);
+        c.worked(&state(&[]), &state(&["printed"]), std::slice::from_ref(&printed));
+        assert!(c.effects(|_| Some(0.0)).is_empty(), "{:?}", c.effects(|_| Some(0.0)));
+        // Watched from the first case, an effect that held already is no case against it.
+        let front = fact("front(paint)", 1);
+        let mut c = Causes::first(&state(&[]), std::slice::from_ref(&front));
+        for _ in 0..3 {
+            c.worked(&state(&["front(paint)"]), &state(&["front(paint)", "saved(paint)"]), &[]);
+        }
+        assert_eq!(c.effects(|_| None), vec![front]);
     }
 
     /// The window opening was hidden the first time (it was open already); it is an effect

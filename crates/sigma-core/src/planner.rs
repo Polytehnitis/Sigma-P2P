@@ -363,7 +363,8 @@ impl ActionSchemas {
 
     /// The effects of `action`'s learned schema that follow only where a fact holds, with that
     /// fact (see [`crate::causes`]). Plans count on such an effect only where its condition
-    /// holds.
+    /// holds. Only effects the schema already has get conditions: a condition makes plans more
+    /// careful about an effect, never more hopeful about one that mostly fails to follow.
     pub fn conditions(&self, action: &str) -> BTreeMap<Fact, Fact> {
         let Some(s) = self.schemas.get(action).filter(|s| !s.declared) else { return BTreeMap::new() };
         let Some(causes) = self.causes.0.get(action) else { return BTreeMap::new() };
@@ -513,8 +514,8 @@ impl ActionSchemas {
             let mut effects: BTreeSet<Fact> =
                 counts.iter().filter(|(_, &n)| 2 * n >= *times).map(|(f, _)| f.clone()).collect();
             // Telling causes from coincidences (see [`crate::causes`]): an effect hidden the
-            // first time (it held already) is one once it keeps following, and an effect that
-            // only follows in some situations stays, with the fact those situations share.
+            // first time (it held already) is one once it keeps following. Which effects only
+            // follow in some situations is asked when planning ([`ActionSchemas::conditions`]).
             let causes = self
                 .causes
                 .0
@@ -524,8 +525,6 @@ impl ActionSchemas {
             let background = &mut self.causes.1;
             causes.candidates().for_each(|f| background.watch(f));
             effects.extend(causes.effects(|f| background.elsewhere(action, f)));
-            let args = crate::lifted::split_call(action).map(|c| c.1).unwrap_or_default();
-            effects.extend(causes.conditions(&args).into_keys());
             s.effects = effects.into_iter().take(MAX_FACTS).collect();
             s.trials += 1;
             s.successes += 1;
