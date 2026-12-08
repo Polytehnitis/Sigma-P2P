@@ -150,6 +150,59 @@ pub fn normalize(text: &str) -> String {
     text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
+/// Text folded for matching (lower case, curly apostrophes straight), with where each of its
+/// bytes came from, so that what is found in the folded text is cut out of the text as said.
+///
+/// A position in the folded text is never a position in the original: lower case is longer or
+/// shorter in UTF-8 for some letters ('İ' is 2 bytes and "i̇" 3, 'ẞ' 3 and 'ß' 2, the Kelvin
+/// sign 3 and 'k' 1), and '’' is 3 bytes where '\'' is 1. Cutting the original at a folded
+/// position corrupts it, or panics in the middle of a character.
+pub struct Folded<'a> {
+    original: &'a str,
+    folded: String,
+    /// For each byte of `folded`, and one past its end, where the character it was folded
+    /// from begins in `original`.
+    from: Vec<usize>,
+}
+
+impl<'a> Folded<'a> {
+    pub fn new(original: &'a str) -> Self {
+        let mut folded = String::with_capacity(original.len());
+        let mut from = Vec::with_capacity(original.len() + 1);
+        for (at, c) in original.char_indices() {
+            let before = folded.len();
+            match c {
+                '’' | '‘' => folded.push('\''),
+                c => folded.extend(c.to_lowercase()),
+            }
+            from.extend(std::iter::repeat_n(at, folded.len() - before));
+        }
+        from.push(original.len());
+        Folded { original, folded, from }
+    }
+
+    /// The folded text.
+    pub fn as_str(&self) -> &str {
+        &self.folded
+    }
+
+    /// Where folded position `i` is in the original: the start of the character it came from.
+    pub fn original_at(&self, i: usize) -> usize {
+        self.from[i.min(self.folded.len())]
+    }
+
+    /// The original text that folded positions `a..b` came from.
+    pub fn original(&self, a: usize, b: usize) -> &'a str {
+        let (a, b) = (self.original_at(a), self.original_at(b));
+        &self.original[a..b.max(a)]
+    }
+
+    /// The original text from folded position `a` on.
+    pub fn original_from(&self, a: usize) -> &'a str {
+        &self.original[self.original_at(a)..]
+    }
+}
+
 /// Light suffix stripping, enough to tie "mounted", "mounting" and "mounts" to "mount", then
 /// a few synonyms. Other words for the same thing are found in WordNet when matching
 /// (see [`Utterance::match_words`]).

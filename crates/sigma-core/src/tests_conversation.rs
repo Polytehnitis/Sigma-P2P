@@ -474,3 +474,15 @@ fn saying_who_someone_is_settles_he_or_she() {
     let r = e.converse("He left.");
     assert_ne!(r.resolved, "Tala left.", "{}", r.text);
 }
+
+/// What "tell me about …" is about is cut from the words as said, whatever their letters: the
+/// Kelvin sign is 3 bytes and its lower case 'k' 1, so a cut at a place found in a lowercased
+/// copy lands two bytes off.
+#[test]
+fn tell_me_about_keeps_the_words_as_said() {
+    use crate::conversation::tell_me_about;
+    assert_eq!(tell_me_about("Tal\u{212A} about Paris"), Some("Paris".into()));
+    assert_eq!(tell_me_about("Tell me about İzmir?"), Some("İzmir".into()));
+    assert_eq!(tell_me_about("TELL ME ABOUT ẞtraße"), Some("ẞtraße".into()));
+    assert_eq!(tell_me_about("Tell me about Jürgen’s dog"), Some("Jürgen’s dog".into()));
+}
