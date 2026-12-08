@@ -17,11 +17,23 @@
 //!   decomposed operator (see [`crate::operators`]) is a step that achieves its completion
 //!   goal, as an HTN method. Actions the user asks for in so many words ("open notepad") are
 //!   learned from too.
-//! * **Search.** A* forward from the current working memory, guided by the additive heuristic
-//!   of the relaxed problem (each fact's cheapest support, ignoring what actions undo): the
-//!   means-ends differences between a state and the goal, weighed by what it takes to remove
-//!   them. A goal no chain of actions can reach is reported at once, without search. Search
-//!   is bounded ([`MAX_EXPANSIONS`] states, [`MAX_PLAN_LENGTH`] steps).
+//! * **Search.** Best-first (A*-ordered) search forward from the current working memory,
+//!   guided by a heuristic of the relaxed problem (each fact's cheapest support, ignoring what
+//!   actions undo): the means-ends differences between a state and the goal, weighed by what
+//!   it takes to remove them. Which relaxed estimate is used is [`Heuristic`]:
+//!   - [`Heuristic::Additive`] (the default) sums the costs of the unmet goal facts and of a
+//!     step's preconditions (h_add). It is well informed and fast, but it counts a step that
+//!     serves two facts twice, so it can overestimate: it is **not admissible**, and the plan
+//!     it finds is a good one, not necessarily the cheapest.
+//!   - [`Heuristic::Max`] takes the dearest of them instead (h_max). It never overestimates,
+//!     so the search is A* proper and returns the **cheapest plan within the bounds**, at the
+//!     price of expanding more states.
+//!
+//!   A goal no chain of actions can reach is reported at once, without search. Search is
+//!   bounded ([`MAX_EXPANSIONS`] states, [`MAX_PLAN_LENGTH`] steps). Because of the step
+//!   bound, a state reached again is pruned only when an earlier path to it was at most as
+//!   cheap *and* at most as long: a cheaper-or-equal but longer path has fewer steps left, so
+//!   it does not stand in for a shorter one.
 //! * **Execution and monitoring.** The plan's first step is selected and the plan is kept.
 //!   Each later cycle that still impasses takes the next step if its preconditions hold, and
 //!   plans again from where things stand when they do not (an action failed, or the world
@@ -42,6 +54,12 @@
 //!   hold and tries an action it never took about the same things, once per state of those
 //!   things, and learns from what it did (`explore`, on by default; never an action that needs
 //!   the user's confirmation).
+//!
+//! * **What is kept.** Schemas are stored on this device (see [`crate::storage`]), and so is
+//!   what learning them has counted beyond the schemas themselves (how often each effect
+//!   followed, the preconditions earlier actions had brought about, near-miss suspects and
+//!   what stops actions; see [`ActionSchemas::learning_bytes`]), so a restart does not
+//!   make Sigma learn them again from scratch.
 //!
 //! Planning only ever *selects* one of the node's own actions, so a planned action goes
 //! through the same confirmations and undo as any other.
@@ -184,8 +202,9 @@ impl ActionSchema {
 pub struct ActionSchemas {
     schemas: BTreeMap<String, ActionSchema>,
     /// For each learned schema, how often each of its effects followed, of the times it
-    /// worked. Kept on this device only (not stored or synced); a schema without counts starts
-    /// from its effects.
+    /// worked. Kept on this device only (stored beside the schemas, see
+    /// [`ActionSchemas::learning_bytes`], never synced); a schema without counts starts from
+    /// its effects.
     #[serde(skip)]
     counts: EffectCounts,
     /// For each learned schema, the preconditions that earlier actions had brought about when
@@ -204,9 +223,23 @@ pub struct ActionSchemas {
     blockers: Blockers,
 }
 
+/// What learning schemas has counted beyond the schemas themselves: the bookkeeping fields of
+/// [`ActionSchemas`], stored under a key of their own so that the schemas' own stored form
+/// stays as it was (see [`ActionSchemas::learning_bytes`]).
+#[derive(Default, Serialize, Deserialize)]
+struct SchemaLearning {
+    counts: EffectCounts,
+    supported: EffectCounts,
+    suspects: EffectCounts,
+    blockers: Blockers,
+}
+
+/// Most kinds of action whose blockers are remembered.
+const MAX_BLOCKER_KINDS: usize = MAX_SCHEMAS;
+
 /// Facts that stop actions of a kind from working (a pop-up in front stops every
 /// `desktop.open`), by action name without arguments.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Blockers {
     /// The facts that held at some time an action of the kind worked.
     worked: BTreeMap<String, BTreeSet<String>>,
@@ -233,7 +266,7 @@ fn kind_of(action: &str) -> &str {
 }
 
 /// How often each effect of a learned schema followed: (times it worked, count by effect).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct EffectCounts(BTreeMap<String, (u32, BTreeMap<Fact, u32>)>);
 
 impl PartialEq for EffectCounts {
@@ -263,6 +296,23 @@ impl ActionSchemas {
     /// Adds or replaces a declared schema.
     pub fn declare(&mut self, schema: ActionSchema) -> Result<(), &'static str> {
         let schema = ActionSchema { declared: true, ..schema };
+        schema.validate()?;
+        if !self.schemas.contains_key(&schema.action) && self.schemas.len() >= MAX_SCHEMAS {
+            return Err("too many action schemas");
+        }
+        self.schemas.insert(schema.action.clone(), schema);
+        Ok(())
+    }
+
+    /// Adds a schema the host suggests but does not vouch for: what the action needs and does
+    /// is as given, but how reliable it is, is learned (Laplace's rule over the times it is
+    /// taken, a half before any), and observation revises it as it does a learned schema. A
+    /// declared schema is instead trusted until it is seen to fail. Not over a declared one.
+    pub fn propose(&mut self, schema: ActionSchema) -> Result<(), &'static str> {
+        if self.schemas.get(&schema.action).is_some_and(|s| s.declared) {
+            return Err("the action has a declared schema");
+        }
+        let schema = ActionSchema { declared: false, ..schema };
         schema.validate()?;
         if !self.schemas.contains_key(&schema.action) && self.schemas.len() >= MAX_SCHEMAS {
             return Err("too many action schemas");
@@ -446,6 +496,67 @@ impl ActionSchemas {
         }
         s
     }
+
+    /// What learning the schemas has counted beyond the schemas themselves (effect counts,
+    /// supported preconditions, near-miss suspects, blockers), to store beside them. Without
+    /// it a restarted node would start each schema's counts again from its effects, forget
+    /// which preconditions a teacher had set up, and have to fail again before it knew what
+    /// blocks an action.
+    pub fn learning_bytes(&self) -> Vec<u8> {
+        let learning = SchemaLearning {
+            counts: self.counts.clone(),
+            supported: self.supported.clone(),
+            suspects: self.suspects.clone(),
+            blockers: self.blockers.clone(),
+        };
+        postcard::to_allocvec(&learning).unwrap_or_default()
+    }
+
+    /// Takes over stored learning state ([`Self::learning_bytes`]), bounded: counts for
+    /// schemas this node no longer holds, over-long names and anything past the limits are
+    /// dropped. Unreadable bytes change nothing.
+    pub fn load_learning(&mut self, bytes: &[u8]) {
+        let Ok(mut l) = postcard::from_bytes::<SchemaLearning>(bytes) else { return };
+        let fact_ok = |(a, x): &Fact| !a.is_empty() && a.len() <= MAX_NAME && *x <= u16::MAX as usize;
+        let keep = |c: &mut EffectCounts| {
+            c.0.retain(|action, (_, facts)| {
+                facts.retain(|f, _| fact_ok(f));
+                while facts.len() > MAX_FACTS {
+                    facts.pop_last();
+                }
+                self.schemas.get(action).is_some_and(|s| !s.declared)
+            });
+        };
+        keep(&mut l.counts);
+        keep(&mut l.supported);
+        keep(&mut l.suspects);
+        let name_ok = |a: &String| !a.is_empty() && a.len() <= MAX_NAME;
+        let b = &mut l.blockers;
+        b.worked.retain(|k, atoms| {
+            atoms.retain(name_ok);
+            while atoms.len() > MAX_WORKED_FACTS {
+                atoms.pop_last();
+            }
+            name_ok(k)
+        });
+        b.suspects.retain(|k, (_, atoms)| {
+            atoms.retain(name_ok);
+            while atoms.len() > MAX_WORKED_FACTS {
+                atoms.pop_last();
+            }
+            name_ok(k)
+        });
+        while b.worked.len() > MAX_BLOCKER_KINDS {
+            b.worked.pop_last();
+        }
+        while b.suspects.len() > MAX_BLOCKER_KINDS {
+            b.suspects.pop_last();
+        }
+        self.counts = l.counts;
+        self.supported = l.supported;
+        self.suspects = l.suspects;
+        self.blockers = l.blockers;
+    }
 }
 
 /// One step of a plan.
@@ -475,9 +586,44 @@ impl Plan {
     }
 }
 
-/// Cheapest cost of each fact in the relaxed problem (deletes ignored), from `state`: the
+/// Which estimate of the cost still to go guides the search (see the module docs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Heuristic {
+    /// h_add: a step's relaxed cost is its own plus the sum of its preconditions' costs, and a
+    /// state's is the sum over the unmet goal facts. Informative, but not admissible (a step
+    /// serving two facts is counted twice), so the plan found need not be the cheapest. The
+    /// default.
+    #[default]
+    Additive,
+    /// h_max: the dearest precondition instead of their sum, and the dearest unmet goal fact.
+    /// Admissible: it never overestimates, so the search returns the cheapest plan of at most
+    /// [`MAX_PLAN_LENGTH`] steps (when it finishes within [`MAX_EXPANSIONS`] states).
+    Max,
+}
+
+impl Heuristic {
+    /// How the costs of several facts needed together combine.
+    fn combine(self, a: f32, b: f32) -> f32 {
+        match self {
+            Heuristic::Additive => a + b,
+            Heuristic::Max => a.max(b),
+        }
+    }
+}
+
+/// Cheapest cost of each fact in the relaxed problem (deletes ignored), from `state`, under the
 /// additive heuristic. Facts that hold already cost 0.
 fn relaxed_costs(schemas: &[&ActionSchema], state: &State, dynamics: &Dynamics) -> HashMap<Fact, f32> {
+    relaxed_costs_with(schemas, state, dynamics, Heuristic::Additive)
+}
+
+/// [`relaxed_costs`] under `h`: the preconditions of a step combine as `h` says.
+fn relaxed_costs_with(
+    schemas: &[&ActionSchema],
+    state: &State,
+    dynamics: &Dynamics,
+    h: Heuristic,
+) -> HashMap<Fact, f32> {
     let mut cost: HashMap<Fact, f32> = state.iter().map(|(a, x)| ((a.clone(), *x), 0.0)).collect();
     let of = |cost: &HashMap<Fact, f32>, f: &Fact| {
         if holds(state, f) {
@@ -491,7 +637,8 @@ fn relaxed_costs(schemas: &[&ActionSchema], state: &State, dynamics: &Dynamics) 
     loop {
         let mut changed = false;
         for s in schemas {
-            let Some(pre) = s.preconditions.iter().try_fold(0.0, |acc, f| of(&cost, f).map(|c| acc + c)) else {
+            let Some(pre) = s.preconditions.iter().try_fold(0.0, |acc, f| of(&cost, f).map(|c| h.combine(acc, c)))
+            else {
                 continue;
             };
             let c = pre + s.cost();
@@ -506,20 +653,26 @@ fn relaxed_costs(schemas: &[&ActionSchema], state: &State, dynamics: &Dynamics) 
             }
         }
         // What laws and processes bring about from what is reachable (see [`crate::world`]).
-        changed |= dynamics.relax(&mut cost);
+        changed |= dynamics.relax_with(&mut cost, h == Heuristic::Max);
         if !changed {
             return cost;
         }
     }
 }
 
-fn heuristic(schemas: &[&ActionSchema], state: &State, goal: &[Fact], dynamics: &Dynamics) -> Option<f32> {
+fn heuristic(
+    schemas: &[&ActionSchema],
+    state: &State,
+    goal: &[Fact],
+    dynamics: &Dynamics,
+    h: Heuristic,
+) -> Option<f32> {
     let unmet: Vec<&Fact> = goal.iter().filter(|f| !holds(state, f)).collect();
     if unmet.is_empty() {
         return Some(0.0);
     }
-    let cost = relaxed_costs(schemas, state, dynamics);
-    unmet.iter().try_fold(0.0, |acc, f| cost.get(*f).map(|c| acc + c))
+    let cost = relaxed_costs_with(schemas, state, dynamics, h);
+    unmet.iter().try_fold(0.0, |acc, f| cost.get(*f).map(|c| h.combine(acc, *c)))
 }
 
 /// [`heuristic`] for one search, with its schemas and goal compiled once: facts are numbered,
@@ -537,10 +690,11 @@ struct Relaxed<'a> {
     /// Each schema's preconditions, effects and cost.
     steps: Vec<(Vec<usize>, Vec<usize>, f32)>,
     goal: Vec<usize>,
+    h: Heuristic,
 }
 
 impl<'a> Relaxed<'a> {
-    fn new(schemas: &[&'a ActionSchema], goal: &'a [Fact], dynamics: &'a Dynamics) -> Self {
+    fn new(schemas: &[&'a ActionSchema], goal: &'a [Fact], dynamics: &'a Dynamics, h: Heuristic) -> Self {
         let mut atom_ids: HashMap<&'a str, usize> = HashMap::new();
         let mut fact_ids: HashMap<(usize, usize), usize> = HashMap::new();
         let mut atoms = Vec::new();
@@ -564,7 +718,7 @@ impl<'a> Relaxed<'a> {
             })
             .collect();
         let goal = goal.iter().map(&mut id).collect();
-        Relaxed { dynamics, atoms, facts, steps, goal }
+        Relaxed { dynamics, atoms, facts, steps, goal, h }
     }
 
     fn heuristic(&self, state: &State) -> Option<f32> {
@@ -602,7 +756,7 @@ impl<'a> Relaxed<'a> {
                             cost[f]
                         }
                     };
-                    let Some(p) = pre.iter().try_fold(0.0, |acc, &f| of(f).map(|c| acc + c)) else {
+                    let Some(p) = pre.iter().try_fold(0.0, |acc, &f| of(f).map(|c| self.h.combine(acc, c))) else {
                         continue;
                     };
                     let c = p + step_cost;
@@ -627,7 +781,7 @@ impl<'a> Relaxed<'a> {
                     map.insert((self.atoms[a].to_string(), x), c);
                 }
             }
-            let changed = self.dynamics.relax(&mut map);
+            let changed = self.dynamics.relax_with(&mut map, self.h == Heuristic::Max);
             for (f, &(a, x)) in self.facts.iter().enumerate() {
                 cost[f] = map.remove(&(self.atoms[a].to_string(), x));
             }
@@ -636,7 +790,7 @@ impl<'a> Relaxed<'a> {
                 break;
             }
         }
-        self.goal.iter().filter(|&&f| !holds[f]).try_fold(0.0, |acc, &f| cost[f].map(|c| acc + c))
+        self.goal.iter().filter(|&&f| !holds[f]).try_fold(0.0, |acc, &f| cost[f].map(|c| self.h.combine(acc, c)))
     }
 }
 
@@ -662,11 +816,19 @@ impl PartialOrd for Open {
     }
 }
 
-/// A* search for the cheapest plan from `start` to a state where every fact of `goal` holds.
-/// `None` when no plan of at most [`MAX_PLAN_LENGTH`] steps is found within
-/// [`MAX_EXPANSIONS`] states. A goal that already holds gives an empty plan.
+/// Best-first search, guided by the additive heuristic, for a plan from `start` to a state
+/// where every fact of `goal` holds. The heuristic is not admissible, so the plan need not be
+/// the cheapest; [`plan_optimal`] finds the cheapest. `None` when no plan of at most
+/// [`MAX_PLAN_LENGTH`] steps is found within [`MAX_EXPANSIONS`] states. A goal that already
+/// holds gives an empty plan.
 pub fn plan(schemas: &[&ActionSchema], start: &State, goal: &[Fact]) -> Option<Plan> {
     plan_where(schemas, start, goal, |_, _| true)
+}
+
+/// A* with the admissible h_max heuristic: the cheapest plan of at most [`MAX_PLAN_LENGTH`]
+/// steps from `start` to `goal`, when the search finishes within [`MAX_EXPANSIONS`] states.
+pub fn plan_optimal(schemas: &[&ActionSchema], start: &State, goal: &[Fact]) -> Option<Plan> {
+    plan_search(schemas, start, goal, &BTreeSet::new(), &Dynamics::default(), Heuristic::Max, |_, _| true)
 }
 
 /// [`plan`], taking a step only in the states where `allowed(schema, state)` says it may be
@@ -704,33 +866,89 @@ pub fn plan_in(
     dynamics: &Dynamics,
     allowed: impl Fn(&ActionSchema, &State) -> bool,
 ) -> Option<Plan> {
+    plan_search(schemas, start, goal, unknown_atoms, dynamics, Heuristic::Additive, allowed)
+}
+
+/// Whether reaching a state at cost `g` in `depth` steps is no better than a way already found
+/// (`labels`, one per path kept): one at most as cheap and at most as long. A path as cheap
+/// but shorter is kept, since it has more of [`MAX_PLAN_LENGTH`] left.
+fn dominated(labels: &[(f32, usize)], g: f32, depth: usize) -> bool {
+    labels.iter().any(|&(b, d)| b <= g + 1e-6 && d <= depth)
+}
+
+/// How far one search may go: at most `steps` steps in a plan, and `expansions` states
+/// expanded. The engine's own searches keep to [`MAX_PLAN_LENGTH`] and [`MAX_EXPANSIONS`] (the
+/// default); a host that plans over a bigger space of its own, such as a map of the states
+/// of a game, may allow more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bounds {
+    pub steps: usize,
+    pub expansions: usize,
+}
+
+impl Default for Bounds {
+    fn default() -> Self {
+        Bounds { steps: MAX_PLAN_LENGTH, expansions: MAX_EXPANSIONS }
+    }
+}
+
+/// [`plan_in`] guided by heuristic `h`: with [`Heuristic::Max`], an A* search that returns the
+/// cheapest plan within the bounds.
+pub fn plan_search(
+    schemas: &[&ActionSchema],
+    start: &State,
+    goal: &[Fact],
+    unknown_atoms: &BTreeSet<String>,
+    dynamics: &Dynamics,
+    h: Heuristic,
+    allowed: impl Fn(&ActionSchema, &State) -> bool,
+) -> Option<Plan> {
+    plan_search_within(schemas, start, goal, unknown_atoms, dynamics, h, Bounds::default(), allowed)
+}
+
+/// [`plan_search`] within `bounds` instead of the engine's own.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_search_within(
+    schemas: &[&ActionSchema],
+    start: &State,
+    goal: &[Fact],
+    unknown_atoms: &BTreeSet<String>,
+    dynamics: &Dynamics,
+    h: Heuristic,
+    bounds: Bounds,
+    allowed: impl Fn(&ActionSchema, &State) -> bool,
+) -> Option<Plan> {
     let mut start = start.clone();
     dynamics.close(&mut start);
     for atom in unknown_atoms {
         start.entry(atom.clone()).or_insert(UNKNOWN);
     }
     let start = &start;
-    let relaxed = Relaxed::new(schemas, goal, dynamics);
+    let relaxed = Relaxed::new(schemas, goal, dynamics, h);
     let heuristic = |state: &State| {
-        let h = relaxed.heuristic(state);
+        let estimate = relaxed.heuristic(state);
         debug_assert!(
-            match (h, heuristic(schemas, state, goal, dynamics)) {
+            match (estimate, heuristic(schemas, state, goal, dynamics, h)) {
                 (Some(a), Some(b)) => (a - b).abs() <= 1e-4 * b.abs().max(1.0),
                 (a, b) => a.is_none() && b.is_none(),
             },
             "the compiled heuristic differs from the plain one"
         );
-        h
+        estimate
     };
     let h0 = heuristic(start)?;
     // Nodes: state, parent, schema taken, cost so far, depth.
     let mut nodes: Vec<(State, usize, usize, f32, usize)> = vec![(start.clone(), usize::MAX, usize::MAX, 0.0, 0)];
-    let mut best: HashMap<State, f32> = HashMap::from([(start.clone(), 0.0)]);
+    // For each state, the (cost, depth) of every path to it that no other is at least as good
+    // in both: under the step bound, a cheaper but longer path does not stand in for a
+    // shorter one.
+    let mut best: HashMap<State, Vec<(f32, usize)>> = HashMap::from([(start.clone(), vec![(0.0, 0)])]);
     let mut open = BinaryHeap::from([Open { f: h0, g: 0.0, node: 0 }]);
     let mut expanded = 0;
     while let Some(Open { g, node, .. }) = open.pop() {
         let (state, _, _, _, depth) = nodes[node].clone();
-        if best.get(&state).is_some_and(|&b| b < g - 1e-6) {
+        // A better way here was found since this one was queued.
+        if best.get(&state).is_some_and(|labels| !labels.contains(&(g, depth))) {
             continue;
         }
         if goal.iter().all(|f| holds(&state, f)) {
@@ -749,10 +967,10 @@ pub fn plan_in(
             return Some(Plan { goal: goal.to_vec(), steps, cost: g, expanded });
         }
         expanded += 1;
-        if expanded > MAX_EXPANSIONS {
+        if expanded > bounds.expansions {
             return None;
         }
-        if depth >= MAX_PLAN_LENGTH {
+        if depth >= bounds.steps {
             continue;
         }
         for (i, s) in schemas.iter().enumerate() {
@@ -775,13 +993,15 @@ pub fn plan_in(
             // A step that does nothing but let time pass is better taken as waiting.
             let idle = !s.effects.is_empty() && s.effects.iter().all(|f| holds(&state, f));
             let g2 = g + s.cost() + ASSUME_COST * assumed as f32 + if idle { IDLE_COST } else { 0.0 };
-            if best.get(&next).is_some_and(|&b| b <= g2 + 1e-6) {
+            if best.get(&next).is_some_and(|labels| dominated(labels, g2, depth + 1)) {
                 continue;
             }
-            let Some(h) = heuristic(&next) else { continue };
-            best.insert(next.clone(), g2);
+            let Some(estimate) = heuristic(&next) else { continue };
+            let labels = best.entry(next.clone()).or_default();
+            labels.retain(|&(b, d)| !(g2 <= b + 1e-6 && depth < d));
+            labels.push((g2, depth + 1));
             nodes.push((next, node, i, g2, depth + 1));
-            open.push(Open { f: g2 + h, g: g2, node: nodes.len() - 1 });
+            open.push(Open { f: g2 + estimate, g: g2, node: nodes.len() - 1 });
         }
     }
     None
@@ -1234,6 +1454,13 @@ impl SigmaEngine {
                 out.push(ActionSchema::new(op, &[], &[(goal, 1)]));
             }
         }
+        // A learned skill costs what its steps cost, not one step's worth (see
+        // [`crate::hierarchy`]).
+        for s in out.iter_mut() {
+            if let Some(c) = self.learned_skill_cost(&s.action) {
+                s.extra_cost = c - 1.0 / s.reliability().max(0.05);
+            }
+        }
         // What stops an action has to be cleared first, when some action clears it.
         let blockers: Vec<Option<Fact>> = out
             .iter()
@@ -1298,9 +1525,15 @@ impl SigmaEngine {
         let mut schemas = self.with_wait(self.usable_schemas(), &dynamics);
         self.add_building_blocks(&mut schemas);
         let refs: Vec<&ActionSchema> = schemas.iter().collect();
-        let p = plan_in(&refs, &self.planning_state(), &goal, &BTreeSet::new(), &dynamics, |s, state| {
-            self.step_allowed(&s.action, state)
-        })?;
+        let p = plan_search(
+            &refs,
+            &self.planning_state(),
+            &goal,
+            &BTreeSet::new(),
+            &dynamics,
+            self.heuristic,
+            |s, state| self.step_allowed(&s.action, state),
+        )?;
         crate::blocks::unfold(p, &refs).map(|(p, _)| p)
     }
 
@@ -1410,8 +1643,10 @@ impl SigmaEngine {
             let refs: Vec<&ActionSchema> = schemas.iter().collect();
             let goal = [(name.clone(), 1)];
             let plan = |state: &State, goal: &[Fact]| {
-                plan_in(&refs, state, goal, &BTreeSet::new(), &dynamics, |s, at| self.step_allowed(&s.action, at))
-                    .filter(|p| !p.steps.is_empty())
+                plan_search(&refs, state, goal, &BTreeSet::new(), &dynamics, self.heuristic, |s, at| {
+                    self.step_allowed(&s.action, at)
+                })
+                .filter(|p| !p.steps.is_empty())
             };
             // The other goals Sigma was given are planned for too, so that steps toward them
             // are taken while this one waits on something (the toaster put on while the kettle
@@ -1430,8 +1665,10 @@ impl SigmaEngine {
                     if unknown.is_empty() {
                         return None;
                     }
-                    plan_in(&refs, &state, &goal, &unknown, &dynamics, |s, at| self.step_allowed(&s.action, at))
-                        .filter(|p| !p.steps.is_empty())
+                    plan_search(&refs, &state, &goal, &unknown, &dynamics, self.heuristic, |s, at| {
+                        self.step_allowed(&s.action, at)
+                    })
+                    .filter(|p| !p.steps.is_empty())
                 })
             });
             self.plan_failed = if found.is_none() { Some(attempt) } else { None };

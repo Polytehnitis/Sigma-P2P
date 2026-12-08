@@ -11,6 +11,8 @@ async fn node(bootstrap: Vec<sigma_net::EndpointId>, swarm: &str) -> (SkillMeshN
     let dir = std::env::temp_dir().join(format!("sigma-relay-{}", rand_id()));
     std::fs::create_dir_all(&dir).unwrap();
     let store = Arc::new(FactorStore::open(dir.join("sigma_memory.redb")).unwrap());
+    // Strangers admit each other by proof of work (lighter than the default in a debug build).
+    store.set_proof_bits(12);
     let id = store.load_or_create_identity().unwrap();
     let node = SkillMeshNode::spawn(swarm, bootstrap, store).await.unwrap();
     node.endpoint().online().await;

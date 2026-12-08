@@ -60,7 +60,7 @@ fn run(e: &mut SigmaEngine) -> (Vec<String>, Vec<String>) {
 fn regression_keeps_what_no_earlier_step_brings_about() {
     let a = ActionSchema::new("OpenEditor", &[("PcOn", 1)], &[("EditorOpen", 1)]);
     let b = ActionSchema::new("TypeNote", &[("EditorOpen", 1), ("KeyboardOk", 1)], &[("NoteTyped", 1)]);
-    let (pre, eff) = regress(&[&a, &b]);
+    let (pre, eff) = regress(&[&a, &b]).unwrap();
     assert_eq!(pre, facts(&[("KeyboardOk", 1), ("PcOn", 1)]));
     assert_eq!(eff, facts(&[("EditorOpen", 1), ("NoteTyped", 1)]));
 }

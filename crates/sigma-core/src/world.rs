@@ -491,7 +491,12 @@ impl Dynamics {
     /// Adds to the relaxed costs of facts (see [`crate::planner`]) what laws and processes
     /// bring about from facts already reachable: a law's head costs its body, a process's
     /// effect its conditions and its duration. True when a cost went down.
-    pub(crate) fn relax(&self, cost: &mut HashMap<Fact, f32>) -> bool {
+    ///
+    /// With `max`, for the admissible h_max (see [`crate::planner::Heuristic::Max`]): a law's
+    /// head or a process's effect costs its dearest condition, and a process's duration is not
+    /// added (part of it may have run already, and steps taken meanwhile pay for the time), so
+    /// no cost is overestimated.
+    pub(crate) fn relax_with(&self, cost: &mut HashMap<Fact, f32>, max: bool) -> bool {
         if self.is_empty() {
             return false;
         }
@@ -505,7 +510,10 @@ impl Dynamics {
             }
         };
         let body_cost = |body: &[Fact], b: &Binding, cost: &HashMap<Fact, f32>| -> Option<f32> {
-            body.iter().try_fold(0.0, |acc, (a, x)| Some(acc + cost.get(&(ground(a, b)?, *x))?))
+            body.iter().try_fold(0.0, |acc: f32, (a, x)| {
+                let c = *cost.get(&(ground(a, b)?, *x))?;
+                Some(if max { acc.max(c) } else { acc + c })
+            })
         };
         let mut offers = Vec::new();
         for law in &self.laws {
@@ -518,7 +526,8 @@ impl Dynamics {
         for p in &self.processes {
             for b in matches(&p.conditions, &facts) {
                 if let (Some(e), Some(c)) = (ground(&p.effect.0, &b), body_cost(&p.conditions, &b, cost)) {
-                    offers.push(((e, p.effect.1), c + p.duration as f32));
+                    let duration = if max { 0.0 } else { p.duration as f32 };
+                    offers.push(((e, p.effect.1), c + duration));
                 }
             }
         }

@@ -251,6 +251,20 @@ void main() {
       expect(actions.calls, ['goal desktop.double_click']);
     });
 
+    test('one Sigma only guessed waits for the Confirm tap', () async {
+      // The app holds back a desktop command it did not read from the user's own words.
+      actions.pendingAction = 'desktop.double_click';
+      final r = await voice.handle(
+        heard(
+          intent(IntentKind.setGoal, predicate: 'desktop.double_click'),
+          text: 'dubble clik',
+          route: InterpretationRoute.inference,
+        ),
+        said: 'dubble clik',
+      );
+      expect(r.text, 'To let me double-click, tap Confirm.');
+    });
+
     test('say honestly when the action did not work', () async {
       actions.lastActionOutcome = const ActionOutcome(
         ok: false,
@@ -443,6 +457,17 @@ void main() {
         said: 'the nas is mounted',
       );
       expect(actions.calls.first, startsWith('observe SubgoalMountNAS=1'));
+    });
+
+    test('"write …" asks for code in the chat, it is not remembered', () async {
+      const ask = 'Write a Python function that reverses a string.';
+      actions.answers[ask] = 'Here is Python code …';
+      final r = await voice.handle(heard(null, text: ask), said: ask);
+      expect(r.text, 'Here is Python code …');
+      expect(actions.calls, ['ask $ask']);
+      expect(looksLikeStatement(ask), isFalse);
+      expect(looksLikeQuestion('write fizzbuzz in c++'), isTrue);
+      expect(looksLikeQuestion('Sigma, profile bench.c 3 times'), isTrue);
     });
 
     test('what counts as a question', () {

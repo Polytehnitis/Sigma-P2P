@@ -208,24 +208,21 @@ fn several_agents_are_modelled_in_one_graph() {
     let id = NodeIdentity::generate();
     let (bob, carol) = bob_and_carol(&id);
     let me = SigmaEngine::new();
-    let joint = me.model_agents_jointly(&[bob.clone(), carol.clone()], &[], 5).unwrap();
+    let joint = me.model_agents_jointly(&[bob.clone(), carol.clone()], &[]).unwrap();
     // Bob's `Does(carol,GoRight)` is tied to Carol's own action in the same graph (Carol's
     // skills have no GoLeft to tie to).
     assert_eq!(joint.links, 1);
-    assert!(joint.converged);
     let [b, c] = &joint.agents[..] else { panic!("two agents") };
     assert_eq!((b.agent.as_str(), c.agent.as_str()), ("bob", "carol"));
     assert_eq!(c.predicted_action.as_deref(), Some("GoRight"));
-    assert_eq!(b.predicted_action.as_deref(), Some("GoRight"), "Bob follows Carol's predicted move");
+    // One joint posterior: Bob's belief about Carol's move is Carol's own action posterior
+    // (with her goal desired), so he follows her without waiting for a prediction of her.
+    assert_eq!(b.predicted_action.as_deref(), Some("GoRight"), "Bob follows Carol's likely move");
     assert!(b.action_beliefs.iter().all(|(a, _)| a == "GoLeft" || a == "GoRight"), "only Bob's own actions");
-    // One round: Carol's move is not yet known when Bob decides, so he is stuck in a tie.
-    let first = me.model_agents_jointly(&[bob.clone(), carol.clone()], &[], 1).unwrap();
-    assert_eq!(first.agents[0].predicted_action, None);
-    assert!(!first.converged);
     // The per-agent design with nesting agrees.
     let nested = OtherAgent { models: vec![carol.clone()], ..bob.clone() };
     assert_eq!(me.model_agent(&nested, 2).unwrap().predicted_action, b.predicted_action);
-    assert!(me.model_agents_jointly(&[bob.clone(), bob], &[], 1).is_err(), "names must differ");
+    assert!(me.model_agents_jointly(&[bob.clone(), bob], &[]).is_err(), "names must differ");
 }
 
 #[test]
@@ -242,17 +239,17 @@ fn agents_in_one_graph_share_the_world() {
     };
     let bob = OtherAgent { name: "bob".into(), goals: goal, ..OtherAgent::default() };
     // Separately, each with its own view of the world.
-    let apart = engine.model_agents_jointly(&[alice.clone(), bob.clone()], &[], 3).unwrap();
+    let apart = engine.model_agents_jointly(&[alice.clone(), bob.clone()], &[]).unwrap();
     let acts: Vec<_> = apart.agents.iter().map(|m| m.predicted_action.clone()).collect();
     assert_eq!(acts, [Some("ActionSyncFiles".into()), Some("ActionMountNAS".into())]);
     // One shared world: what Alice observes holds for Bob too.
-    let shared = engine.model_agents_jointly(&[alice.clone(), bob.clone()], &["SubgoalMountNAS"], 3).unwrap();
+    let shared = engine.model_agents_jointly(&[alice.clone(), bob.clone()], &["SubgoalMountNAS"]).unwrap();
     let acts: Vec<_> = shared.agents.iter().map(|m| m.predicted_action.clone()).collect();
     assert_eq!(acts, [Some("ActionSyncFiles".into()), Some("ActionSyncFiles".into())]);
     assert!(shared.variables < apart.variables, "one variable for both");
     // A single agent in the joint graph predicts what `model_agent` does.
     for a in [&alice, &bob] {
-        let one = engine.model_agents_jointly(std::slice::from_ref(a), &[], 2).unwrap();
+        let one = engine.model_agents_jointly(std::slice::from_ref(a), &[]).unwrap();
         assert_eq!(one.agents[0].predicted_action, engine.model_agent(a, 1).unwrap().predicted_action);
     }
 }
@@ -314,4 +311,29 @@ fn appraisals_live_in_the_graph_and_skills_can_use_them() {
         vec![1.0; 4],
     );
     assert_eq!(bad.validate(), Err("reserved predicate name"));
+}
+
+#[test]
+fn other_agents_goals_stay_desired_in_the_joint_graph() {
+    let id = NodeIdentity::generate();
+    let (bob, _) = bob_and_carol(&id);
+    // Carol goes left when she wants to coordinate, and right out of habit when she does not.
+    let wants =
+        signed(&id, "carol-left", vec![bin("Coordinate", Goal), bin("GoLeft", Action)], vec![1.0, 1.0, 1.0, 9.0]);
+    let idle =
+        signed(&id, "carol-right", vec![bin("Coordinate", Goal), bin("GoRight", Action)], vec![1.0, 9.0, 1.0, 1.0]);
+    let carol = OtherAgent {
+        name: "carol".into(),
+        goals: vec!["Coordinate".into()],
+        skills: Some(vec![wants.into(), idle.into()]),
+        ..OtherAgent::default()
+    };
+    let joint = SigmaEngine::new().model_agents_jointly(&[bob, carol], &[]).unwrap();
+    assert_eq!(joint.links, 2);
+    let [b, c] = &joint.agents[..] else { panic!("two agents") };
+    assert_eq!(c.predicted_action.as_deref(), Some("GoLeft"));
+    // Bob's belief about Carol is her posterior with her goal desired, so he follows her left.
+    // (Deciding for Bob with Carol's goal assumed unwanted, as each agent's own cycle did, had
+    // her going right, and Bob with her, until a later round fixed her move as evidence.)
+    assert_eq!(b.predicted_action.as_deref(), Some("GoLeft"));
 }

@@ -189,6 +189,10 @@ class VoiceCommands {
           );
         }
         await actions.setGoal(p);
+        // Not read from the user's own words (a guessed reading): it waits for the tap.
+        if (actions.pendingAction == p) {
+          return VoiceReply('To let me $words, tap Confirm.');
+        }
         // Sigma checks what its actions did, and says so: a failure is never an "OK".
         final outcome = actions.lastActionOutcome;
         if (outcome != null && !outcome.ok) {
@@ -313,6 +317,8 @@ const _questionWords = {
 bool looksLikeStatement(String text) {
   final t = text.trim().toLowerCase();
   if (t.isEmpty || t.endsWith('?')) return false;
+  // "Write a Python function that reverses a string." asks for code, it tells nothing.
+  if (_requestWords.contains(_firstWord(t))) return false;
   if (t.endsWith('.') || t.endsWith('!')) return true;
   return RegExp(r'^(when|whenever|if|once)\b').hasMatch(t) && t.contains(',');
 }
@@ -321,11 +327,31 @@ bool looksLikeQuestion(String text) {
   final t = text.trim().toLowerCase();
   if (t.isEmpty) return false;
   if (t.endsWith('?') || RegExp(r'\d').hasMatch(t)) return true;
-  final words = t
+  final first = _firstWord(t);
+  return _questionWords.contains(first) || _requestWords.contains(first);
+}
+
+/// The first word, past "sigma", "hey" and "please" (empty when there is none).
+String _firstWord(String lower) {
+  final words = lower
       .replaceAll(RegExp(r"[^a-z' ]"), ' ')
       .split(RegExp(r'\s+'))
       .where(
         (w) => w.isNotEmpty && w != 'sigma' && w != 'hey' && w != 'please',
       );
-  return words.isNotEmpty && _questionWords.contains(words.first);
+  return words.isEmpty ? '' : words.first;
 }
+
+/// Requests Sigma answers in the chat rather than does on the desktop: "write a Python
+/// function that reverses a string" is code to show, not text to type ("write 'hello'",
+/// quoted, is still typing: the command reader takes that first).
+const _requestWords = {
+  'write',
+  'generate',
+  'implement',
+  'assess',
+  'lint',
+  'review',
+  'profile',
+  'benchmark',
+};

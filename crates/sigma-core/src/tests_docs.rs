@@ -145,3 +145,16 @@ fn programming_questions_are_answered_from_the_pack() {
     assert_eq!(e.answer_text("what is a list in java?"), None);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Tags and links with letters beyond ASCII in them are dropped whole, and nothing after them
+/// is eaten (a tag's length in bytes is not its length in characters).
+#[test]
+fn plain_text_keeps_what_follows_tags_and_links_with_any_letters() {
+    assert_eq!(docs::plain("<a title=\"café\">x</a> après"), "x après");
+    assert_eq!(docs::plain("[Grüße](https://de.example/grüße) und mehr"), "Grüße und mehr");
+    assert_eq!(docs::plain("[日本語][ref] の説明"), "日本語 の説明");
+    assert_eq!(docs::plain("`Vec<T>` is a vector, 3 < 4"), "Vec<T> is a vector, 3 < 4");
+    for s in ["<é", "[é](", "[é][", "<ü>", "[ü](ü)", "<\u{1F600}>\u{1F600}"] {
+        let _ = docs::plain(s);
+    }
+}
