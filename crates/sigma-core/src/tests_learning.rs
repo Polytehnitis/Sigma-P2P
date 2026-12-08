@@ -80,3 +80,61 @@ fn gradient_learning_works_through_hidden_variables_and_v1_tables() {
     assert!((mass(&after) - mass(&before)).abs() < 1e-3);
     assert!(after[0] + after[2] > before[0] + before[2], "mass moved to ActionSyncFiles = 0");
 }
+
+/// A hidden cause `H` of two observed effects `A` and `B`, each `P(effect | H)` learnable and
+/// started slightly apart.
+fn latent_program() -> Program {
+    let pred =
+        |name: &str| PredicateDef { name: name.into(), role: PredicateRole::Context, args: vec![], value_type: None };
+    let pat = |name: &str| Pattern { kind: PatternKind::Condact, predicate: name.into(), args: vec![] };
+    let effect = |name: &str| Conditional {
+        name: format!("{name}-given-h"),
+        patterns: vec![pat("H"), pat(name)],
+        function_vars: vec![],
+        function: Function::Table(vec![0.6, 0.4, 0.4, 0.6]),
+        learnable: true,
+        normal: Some(1),
+    };
+    let prior = Conditional {
+        name: "h".into(),
+        patterns: vec![pat("H")],
+        function_vars: vec![],
+        function: Function::Table(vec![1.0, 1.0]),
+        learnable: false,
+        normal: None,
+    };
+    Program {
+        types: vec![],
+        predicates: vec![pred("H"), pred("A"), pred("B")],
+        conditionals: vec![prior, effect("A"), effect("B")],
+    }
+}
+
+#[test]
+fn gradient_learning_specializes_latent_values() {
+    // The effects always agree (both 0 or both 1): a hidden two-valued cause explains them,
+    // one value per case. Learning steps toward the factor's belief f·q/Z (EM), so the hidden
+    // values specialize. A step toward q alone weighed the hidden values by the messages only,
+    // never by what P(A | H) already said of them, and after the same training its rows were
+    // still about where they started (0.59 and 0.39).
+    let id = NodeIdentity::generate();
+    let mut engine = SigmaEngine::new();
+    engine.compile_skill(signed_program(&id, "latent", latent_program())).unwrap();
+    for _ in 0..300 {
+        for x in [0, 1] {
+            engine.set_evidence("A", x).unwrap();
+            engine.set_evidence("B", x).unwrap();
+            engine.learn_gradient(0.05);
+        }
+    }
+    let w = engine.skill_weights("latent").unwrap();
+    // Weights: the prior (2), then P(A | H) row-major (4), then P(B | H) (4).
+    let (a, b) = (&w[2..6], &w[6..10]);
+    for p in [a, b] {
+        assert!(p[0] > 0.9 && p[2] < 0.1, "P(effect = 0 | H) per row: {} {}", p[0], p[2]);
+    }
+    // H now carries the cause: seeing A predicts B through it.
+    engine.clear_evidence("B");
+    engine.set_evidence("A", 1).unwrap();
+    assert!(engine.posterior("B").unwrap()[1] > 0.8);
+}

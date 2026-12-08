@@ -20,7 +20,8 @@ const PREDICATES: TableDefinition<&str, &[u8]> = TableDefinition::new("predicate
 const SKILLS: TableDefinition<&str, &[u8]> = TableDefinition::new("skills");
 /// skill_name -> postcard((Skill, live learned weights)) for format v2 skills.
 const SKILLS_V2: TableDefinition<&str, &[u8]> = TableDefinition::new("skills_v2");
-/// "episodic" / "semantic" -> postcard of that long-term memory.
+/// "episodic" / "semantic-v2" -> postcard of that long-term memory ("semantic" holds a semantic
+/// memory stored before per-replica tallies, read by [`read_semantic`]).
 const MEMORIES: TableDefinition<&str, &[u8]> = TableDefinition::new("memories");
 /// register key (see [`keys`]) -> postcard(Register): stamps of replicated state, plus the
 /// values that live nowhere else (goal stack, paired devices, tombstones).
@@ -203,6 +204,25 @@ impl FactorStore {
             }
             for ((skill, offset), function) in &engine.models.functions {
                 stamp(tx, &keys::function(skill, *offset), Some(postcard::to_allocvec(function)?))?;
+            }
+            // And what the world model learned (see [`crate::world`]): kept here, and each law
+            // and process is a register, so it reaches the user's paired devices.
+            // What paired devices sent and the engine has not taken in yet stays stored.
+            let mine = engine.world.memory();
+            let mut world = read_world(&tx.open_table(MEMORIES)?)?.unwrap_or_default();
+            for law in &mine.laws {
+                if !world.laws.contains(law) {
+                    world.laws.push(law.clone());
+                }
+            }
+            world.processes.extend(mine.processes.iter().map(|(e, l)| (e.clone(), l.clone())));
+            let world = if world.is_valid() { world } else { mine.clone() };
+            tx.open_table(MEMORIES)?.insert(WORLD_KEY, postcard::to_allocvec(&world)?.as_slice())?;
+            for law in &mine.laws {
+                stamp(tx, &keys::world_law(law), Some(law.as_bytes().to_vec()))?;
+            }
+            for (effect, learning) in &mine.processes {
+                stamp(tx, &keys::world_process(effect), Some(postcard::to_allocvec(learning)?))?;
             }
             Ok(())
         })
@@ -631,6 +651,15 @@ impl FactorStore {
                 if let Some(table) = table {
                     engine.adopt_perception_model(&obs, &state, table);
                 }
+            } else if key.starts_with(keys::WORLD_LAW) {
+                if let Some(law) = self.register_value(key)?.and_then(|v| String::from_utf8(v).ok()) {
+                    let _ = engine.world.declare_law(&law);
+                }
+            } else if let Some(effect) = key.strip_prefix(keys::WORLD_PROCESS).and_then(keys::world_process_effect) {
+                let learning = self.register_value(key)?.and_then(|v| postcard::from_bytes(&v).ok());
+                if let Some(learning) = learning {
+                    engine.world.adopt_process(effect, learning);
+                }
             } else if let Some((skill, offset)) = key.strip_prefix(keys::FUNCTION).and_then(keys::function_slot) {
                 let tx = self.db.begin_read()?;
                 let row = tx.open_table(SYNC)?.get(key.as_str())?.map(|g| g.value().to_vec());
@@ -676,8 +705,8 @@ impl FactorStore {
             engine.episodic = postcard::from_bytes(g.value())?;
             engine.episodic.set_capacity(capacity);
         }
-        if let Some(g) = memories.get("semantic")? {
-            engine.semantic = postcard::from_bytes(g.value())?;
+        if let Some(semantic) = read_semantic(&memories)? {
+            engine.semantic = semantic;
         }
         if let Some(a) = memories.get("activation")?.and_then(|g| postcard::from_bytes(g.value()).ok()) {
             engine.activation = a;
@@ -691,6 +720,9 @@ impl FactorStore {
         }
         if let Some(g) = memories.get("autonomy")? {
             engine.autonomy = crate::autonomy::Autonomy::decode(g.value());
+        }
+        if let Some(world) = read_world(&memories)? {
+            engine.world.restore(&world);
         }
         if let Some(g) = memories.get("models")? {
             engine.models = LearnedModels::decode(g.value())?;
@@ -725,6 +757,14 @@ impl FactorStore {
             }
         }
         Ok(restored)
+    }
+
+    /// The value of the stored register `key`, if it holds one.
+    fn register_value(&self, key: &str) -> StoreResult<Option<Vec<u8>>> {
+        let tx = self.db.begin_read()?;
+        let row = tx.open_table(SYNC)?.get(key)?.map(|g| g.value().to_vec());
+        let register = row.map(|b| postcard::from_bytes::<Register>(&b)).transpose()?;
+        Ok(register.and_then(|r| r.value))
     }
 
     fn load_skill(&self, skill_name: &str) -> StoreResult<Option<(Skill, Vec<f32>)>> {
@@ -822,7 +862,7 @@ fn read_memories(tx: &WriteTransaction) -> StoreResult<(EpisodicMemory, Semantic
     if let Some(n) = stored_capacity(&t)? {
         episodic.set_capacity(n);
     }
-    let semantic = t.get("semantic")?.map(|g| postcard::from_bytes(g.value())).transpose()?;
+    let semantic = read_semantic(&t)?;
     Ok((episodic, semantic.unwrap_or_default()))
 }
 
@@ -830,8 +870,35 @@ fn write_memories(tx: &WriteTransaction, episodic: &EpisodicMemory, semantic: &S
     let mut t = tx.open_table(MEMORIES)?;
     t.insert("episodic-capacity", postcard::to_allocvec(&(episodic.capacity() as u64))?.as_slice())?;
     t.insert("episodic", postcard::to_allocvec(episodic)?.as_slice())?;
-    t.insert("semantic", postcard::to_allocvec(semantic)?.as_slice())?;
+    t.insert(SEMANTIC_KEY, postcard::to_allocvec(semantic)?.as_slice())?;
+    t.remove(LEGACY_SEMANTIC_KEY)?;
     Ok(())
+}
+
+/// Where the world model's memory is stored (see [`crate::world::WorldMemory`]).
+const WORLD_KEY: &str = "world";
+
+/// The stored world model memory, if there is one and it is valid (an invalid one reads as none).
+fn read_world(t: &impl ReadableTable<&'static str, &'static [u8]>) -> StoreResult<Option<crate::world::WorldMemory>> {
+    let world = t.get(WORLD_KEY)?.and_then(|g| postcard::from_bytes::<crate::world::WorldMemory>(g.value()).ok());
+    Ok(world.filter(|w| w.is_valid()))
+}
+
+/// Where the semantic memory is stored, with its per-replica tallies.
+const SEMANTIC_KEY: &str = "semantic-v2";
+/// Where it was stored before (see [`SemanticMemory::decode_legacy`]).
+const LEGACY_SEMANTIC_KEY: &str = "semantic";
+
+/// The stored semantic memory, in its current format or the one before per-replica tallies.
+fn read_semantic(t: &impl ReadableTable<&'static str, &'static [u8]>) -> StoreResult<Option<SemanticMemory>> {
+    if let Some(g) = t.get(SEMANTIC_KEY)? {
+        return Ok(Some(postcard::from_bytes(g.value())?));
+    }
+    let legacy = t.get(LEGACY_SEMANTIC_KEY)?.map(|g| g.value().to_vec());
+    match legacy {
+        Some(bytes) => Ok(Some(SemanticMemory::decode_legacy(&bytes).ok_or("unreadable stored semantic memory")?)),
+        None => Ok(None),
+    }
 }
 
 fn read_sync_state(tx: &WriteTransaction) -> StoreResult<SyncState> {
@@ -902,6 +969,29 @@ fn apply_register(tx: &WriteTransaction, key: &str, value: Option<&[u8]>, own: &
                     models.functions.insert(slot, function);
                     t.insert("models", postcard::to_allocvec(&models)?.as_slice())?;
                 }
+            }
+        }
+    } else if key.starts_with(keys::WORLD_LAW) {
+        // Kept with the world model's memory, if it reads as a law (and is the law its key names).
+        let law = value.and_then(|v| std::str::from_utf8(v).ok()).filter(|l| keys::world_law(l) == key);
+        if let Some(law) = law {
+            let mut t = tx.open_table(MEMORIES)?;
+            let mut world = read_world(&t)?.unwrap_or_default();
+            if !world.laws.iter().any(|l| l == law) {
+                world.laws.push(law.to_string());
+                if world.is_valid() {
+                    t.insert(WORLD_KEY, postcard::to_allocvec(&world)?.as_slice())?;
+                }
+            }
+        }
+    } else if let Some(effect) = key.strip_prefix(keys::WORLD_PROCESS).and_then(keys::world_process_effect) {
+        let learning = value.and_then(|v| postcard::from_bytes::<crate::world::ProcessLearning>(v).ok());
+        if let Some(learning) = learning {
+            let mut t = tx.open_table(MEMORIES)?;
+            let mut world = read_world(&t)?.unwrap_or_default();
+            world.processes.insert(effect, learning);
+            if world.is_valid() {
+                t.insert(WORLD_KEY, postcard::to_allocvec(&world)?.as_slice())?;
             }
         }
     } else if let Some(hex) = key.strip_prefix(keys::DEVICE) {

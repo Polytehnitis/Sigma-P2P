@@ -186,3 +186,35 @@ fn episodic_capacity_is_a_device_setting_kept_across_saves_and_syncs() {
     assert_eq!(nas.episodes.len(), 10);
     assert_eq!(nas.episodes.front().unwrap().time, 2991);
 }
+
+#[test]
+fn old_episodes_stay_recallable_across_the_whole_capacity() {
+    // The recency prior once ran in linear f32: past ~10,400 cycles it was exactly 0, so an
+    // old episode could never be recalled, however well it matched.
+    let mut memory = EpisodicMemory::default();
+    memory.set_capacity(1 << 15);
+    memory.record(vec!["GoalFind".into()], vec![("Key".into(), 1)], None);
+    for _ in 0..20_000 {
+        memory.record(vec![], vec![("Key".into(), 0)], None);
+    }
+    let cue = [("Key".to_string(), 1)];
+    let held_key = |e: &Episode| e.state.contains(&("Key".into(), 1));
+    let r = memory.recall(&[], &cue, held_key).expect("the one matching episode, 20,000 cycles old");
+    assert_eq!((r.episode.time, r.confidence), (1, 1.0));
+    // A deliberate query bounded to long ago still finds the best match among those episodes.
+    let r = memory.query(&EpisodeQuery::cue(&[("Key", 1)]).before(100)).expect("an episode before time 100");
+    assert_eq!(r.episode.time, 1);
+    assert!(r.confidence > 0.0 && r.confidence.is_finite());
+    // The newest episode still wins when recency is all that separates them.
+    let r = memory.recall(&[], &[("Key".into(), 0)], |_| true).unwrap();
+    assert_eq!(r.episode.time, memory.episodes.back().unwrap().time);
+
+    // Many mismatched cue values (0.05^40 is 0 in f32) leave the episode recallable.
+    let mut memory = EpisodicMemory::default();
+    let state: Vec<(String, usize)> = (0..40).map(|i| (format!("F{i}"), 0)).collect();
+    memory.record(vec![], state, None);
+    let cue: Vec<(String, usize)> = (0..40).map(|i| (format!("F{i}"), 1)).collect();
+    assert_eq!(memory.recall(&[], &cue, |_| true).map(|r| r.episode.time), Some(1));
+    let excluded = (0..40).fold(EpisodeQuery::default(), |q, i| q.excluding(&format!("F{i}"), 0));
+    assert_eq!(memory.query(&excluded).map(|r| r.episode.time), Some(1));
+}

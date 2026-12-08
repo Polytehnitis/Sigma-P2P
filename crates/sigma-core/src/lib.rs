@@ -932,6 +932,7 @@ impl SigmaEngine {
         self.vars[v].evidence = None;
         self.exact.remove(&v);
         self.multi.insert(v, set);
+        self.touch(v);
         Ok(())
     }
 
@@ -1457,8 +1458,9 @@ impl SigmaEngine {
 
     /// One step of Sigma-style gradient descent on the likelihood of working memory.
     ///
-    /// As in Sigma, a learnable factor's gradient is the normalized product of its incoming
-    /// messages. The (normalized) function moves `rate` along it and is renormalized: per
+    /// A learnable factor's function moves `rate` toward the factor's belief (the normalized
+    /// product of its function and its incoming messages; see [`gradient_step`]: an EM step,
+    /// which fills in latent slots from what the function already says) and is renormalized: per
     /// configuration of the other slots when the factor has a `normal` slot (a conditional
     /// distribution), else over the whole table. Each group keeps its original total weight,
     /// so only the shape of the function is learned. With full evidence this converges to the
@@ -1484,8 +1486,15 @@ impl SigmaEngine {
                 })
                 .collect();
             // Gaussian and neural functions learn their parameters, not just their tables.
-            if let Some(ll) = self.learn_analytic(fi, rate) {
+            if let Some(ll) = self.learn_analytic(fi, rate, &inbound) {
                 log_z += ll;
+                continue;
+            }
+            // Their tables are their tabulation at every slice: a step on one factor's table
+            // alone would fork it from the function (and be undone when it is tabulated again).
+            let parametric =
+                |a: &program::Analytic| matches!(a.function, Function::Gaussian { .. } | Function::Neural(_));
+            if self.factors[fi].analytic.as_deref().is_some_and(parametric) {
                 continue;
             }
             let Some(z) = gradient_step(&mut self.factors[fi], &inbound, rate) else { continue };
@@ -1635,7 +1644,17 @@ impl SigmaEngine {
     /// evidence. A `Condition` slot never receives messages from its factor, and an `Action`
     /// slot never sends any into it.
     fn infer(&self, clamp: impl Fn(usize) -> Option<usize>) -> Vec<Vec<f32>> {
-        let mut beliefs = self.infer_raw(clamp);
+        let mut beliefs = self.infer_raw(&clamp);
+        let exponential: Vec<usize> = if self.options.is_empty() {
+            Vec::new()
+        } else {
+            (0..self.vars.len()).filter(|&v| self.options_of(v).exponential).collect()
+        };
+        if !exponential.is_empty() {
+            for (v, b) in self.boltzmann_beliefs(&clamp, &exponential) {
+                beliefs[v] = b;
+            }
+        }
         if !self.options.is_empty() || !self.vector.is_empty() {
             for (v, b) in beliefs.iter_mut().enumerate() {
                 *b = self.shape_belief(v, std::mem::take(b));
@@ -1657,14 +1676,74 @@ impl SigmaEngine {
         self.beliefs(&prior, &msgs)
     }
 
-    /// A predicate's options applied to its belief (a distribution): exponential, then
-    /// normalized to sum 1 or, for a multi-valued or unnormalized predicate, scaled so the
-    /// largest value is 1.
+    /// The beliefs of the exponential predicates `vars` (see [`PredicateOptions::exponential`]):
+    /// the Boltzmann distribution `exp(U(x)) / Σ exp(U)` over each one's utility
+    /// `U(x) = u_0(x) + Σ_i u_i(x)`.
+    ///
+    /// The incoming terms are read as additive utilities (log-domain values), not as
+    /// probabilities: `u_0` is what working memory says of the predicate (a percept's values;
+    /// a value that evidence or a clamp rules out gets `−∞`), and each factor's `u_i(x)` is its
+    /// expected value at `x`, `Σ f(x, y) Π_j q_j(y_j)` over the other slots' cavities `q_j` (the
+    /// maximum instead under max-product), left unnormalized so its scale is the utility's.
+    /// Exponentiating the normalized product of the messages instead, as this once did,
+    /// multiplied the utilities rather than adding them and squashed them into `[0, 1]` first,
+    /// which flattened a peaked choice (`[0.01, 0.81]` became `[0.31, 0.69]`).
+    ///
+    /// The cavities come from the exact path when the graph has continuous variables (as region
+    /// masses, with each factor at its tabulation over the region grid), else from grid
+    /// message passing; particle inference reads exponential predicates the same way.
+    fn boltzmann_beliefs(&self, clamp: &impl Fn(usize) -> Option<usize>, vars: &[usize]) -> Vec<(usize, Vec<f32>)> {
+        let exact = self.exact_state(clamp);
+        let (prior, msgs) = match exact {
+            Some(_) => (self.grid_prior(clamp), Vec::new()),
+            None => self.propagate(clamp),
+        };
+        let maximize = self.inference == Inference::MaxProduct;
+        let slots = self.slots_by_var();
+        let cavity = |u: usize, fi: usize, j: usize| -> Vec<f32> {
+            if self.factors[fi].kinds[j] == PatternKind::Action {
+                return normalize(vec![1.0; prior[u].len()]);
+            }
+            match &exact {
+                Some(state) => state.grid_belief(self, u, Some((fi, j))),
+                None => self.belief_over(u, &prior, &msgs, Some((fi, j)), &slots[u]),
+            }
+        };
+        vars.iter()
+            .map(|&v| {
+                let mut utility: Vec<f64> =
+                    prior[v].iter().map(|&p| if p > 0.0 { p as f64 } else { f64::NEG_INFINITY }).collect();
+                for &(fi, s) in &slots[v] {
+                    let f = &self.factors[fi];
+                    if self.masked(fi) || f.kinds[s] == PatternKind::Condition {
+                        continue;
+                    }
+                    let cavities: Vec<Vec<f32>> =
+                        (0..f.vars.len()).map(|j| if j == s { Vec::new() } else { cavity(f.vars[j], fi, j) }).collect();
+                    let mut u = vec![0.0f64; utility.len()];
+                    for_each_indexed(&f.table, |idx, w| {
+                        let q = (0..idx.len())
+                            .filter(|&j| j != s)
+                            .fold(w as f64, |acc, j| acc * cavities[j][idx[j]] as f64);
+                        u[idx[s]] = if maximize { u[idx[s]].max(q) } else { u[idx[s]] + q };
+                    });
+                    utility.iter_mut().zip(u).for_each(|(a, b)| *a += b);
+                }
+                let top = utility.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let b = if top.is_finite() {
+                    utility.iter().map(|&x| (x - top).exp() as f32).collect()
+                } else {
+                    vec![1.0; utility.len()]
+                };
+                (v, normalize(b))
+            })
+            .collect()
+    }
+
+    /// A predicate's options applied to its belief (a distribution; an exponential predicate's
+    /// is already its Boltzmann distribution, see [`Self::boltzmann_beliefs`]): normalized to
+    /// sum 1 or, for a multi-valued or unnormalized predicate, scaled so the largest value is 1.
     fn shape_belief(&self, v: usize, mut b: Vec<f32>) -> Vec<f32> {
-        let o = self.options_of(v);
-        if o.exponential {
-            b.iter_mut().for_each(|x| *x = x.exp());
-        }
         if self.is_vector(v) {
             let n = b.iter().map(|x| x * x).sum::<f32>().sqrt();
             if n > 0.0 && n.is_finite() {
@@ -1672,6 +1751,7 @@ impl SigmaEngine {
             }
             return b;
         }
+        let o = self.options_of(v);
         if o.normalize && o.unique {
             return normalize(b);
         }
@@ -2056,44 +2136,53 @@ impl SigmaEngine {
 }
 
 /// One gradient step on factor `f` given its incoming messages `inbound` (one per slot): the
-/// normalized function moves `rate` along the normalized product of the messages, then each
-/// group of entries normalized together (per row of the `normal` slot, else the whole table)
-/// is renormalized and keeps its total weight. Returns the local partition function before the
-/// step, or `None` when it is zero.
+/// normalized function moves `rate` toward the factor's belief, then each group of entries
+/// normalized together (per row of the `normal` slot, else the whole table) is renormalized and
+/// keeps its total weight. Returns the local partition function before the step, or `None`
+/// when it is zero.
+///
+/// The factor's belief `b(x) = f(x) q(x) / Z`, with `q(x) = Π_j m_{j→f}(x_j)` and
+/// `Z = Σ_x f(x) q(x)`, is the posterior over the factor's configurations: the expected
+/// sufficient statistics of EM, and the gradient of `log Z` with respect to `log f`. It
+/// includes `f` itself, so a slot whose variable is latent (a uniform incoming message) is
+/// filled in by what the function already says about it, and hidden values specialize; a
+/// step toward `q` alone would give every hidden value the same share whatever `f` says. With
+/// every slot observed, `q` is one configuration and both agree.
 pub(crate) fn gradient_step(f: &mut FactorNode, inbound: &[Vec<f32>], rate: f32) -> Option<f32> {
     let groups = |idx: &[usize]| -> usize {
         // Rows that are normalized together: all slots except `normal`, or one group.
         f.normal.map_or(0, |n| (0..idx.len()).filter(|&j| j != n).fold(0, |a, j| a * f.table.shape()[j] + idx[j]))
     };
     let n_groups = f.normal.map_or(1, |n| f.table.len() / f.table.shape()[n]);
-    let (mut mass, mut z, mut q_sum) = (vec![0.0f32; n_groups], 0.0f32, 0.0f32);
-    let q: Vec<f32> = f
+    let (mut mass, mut z) = (vec![0.0f32; n_groups], 0.0f32);
+    let posterior: Vec<f32> = f
         .table
         .indexed_iter()
         .map(|(idx, &w)| {
             let q: f32 = idx.slice().iter().enumerate().map(|(j, &x)| inbound[j][x]).product();
             mass[groups(idx.slice())] += w;
             z += w * q;
-            q_sum += q;
-            q
+            w * q
         })
         .collect();
     if z <= 0.0 || !z.is_finite() {
         return None;
     }
-    // Step on p = w / mass, then renormalize each group and restore its mass.
+    // Step on p = w / mass toward the belief, then renormalize each group and restore its mass.
+    // A group with no mass (a row the function rules out) has no distribution to step on and
+    // no mass to restore: it stays zero (floored to `MIN_WEIGHT` below) rather than NaN.
     let mut stepped: Vec<(usize, f32)> = f
         .table
         .indexed_iter()
-        .zip(&q)
-        .map(|((idx, &w), &q)| {
+        .zip(&posterior)
+        .map(|((idx, &w), &b)| {
             let g = groups(idx.slice());
-            (g, w / mass[g] + rate * q / q_sum)
+            (g, if mass[g] > 0.0 { w / mass[g] + rate * b / z } else { 0.0 })
         })
         .collect();
     let mut sums = vec![0.0f32; n_groups];
     stepped.iter().for_each(|&(g, p)| sums[g] += p);
-    stepped.iter_mut().for_each(|(g, p)| *p = *p / sums[*g] * mass[*g]);
+    stepped.iter_mut().for_each(|(g, p)| *p = if sums[*g] > 0.0 { *p / sums[*g] * mass[*g] } else { 0.0 });
     f.table.iter_mut().zip(stepped).for_each(|(w, (_, p))| *w = p.clamp(MIN_WEIGHT, MAX_FACTOR_VALUE));
     Some(z)
 }

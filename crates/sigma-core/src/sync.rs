@@ -4,7 +4,8 @@
 //! memories (each with its own join, see [`EpisodicMemory::merge`] and
 //! [`SemanticMemory::merge`]) plus a map of last-writer-wins registers for everything else
 //! (reputations, skills with their learned weights, predicates, the goal stack, taught phrases,
-//! imported ontologies, told sentences, routines and the set of paired devices). Merging is commutative, associative and idempotent, so devices that were
+//! imported ontologies, told sentences, routines, the world model's laws and processes and the
+//! set of paired devices). Merging is commutative, associative and idempotent, so devices that were
 //! offline converge as soon as any of them meet again, in any order. The transport (paired
 //! devices only, end-to-end encrypted) lives in `sigma-net`.
 
@@ -193,6 +194,28 @@ pub mod keys {
 
     pub fn procedure(name: &str) -> String {
         format!("{PROCEDURE}{}", crate::procedures::key(name))
+    }
+
+    /// A law the host declared to the world model (see [`crate::world`]), keyed by a digest of
+    /// its text; the value is the text. Laws are only ever added.
+    pub const WORLD_LAW: &str = "world/law/";
+
+    pub fn world_law(law: &str) -> String {
+        format!("{WORLD_LAW}{}", crypto::to_hex(&blake3::hash(law.as_bytes()).as_bytes()[..16]))
+    }
+
+    /// What the world model has seen of one process, keyed by its effect (`boiled(?1)=1`).
+    pub const WORLD_PROCESS: &str = "world/process/";
+
+    pub fn world_process(effect: &(String, usize)) -> String {
+        format!("{WORLD_PROCESS}{}={}", effect.0, effect.1)
+    }
+
+    /// The effect of a process key's suffix.
+    pub fn world_process_effect(suffix: &str) -> Option<(String, usize)> {
+        let (atom, value) = suffix.rsplit_once('=')?;
+        (!atom.is_empty()).then_some(())?;
+        Some((atom.to_string(), value.parse().ok()?))
     }
 
     pub fn device(pubkey: &[u8; 32]) -> String {
