@@ -118,22 +118,19 @@ impl SkillMeshNode {
         let (ep, skills, count) = (endpoint.clone(), local_skills.clone(), neighbors.clone());
         let listener = tokio::spawn(async move {
             while let Some(Ok(event)) = receiver.next().await {
-                match event {
-                    Event::NeighborUp(_) => _ = count.fetch_add(1, Ordering::Relaxed),
-                    Event::NeighborDown(_) => _ = count.fetch_sub(1, Ordering::Relaxed),
-                    Event::Received(msg) => {
-                        let Ok(query) = postcard::from_bytes::<GossipImpasseQuery>(&msg.content) else { continue };
-                        if query.requester == ep.id()
-                            || store.get_peer_reputation(query.requester.as_bytes()) < QUARANTINE
-                        {
-                            continue;
-                        }
-                        let offers = matching_skills(&skills, &query.impasse.missing_predicate);
-                        if !offers.is_empty() {
-                            tokio::spawn(offer_skills(ep.clone(), query.requester, offers));
-                        }
+                // The receiver keeps the set of neighbors. Counting up and down here instead
+                // wrapped below zero when a `Lagged` event had swallowed a `NeighborUp`.
+                count.store(receiver.neighbors().count(), Ordering::Relaxed);
+                if let Event::Received(msg) = event {
+                    let Ok(query) = postcard::from_bytes::<GossipImpasseQuery>(&msg.content) else { continue };
+                    if query.requester == ep.id() || store.get_peer_reputation(query.requester.as_bytes()) < QUARANTINE
+                    {
+                        continue;
                     }
-                    _ => {}
+                    let offers = matching_skills(&skills, &query.impasse.missing_predicate);
+                    if !offers.is_empty() {
+                        tokio::spawn(offer_skills(ep.clone(), query.requester, offers));
+                    }
                 }
             }
         });

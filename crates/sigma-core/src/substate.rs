@@ -735,8 +735,11 @@ impl SigmaEngine {
                 c
             }
         };
+        // A traced fact no longer known (`chunk` is public, so evidence may have changed since
+        // the substate settled) leaves no rule rather than one over a guessed value. A
+        // closed-world default is a fact too.
         let conditions: Vec<(usize, usize)> =
-            conditions.iter().map(|&v| (v, self.fact_value(v).expect("a fact"))).collect();
+            conditions.iter().map(|&v| self.fact_value(v).map(|x| (v, x))).collect::<Option<_>>()?;
         self.rule_chunk(top, root, &conditions, action)
     }
 
