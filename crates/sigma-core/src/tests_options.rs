@@ -169,3 +169,83 @@ fn v3_skills_carry_predicate_options() {
     store.restore_engine(&mut restored).unwrap();
     assert!(restored.predicate_options("Mounted(nas)").closed_world);
 }
+
+/// A program over `U` (binary) whose conditionals each give `U`'s values a utility.
+fn utilities(tables: &[[f32; 2]]) -> Program {
+    let conditional = |i: usize, t: &[f32; 2]| Conditional {
+        name: format!("u{i}"),
+        patterns: vec![Pattern { kind: PatternKind::Condact, predicate: "U".into(), args: vec![] }],
+        function_vars: vec![],
+        function: Function::Table(t.to_vec()),
+        learnable: false,
+        normal: None,
+    };
+    Program {
+        types: vec![],
+        predicates: vec![PredicateDef { name: "U".into(), role: Context, args: vec![], value_type: None }],
+        conditionals: tables.iter().enumerate().map(|(i, t)| conditional(i, t)).collect(),
+    }
+}
+
+#[test]
+fn exponential_predicates_add_utilities_and_exponentiate_them() {
+    // Two sources of utility: [1, 9] and [2, 1]. The belief is the Boltzmann distribution
+    // over their sum [3, 10]. Exponentiating the normalized product of the messages
+    // ([2, 9] / 11) instead gave about [0.35, 0.65].
+    let id = NodeIdentity::generate();
+    let mut engine = SigmaEngine::new();
+    engine.compile_skill(signed_program(&id, "u", utilities(&[[1.0, 9.0], [2.0, 1.0]]))).unwrap();
+    engine.set_predicate_options("U", opts(|o| o.exponential = true)).unwrap();
+    let (a, b) = (3.0f32.exp(), 10.0f32.exp());
+    let p = engine.posterior("U").unwrap();
+    assert!(close(&p, &[a / (a + b), b / (a + b)]), "{p:?}");
+    // The scale is the utility's: [0.1, 0.9] is a much flatter choice than [1, 9].
+    let mut flat = SigmaEngine::new();
+    flat.compile_skill(signed_program(&id, "u", utilities(&[[0.1, 0.9]]))).unwrap();
+    flat.set_predicate_options("U", opts(|o| o.exponential = true)).unwrap();
+    let (a, b) = (0.1f32.exp(), 0.9f32.exp());
+    assert!(close(&flat.posterior("U").unwrap(), &[a / (a + b), b / (a + b)]));
+    // Evidence still decides.
+    engine.set_evidence("U", 0).unwrap();
+    assert!(close(&engine.posterior("U").unwrap(), &[1.0, 0.0]));
+}
+
+#[test]
+fn exponential_predicates_read_utilities_on_the_exact_path_too() {
+    // U = 1 is worth X (a continuous value), U = 0 is worth 1. With X observed at 8.5 the
+    // utilities are [1, 8.5]: a near-certain choice. (The exact path normalized the beliefs
+    // to [0.11, 0.89] before exponentiating, which gave about [0.31, 0.69].)
+    let id = NodeIdentity::generate();
+    let program = Program {
+        types: vec![TypeDef::continuous("level", 0.0, 10.0, 10)],
+        predicates: vec![
+            PredicateDef { name: "X".into(), role: Context, args: vec![], value_type: Some("level".into()) },
+            PredicateDef { name: "U".into(), role: Context, args: vec![], value_type: None },
+        ],
+        conditionals: vec![Conditional {
+            name: "worth".into(),
+            patterns: vec![
+                Pattern { kind: PatternKind::Condact, predicate: "X".into(), args: vec![] },
+                Pattern { kind: PatternKind::Condact, predicate: "U".into(), args: vec![] },
+            ],
+            function_vars: vec![],
+            function: Function::PiecewiseLinear {
+                default: 0.0,
+                pieces: vec![
+                    Piece { lo: vec![0.0, 0.0], hi: vec![10.0, 1.0], coef: vec![1.0, 0.0, 0.0] },
+                    Piece { lo: vec![0.0, 1.0], hi: vec![10.0, 2.0], coef: vec![0.0, 1.0, 0.0] },
+                ],
+            },
+            learnable: false,
+            normal: None,
+        }],
+    };
+    let mut engine = SigmaEngine::new();
+    engine.compile_skill(signed_program(&id, "worth", program)).unwrap();
+    assert!(engine.exact_state(&|_| None).is_some(), "the graph is solved exactly");
+    engine.set_value("X", 8.5).unwrap();
+    engine.set_predicate_options("U", opts(|o| o.exponential = true)).unwrap();
+    let p = engine.posterior("U").unwrap();
+    let (a, b) = (1.0f32.exp(), 8.5f32.exp());
+    assert!(close(&p, &[a / (a + b), b / (a + b)]), "{p:?}");
+}

@@ -369,3 +369,120 @@ fn expectation_propagation_runs_on_exact_functions() {
     assert!((me - mp).abs() < 0.25, "{me} vs {mp}");
     assert!((ve - vp).abs() < 0.35 * ve, "{ve} vs {vp}");
 }
+
+#[test]
+fn neural_functions_learn_through_messages_when_a_slot_is_unobserved() {
+    // Activity is never observed: only a noisy report of it (`Seen`, right 90% of the time).
+    // The net learns from what the report's message says of Activity. It used to learn only
+    // from fully observed assignments, so here it never learned.
+    let id = NodeIdentity::generate();
+    let program = Program {
+        types: vec![
+            TypeDef::symbolic("weather", &["sun", "rain", "snow"]),
+            TypeDef::symbolic("activity", &["walk", "read", "ski"]),
+        ],
+        predicates: vec![
+            pred("Weather", PredicateRole::Context, Some("weather")),
+            pred("Activity", PredicateRole::Context, Some("activity")),
+            pred("Seen", PredicateRole::Context, Some("activity")),
+        ],
+        conditionals: vec![
+            learnable(
+                vec![pat(PatternKind::Condition, "Weather"), pat(PatternKind::Condact, "Activity")],
+                Function::Neural(NeuralNet::new(&[2, 8, 1], 7)),
+                Some(1),
+            ),
+            Conditional {
+                name: "report".into(),
+                patterns: vec![pat(PatternKind::Condact, "Activity"), pat(PatternKind::Condact, "Seen")],
+                function_vars: vec![],
+                function: Function::Table((0..9).map(|i| if i / 3 == i % 3 { 0.9 } else { 0.05 }).collect()),
+                learnable: false,
+                normal: Some(1),
+            },
+        ],
+    };
+    let mut engine = SigmaEngine::new();
+    engine.compile_skill(signed_program(&id, "activities", program.clone())).unwrap();
+    for _ in 0..300 {
+        for w in 0..3 {
+            engine.set_evidence("Weather", w).unwrap();
+            engine.set_evidence("Seen", w).unwrap();
+            engine.learn_gradient(0.2);
+        }
+    }
+    let Some(Function::Neural(_)) = engine.learned_function("activities", 0) else {
+        panic!("the net learned with Activity unobserved")
+    };
+    engine.clear_evidence("Seen");
+    // A fresh compile with the learned models predicts from the net alone.
+    let mut again = SigmaEngine::new();
+    again.compile_skill(signed_program(&id, "activities", program)).unwrap();
+    again.models = engine.models.clone();
+    again.apply_learned_functions();
+    for w in 0..3 {
+        again.set_evidence("Weather", w).unwrap();
+        let p = again.posterior("Activity").unwrap();
+        assert!(p[w] > 0.7, "weather {w}: {p:?}");
+    }
+}
+
+#[test]
+fn a_function_shared_by_function_variables_learns_one_set_of_parameters() {
+    // `Temp(room)` is one Gaussian of the room's coordinate (0 or 1) and the temperature. Each
+    // room grounds a slice of it at its own weight offset; learning used to key the learned
+    // parameters by that slice's offset, which forked the one function into a copy per room.
+    let id = NodeIdentity::generate();
+    let program = Program {
+        types: vec![TypeDef::symbolic("room", &["kitchen", "hall"]), TypeDef::continuous("celsius", 0.0, 40.0, 40)],
+        predicates: vec![PredicateDef {
+            name: "Temp".into(),
+            role: PredicateRole::Context,
+            args: vec!["room".into()],
+            value_type: Some("celsius".into()),
+        }],
+        conditionals: vec![Conditional {
+            name: "temp".into(),
+            patterns: vec![Pattern {
+                kind: PatternKind::Condact,
+                predicate: "Temp".into(),
+                args: vec![Term::Var("r".into())],
+            }],
+            function_vars: vec!["r".into()],
+            function: Function::Gaussian { target: 1, mean: vec![20.0, 0.0, 0.0], std: 8.0 },
+            learnable: true,
+            normal: Some(0),
+        }],
+    };
+    let mut engine = SigmaEngine::new();
+    engine.compile_skill(signed_program(&id, "rooms", program)).unwrap();
+    // The kitchen is about 15 °C, the hall about 25 °C.
+    let readings = [(14.6, 25.3), (15.4, 24.6), (15.1, 25.2), (14.9, 24.9)];
+    for _ in 0..80 {
+        for &(kitchen, hall) in &readings {
+            engine.set_value("Temp(kitchen)", kitchen).unwrap();
+            engine.set_value("Temp(hall)", hall).unwrap();
+            engine.learn_gradient(0.3);
+        }
+    }
+    assert_eq!(engine.models.functions.len(), 1, "one function, not a copy per room");
+    let Some(Function::Gaussian { mean, .. }) = engine.learned_function("rooms", 0).cloned() else {
+        panic!("a learned gaussian")
+    };
+    // Intercept: the kitchen; the room's coefficient: how much warmer the hall is.
+    assert!((mean[0] - 15.0).abs() < 1.0 && (mean[1] - 10.0).abs() < 1.0, "{mean:?}");
+    engine.clear_evidence("Temp(kitchen)");
+    engine.clear_evidence("Temp(hall)");
+    assert!((engine.expected_value("Temp(kitchen)").unwrap() - 15.0).abs() < 1.0);
+    assert!((engine.expected_value("Temp(hall)").unwrap() - 25.0).abs() < 1.0);
+    // What one room teaches moves the shared function for the other too.
+    let before = engine.expected_value("Temp(hall)").unwrap();
+    for _ in 0..20 {
+        for kitchen in [19.4, 20.6, 20.2, 19.8] {
+            engine.set_value("Temp(kitchen)", kitchen).unwrap();
+            engine.learn_gradient(0.3);
+        }
+    }
+    engine.clear_evidence("Temp(kitchen)");
+    assert!(engine.expected_value("Temp(hall)").unwrap() > before + 3.0);
+}

@@ -158,3 +158,71 @@ fn three_devices_converge_and_strangers_stay_out() {
     assert!(!pc.0.is_paired(&nas.1));
     assert!(phone.0.unpair_device(&phone.1).is_err());
 }
+
+#[test]
+fn semantic_merges_keep_feature_counts_within_concept_counts() {
+    // Two devices learn the same concept apart: two purring cats here, two silent ones there.
+    let (mut phone, mut pc) = (SemanticMemory::default(), SemanticMemory::default());
+    for _ in 0..2 {
+        phone.learn("cat", &[("Purrs".into(), 1)]);
+        pc.learn("cat", &[("Purrs".into(), 0)]);
+    }
+    let mut a = phone.clone();
+    assert!(a.merge(&pc));
+    let mut b = pc.clone();
+    assert!(b.merge(&phone));
+    assert_eq!(a, b, "commutative");
+    // Every object is counted once, and P(Purrs | cat) is a distribution. (A max of each count
+    // alone gave count 2 with feature counts 2 + 2, so the likelihoods summed to 1.5.)
+    assert_eq!(a.concepts(), [("cat".to_string(), 4.0)]);
+    let p: Vec<f32> = (0..2).map(|x| a.likelihood_of("cat", "Purrs", x, 2)).collect();
+    assert!((p.iter().sum::<f32>() - 1.0).abs() < 1e-6, "{p:?}");
+    assert!((p[0] - 0.5).abs() < 1e-6);
+    // Idempotent, and associative with a third replica.
+    assert!(!a.merge(&pc) && !a.merge(&phone) && !a.merge(&a.clone()));
+    let mut nas = SemanticMemory::default();
+    nas.learn("cat", &[("Purrs".into(), 1)]);
+    let mut left = a.clone();
+    left.merge(&nas);
+    let mut right = nas.clone();
+    right.merge(&pc);
+    right.merge(&phone);
+    assert_eq!(left, right, "associative");
+    assert_eq!(left.concepts(), [("cat".to_string(), 5.0)]);
+    // A device learning more after a sync replaces its own tally, never adds it twice.
+    phone.learn("cat", &[("Purrs".into(), 1)]);
+    a.merge(&phone);
+    assert_eq!(a.concepts(), [("cat".to_string(), 5.0)]);
+    // A tally no device could have learned (more feature counts than objects) is refused.
+    let mut forged = SemanticMemory::default();
+    forged.learn("dog", &[("Barks".into(), 1)]);
+    let mut bytes = postcard::to_allocvec(&forged).unwrap();
+    let count_at = bytes.windows(4).position(|w| w == 1.0f32.to_le_bytes()).unwrap();
+    bytes[count_at..count_at + 4].copy_from_slice(&0.5f32.to_le_bytes());
+    let forged: SemanticMemory = postcard::from_bytes(&bytes).unwrap();
+    assert!(forged.concepts().is_empty());
+}
+
+#[test]
+fn semantic_memory_stored_before_replica_tallies_is_read_and_repaired() {
+    #[derive(serde::Serialize)]
+    struct OldConcept {
+        count: f32,
+        features: std::collections::BTreeMap<String, Vec<f32>>,
+    }
+    #[derive(serde::Serialize)]
+    struct Old {
+        concepts: std::collections::BTreeMap<String, OldConcept>,
+        domains: std::collections::BTreeMap<String, usize>,
+    }
+    // As the old max-of-counts merge could leave it: 2 cats, 4 Purrs counts.
+    let old = Old {
+        concepts: [("cat".into(), OldConcept { count: 2.0, features: [("Purrs".into(), vec![2.0, 2.0])].into() })]
+            .into(),
+        domains: [("Purrs".into(), 2)].into(),
+    };
+    let m = SemanticMemory::decode_legacy(&postcard::to_allocvec(&old).unwrap()).unwrap();
+    assert_eq!(m.concepts(), [("cat".to_string(), 4.0)]);
+    let total: f32 = (0..2).map(|x| m.likelihood_of("cat", "Purrs", x, 2)).sum();
+    assert!(total <= 1.0 + 1e-6);
+}

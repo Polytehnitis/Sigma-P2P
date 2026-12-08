@@ -9,7 +9,14 @@
 //!   "Colonel West sells missiles to Cuba." is `sell(e) ∧ agent(e, colonel west) ∧ theme(e, m)
 //!   ∧ missile(m) ∧ to(e, cuba)`. "Cuba is a hostile nation." is `nation(cuba) ∧ hostile(cuba)`.
 //!   Things introduced with "a", "some" or a bare plural become new constants (Skolem
-//!   constants); names and "the …" become named constants; "not" makes a negative fact.
+//!   constants); names and "the …" become named constants; "not" makes a negative fact, the
+//!   denial of the sentence as a whole: "Cuba is not a hostile nation." answers "Is Cuba a
+//!   hostile nation?" (no) but not "Is Cuba a nation?". "He", "she", "it" are the subject of
+//!   the fact told before, a thing and never the event of its verb.
+//! * **Hedges.** A sentence said with "might", "may", "could", "should", "must", or with
+//!   "rarely", "sometimes", "usually", "probably", "perhaps" and the like, is kept as what it
+//!   is: something that may not hold. Nothing is deduced from it as if it did, and a question
+//!   it alone would answer gets "Maybe", with the sentence it rests on.
 //! * **Rules.** "When an American sells weapons to a hostile nation, that American is a
 //!   criminal." becomes a definite clause: its condition's indefinites are variables, "that
 //!   American", "the American", "he", "it" refer back to them, and the consequence holds for
@@ -104,6 +111,33 @@ pub enum Clause {
     /// Whenever `body` matches, `head` holds. Head variables not in the body are new
     /// constants per match.
     Rule { body: Vec<Atom>, head: Vec<Atom> },
+    /// A fact or rule said with a hedge (`hedge`: "might", "rarely"): it may not hold, so it is
+    /// not deduced from; questions it would answer get "Maybe", citing it.
+    Hedged { hedge: String, clause: Box<Clause> },
+}
+
+impl Clause {
+    /// Its atoms, hedged or not.
+    fn atoms(&self) -> Vec<&Atom> {
+        match self {
+            Clause::Fact { atoms, .. } => atoms.iter().collect(),
+            Clause::Rule { body, head } => body.iter().chain(head).collect(),
+            Clause::Hedged { clause, .. } => clause.atoms(),
+        }
+    }
+
+    /// What kind of clause it is, and its logic, as [`ToldKb::to_csv`] writes them.
+    fn logic(&self) -> (String, String) {
+        match self {
+            Clause::Fact { atoms, negative: false } => ("fact".into(), conjunction(atoms)),
+            Clause::Fact { atoms, negative: true } => ("negative fact".into(), format!("¬({})", conjunction(atoms))),
+            Clause::Rule { body, head } => ("rule".into(), format!("{} → {}", conjunction(body), conjunction(head))),
+            Clause::Hedged { hedge, clause } => {
+                let (kind, logic) = clause.logic();
+                (format!("hedged {kind} ({hedge})"), logic)
+            }
+        }
+    }
 }
 
 /// One told sentence.
@@ -147,6 +181,11 @@ pub struct ToldKb {
     /// Unary predicates said as nouns (the rest are adjectives or verbs).
     nouns: BTreeSet<String>,
     closure: Closure,
+    /// What would follow were the hedged sentences true too; `None` without any.
+    maybe: Option<Closure>,
+    /// The subject of the fact told last, and its head word: who "he", "she", "it" mean in
+    /// the next sentence.
+    referent: Option<(String, Term)>,
     /// Common-sense knowledge whose `IsA` links also let one told kind stand for another
     /// (see [`crate::commonsense`]).
     background: Option<std::sync::Arc<crate::commonsense::Store>>,
@@ -158,27 +197,24 @@ struct Closure {
     facts: Vec<Atom>,
     /// For a derived fact, the entry of the rule that gave it.
     why: Vec<Option<usize>>,
+    /// For each fact, the first hedged sentence it rests on (only when hedges count).
+    hedged_by: Vec<Option<usize>>,
     by_pred: HashMap<(String, usize), Vec<usize>>,
     seen: BTreeSet<Atom>,
-    /// Negative facts (only matched directly).
-    negative: Vec<Atom>,
-    negative_by_pred: HashMap<(String, usize), Vec<usize>>,
+    /// Negative facts: each told denial as a whole (`¬(A ∧ B)`), with its entry.
+    negative: Vec<(Vec<Atom>, usize)>,
 }
 
 impl Closure {
-    fn add(&mut self, atom: Atom, why: Option<usize>) -> bool {
+    fn add(&mut self, atom: Atom, why: Option<usize>, hedged_by: Option<usize>) -> bool {
         if self.facts.len() >= MAX_FACTS || !self.seen.insert(atom.clone()) {
             return false;
         }
         self.by_pred.entry((atom.pred.clone(), atom.args.len())).or_default().push(self.facts.len());
         self.facts.push(atom);
         self.why.push(why);
+        self.hedged_by.push(hedged_by);
         true
-    }
-
-    fn add_negative(&mut self, atom: Atom) {
-        self.negative_by_pred.entry((atom.pred.clone(), atom.args.len())).or_default().push(self.negative.len());
-        self.negative.push(atom);
     }
 }
 
@@ -251,9 +287,6 @@ const IGNORED: &[&str] = &[
     "too",
     "really",
     "always",
-    "usually",
-    "often",
-    "sometimes",
     "now",
     "already",
     "still",
@@ -270,6 +303,33 @@ const IGNORED: &[&str] = &[
     "very",
     "please",
     "so",
+];
+/// Auxiliaries that say something may hold, or ought to, not that it does.
+const MODAL_HEDGES: &[&str] = &["might", "may", "could", "would", "should", "must"];
+/// Adverbs that say something holds only now and then, or perhaps.
+const ADVERB_HEDGES: &[&str] = &[
+    "rarely",
+    "seldom",
+    "sometimes",
+    "occasionally",
+    "often",
+    "usually",
+    "generally",
+    "mostly",
+    "normally",
+    "typically",
+    "frequently",
+    "probably",
+    "possibly",
+    "perhaps",
+    "maybe",
+    "apparently",
+    "supposedly",
+    "allegedly",
+    "hardly",
+    "barely",
+    "scarcely",
+    "almost",
 ];
 /// Prepositions that say where, and when.
 const LOCATION_PREPS: &[&str] = &[
@@ -296,6 +356,7 @@ fn closed(w: &str) -> bool {
         WH,
         REL,
         IGNORED,
+        ADVERB_HEDGES,
         &["and", "or", "but", ",", "'s", "no", "there"],
     ]
     .iter()
@@ -386,6 +447,19 @@ fn adverb_only(w: &str) -> bool {
     !w.is_empty() && !closed(w) && wordnet().parts_of_speech(w) == [Pos::Adverb]
 }
 
+/// The word that hedges a statement, if one does: a modal auxiliary used as one ("West
+/// might sell missiles", not "born in May") or an adverb such as "rarely" or "probably".
+fn hedge_of(t: &[Tok]) -> Option<String> {
+    t.iter().enumerate().find_map(|(k, x)| {
+        let modal = is(MODAL_HEDGES, &x.low)
+            && !(x.cap && k > 0)
+            && t.get(k + 1).is_some_and(|n| {
+                is(NEG, &n.low) || is(COPULAS, &n.low) || n.low == "have" || verb_lemma(&n.low).is_some()
+            });
+        (modal || is(ADVERB_HEDGES, &x.low)).then(|| x.low.clone())
+    })
+}
+
 fn is_number(w: &str) -> bool {
     w.chars().all(|c| c.is_ascii_digit())
 }
@@ -393,7 +467,8 @@ fn is_number(w: &str) -> bool {
 /// Can be part of a noun phrase.
 fn nominal(t: &Tok) -> bool {
     if closed(&t.low) {
-        return false;
+        // "in May" is the month, not the modal.
+        return t.cap && t.low == "may";
     }
     if is_number(&t.low) || t.cap || !known(&t.low) {
         return true;
@@ -504,7 +579,7 @@ impl<'a> Parser<'a> {
     }
 
     fn skip_ignored(&mut self) {
-        while is(IGNORED, self.low()) || adverb_only(self.low()) {
+        while is(IGNORED, self.low()) || is(ADVERB_HEDGES, self.low()) || adverb_only(self.low()) {
             self.i += 1;
         }
     }
@@ -1133,7 +1208,8 @@ impl ToldKb {
         self.entries.is_empty()
     }
 
-    /// Reads one sentence as a fact or a rule. `entry` numbers its new constants.
+    /// Reads one sentence as a fact or a rule, hedged when it says it may not hold. `entry`
+    /// numbers its new constants.
     fn read(&mut self, sentence: &str, entry: usize, referents: &mut Vec<(String, Term)>) -> Result<Clause, String> {
         let text = without_end(sentence);
         if text.is_empty() {
@@ -1143,6 +1219,15 @@ impl ToldKb {
         if t.first().is_some_and(|x| is(WH, &x.low) && !is(CONDITIONALS, &x.low)) {
             return Err("That is a question.".into());
         }
+        let clause = self.read_tokens(&t, entry, referents)?;
+        Ok(match hedge_of(&t) {
+            Some(hedge) => Clause::Hedged { hedge, clause: Box::new(clause) },
+            None => clause,
+        })
+    }
+
+    fn read_tokens(&mut self, t: &[Tok], entry: usize, referents: &mut Vec<(String, Term)>) -> Result<Clause, String> {
+        let t = t.to_vec();
         let mut env = Env {
             mode: Mode::Rule,
             next_var: 0,
@@ -1222,21 +1307,22 @@ impl ToldKb {
         if let Some(i) = self.entries.iter().position(|e| same_sentence(&e.sentence, &sentence)) {
             return Ok(&self.entries[i]);
         }
-        let mut referents = self.last_referents();
+        let mut referents: Vec<(String, Term)> = self.referent.iter().cloned().collect();
         let clause = self.read(&sentence, self.entries.len(), &mut referents)?;
+        self.referent = Self::next_referent(&clause, &referents);
         self.entries.push(Entry { sentence, clause });
         self.rebuild_closure();
         Ok(self.entries.last().unwrap())
     }
 
-    fn last_referents(&self) -> Vec<(String, Term)> {
-        let mut referents = Vec::new();
-        if let Some(Entry { clause: Clause::Fact { atoms, .. }, .. }) = self.entries.last() {
-            if let Some(agent) = atoms.iter().find(|a| a.args.len() == 1) {
-                referents.push((agent.pred.clone(), agent.args[0].clone()));
-            }
+    /// Who "he", "she", "it" mean after `clause`: a fact's subject (as reading it noted, a
+    /// thing, not its verb's event); nobody after a rule.
+    fn next_referent(clause: &Clause, referents: &[(String, Term)]) -> Option<(String, Term)> {
+        match clause {
+            Clause::Rule { .. } => None,
+            Clause::Hedged { clause, .. } => Self::next_referent(clause, referents),
+            Clause::Fact { .. } => referents.last().cloned(),
         }
-        referents
     }
 
     /// Forgets a told sentence. False if it was not told.
@@ -1255,78 +1341,36 @@ impl ToldKb {
     /// Replaces everything with these sentences (oldest first). Returns the ones that could
     /// not be read, with why.
     pub fn load(&mut self, sentences: &[String]) -> Vec<(String, String)> {
-        *self = ToldKb::default();
+        let background = self.background.take();
+        *self = ToldKb { background, ..ToldKb::default() };
         let mut failed = Vec::new();
-        let mut referents = Vec::new();
         for s in sentences.iter().take(MAX_TOLD) {
             let s = without_end(s).to_string();
             if self.entries.iter().any(|e| same_sentence(&e.sentence, &s)) {
                 continue;
             }
+            let mut referents: Vec<(String, Term)> = self.referent.iter().cloned().collect();
             match self.read(&s, self.entries.len(), &mut referents) {
                 Ok(clause) => {
-                    if !matches!(clause, Clause::Fact { .. }) {
-                        referents.clear();
-                    }
+                    self.referent = Self::next_referent(&clause, &referents);
                     self.entries.push(Entry { sentence: s, clause });
                 }
                 Err(e) => failed.push((s, e)),
             }
-            referents.drain(..referents.len().saturating_sub(1));
         }
         self.rebuild_closure();
         failed
     }
 
-    /// Applies the rules forwards to the facts until nothing new follows.
+    /// Applies the rules forwards to the facts until nothing new follows: once over what was
+    /// told outright, and once more counting the hedged sentences too, when there are any.
     fn rebuild_closure(&mut self) {
-        let mut c = Closure::default();
-        for e in &self.entries {
-            if let Clause::Fact { atoms, negative } = &e.clause {
-                for a in atoms {
-                    if *negative {
-                        c.add_negative(a.clone());
-                    } else {
-                        c.add(a.clone(), None);
-                    }
-                }
-            }
-        }
         let lex = Lexicon::new(&self.entries, self.background.as_deref());
-        for _ in 0..MAX_ROUNDS {
-            let mut new = Vec::new();
-            for (k, e) in self.entries.iter().enumerate() {
-                let Clause::Rule { body, head } = &e.clause else { continue };
-                let body_vars: BTreeSet<u32> = vars(body);
-                for s in solve(body, &c, &lex, false, MAX_SOLUTIONS) {
-                    // A new constant per match for what only the consequence introduces.
-                    let mut s = s.subst;
-                    let binding: Vec<String> =
-                        body_vars.iter().map(|v| s.get(v).map(|t| format!("{t:?}")).unwrap_or_default()).collect();
-                    let tag = blake3::hash(binding.join("|").as_bytes()).to_hex()[..8].to_string();
-                    for v in vars(head) {
-                        if !body_vars.contains(&v) {
-                            let key = format!("#r{k}.{v}.{tag}");
-                            s.insert(v, Term::Const(key));
-                        }
-                    }
-                    for a in head {
-                        new.push((substitute(a, &s), k));
-                    }
-                }
-            }
-            let mut changed = false;
-            for (a, k) in new {
-                if a.args.iter().all(|t| matches!(t, Term::Const(_))) {
-                    changed |= c.add(a, Some(k));
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
+        let c = derive(&self.entries, &lex, false);
+        let hedged = self.entries.iter().any(|e| matches!(e.clause, Clause::Hedged { .. }));
+        let maybe = hedged.then(|| derive(&self.entries, &lex, true));
         // How rule-made constants are said: by their kind.
-        for a in &c.facts {
+        for a in c.facts.iter().chain(maybe.iter().flat_map(|m| &m.facts)) {
             if a.args.len() == 1 {
                 if let Term::Const(k) = &a.args[0] {
                     if k.starts_with("#r") && !self.display.contains_key(k) && self.nouns.contains(&a.pred) {
@@ -1336,6 +1380,7 @@ impl ToldKb {
             }
         }
         self.closure = c;
+        self.maybe = maybe;
     }
 
     /// Every fact that holds, told or derived.
@@ -1363,18 +1408,50 @@ impl ToldKb {
         }
         let q = self.shift(&t)?;
         let lex = Lexicon::new(&self.entries, self.background.as_deref());
-        let reply = match &q {
+        let reply = match self.find(&q, &self.closure, &lex) {
+            Some((Found::Yes(Some(k)), _)) => Some(format!("Yes. That follows from \"{}\".", self.entries[k].sentence)),
+            Some((Found::Yes(None), _)) => Some("Yes.".to_string()),
+            Some((Found::No, _)) => Some("No.".to_string()),
+            Some((Found::Said(said), _)) => Some(format!("{}.", capitalize(&join_and(&said)))),
+            // Only a hedged sentence answers it: a maybe, and what it rests on.
+            None => self.maybe.as_ref().and_then(|m| self.find(&q, m, &lex)).map(|(found, hedges)| {
+                let cited: Vec<String> = hedges.iter().map(|&k| format!("\"{}\"", self.entries[k].sentence)).collect();
+                let lead = match found {
+                    Found::Yes(_) => "Maybe".to_string(),
+                    Found::No => "Maybe not".to_string(),
+                    Found::Said(said) => format!("Maybe {}", join_and(&said)),
+                };
+                format!("{lead}. You told me {}.", join_and(&cited))
+            }),
+        };
+        Some(match reply {
+            Some(a) => Reply::Answer(a),
+            None => Reply::Unknown { closest: self.closest(&t) },
+        })
+    }
+
+    /// What `q` finds in `c`, and the hedged sentences that rests on (none in what holds for
+    /// certain).
+    fn find(&self, q: &Shifted, c: &Closure, lex: &Lexicon) -> Option<(Found, Vec<usize>)> {
+        let mut hedges: Vec<usize> = Vec::new();
+        let rests_on = |used: &[usize], hedges: &mut Vec<usize>| {
+            for k in used.iter().filter_map(|&f| c.hedged_by[f]) {
+                if !hedges.contains(&k) {
+                    hedges.push(k);
+                }
+            }
+        };
+        let found = match q {
             Shifted::Polar(atoms) => {
-                if let Some(s) = solve(atoms, &self.closure, &lex, false, 1).into_iter().next() {
-                    let rule = s.used.iter().find_map(|&f| self.closure.why[f]);
-                    Some(match rule {
-                        Some(k) => format!("Yes. That follows from \"{}\".", self.entries[k].sentence),
-                        None => "Yes.".to_string(),
-                    })
-                } else if !solve(atoms, &self.closure, &lex, true, 1).is_empty() {
-                    Some("No.".into())
+                if let Some(s) = solve(atoms, c, lex, 1).into_iter().next() {
+                    rests_on(&s.used, &mut hedges);
+                    Found::Yes(s.used.iter().find_map(|&f| c.why[f]))
                 } else {
-                    None
+                    let k = refuted_by(atoms, c, lex)?;
+                    if matches!(self.entries[k].clause, Clause::Hedged { .. }) {
+                        hedges.push(k);
+                    }
+                    Found::No
                 }
             }
             Shifted::Wh { atoms, answer, preps } => {
@@ -1385,13 +1462,13 @@ impl ToldKb {
                     }
                 };
                 if preps.is_empty() {
-                    let found: Vec<Term> = solve(atoms, &self.closure, &lex, false, MAX_SOLUTIONS)
-                        .into_iter()
-                        .filter_map(|s| s.subst.get(answer).cloned())
-                        .collect();
+                    let solutions = solve(atoms, c, lex, MAX_SOLUTIONS);
+                    let found: Vec<(&Term, &[usize])> =
+                        solutions.iter().filter_map(|s| s.subst.get(answer).map(|t| (t, s.used.as_slice()))).collect();
                     // Names before things only described ("a president of the United States").
-                    let named = found.iter().any(|t| !is_new_constant(t));
-                    for t in found.iter().filter(|t| !named || !is_new_constant(t)) {
+                    let named = found.iter().any(|(t, _)| !is_new_constant(t));
+                    for (t, used) in found.iter().filter(|(t, _)| !named || !is_new_constant(t)) {
+                        rests_on(used, &mut hedges);
                         add(self.say(t));
                     }
                 } else {
@@ -1399,22 +1476,27 @@ impl ToldKb {
                         for p in list {
                             let mut with = atoms.clone();
                             with.push(Atom::new(p, vec![target.clone(), Term::Var(*answer)]));
-                            for s in solve(&with, &self.closure, &lex, false, MAX_SOLUTIONS) {
+                            for s in solve(&with, c, lex, MAX_SOLUTIONS) {
                                 if let Some(t) = s.subst.get(answer) {
+                                    rests_on(&s.used, &mut hedges);
                                     add(format!("{} {}", capitalize(p), self.say(t)));
                                 }
                             }
                         }
                     }
                 }
-                (!said.is_empty()).then(|| format!("{}.", capitalize(&join_and(&said))))
+                if said.is_empty() {
+                    return None;
+                }
+                Found::Said(said)
             }
-            Shifted::Describe(t) => self.describe(t),
+            // A description is of what holds for certain only.
+            Shifted::Describe(t) if std::ptr::eq(c, &self.closure) => {
+                Found::Said(vec![self.describe(t)?.trim_end_matches('.').to_string()])
+            }
+            Shifted::Describe(_) => return None,
         };
-        Some(match reply {
-            Some(a) => Reply::Answer(a),
-            None => Reply::Unknown { closest: self.closest(&t) },
-        })
+        Some((found, hedges))
     }
 
     /// "What do you know about Cuba?", "Tell me about Cuba": the told sentences about it.
@@ -1646,6 +1728,135 @@ impl ToldKb {
     }
 }
 
+/// What follows from `entries`: their facts, then their rules applied forwards until nothing
+/// new follows (bounded). With `hedges`, hedged sentences count as if they held, and each fact
+/// remembers the first hedged sentence it rests on; without, they are left out.
+fn derive(entries: &[Entry], lex: &Lexicon, hedges: bool) -> Closure {
+    let plain = |k: usize| -> Option<(&Clause, Option<usize>)> {
+        match &entries[k].clause {
+            Clause::Hedged { clause, .. } if hedges => Some((clause.as_ref(), Some(k))),
+            Clause::Hedged { .. } => None,
+            other => Some((other, None)),
+        }
+    };
+    let mut c = Closure::default();
+    for k in 0..entries.len() {
+        if let Some((Clause::Fact { atoms, negative }, hedge)) = plain(k) {
+            if *negative {
+                c.negative.push((atoms.clone(), k));
+            } else {
+                for a in atoms {
+                    c.add(a.clone(), None, hedge);
+                }
+            }
+        }
+    }
+    for _ in 0..MAX_ROUNDS {
+        let mut new = Vec::new();
+        for k in 0..entries.len() {
+            let Some((Clause::Rule { body, head }, hedge)) = plain(k) else { continue };
+            let body_vars: BTreeSet<u32> = vars(body);
+            for s in solve(body, &c, lex, MAX_SOLUTIONS) {
+                let rests_on = hedge.or_else(|| s.used.iter().find_map(|&f| c.hedged_by[f]));
+                // A new constant per match for what only the consequence introduces.
+                let mut subst = s.subst;
+                let binding: Vec<String> =
+                    body_vars.iter().map(|v| subst.get(v).map(|t| format!("{t:?}")).unwrap_or_default()).collect();
+                let tag = blake3::hash(binding.join("|").as_bytes()).to_hex()[..8].to_string();
+                for v in vars(head) {
+                    if !body_vars.contains(&v) {
+                        let key = format!("#r{k}.{v}.{tag}");
+                        subst.insert(v, Term::Const(key));
+                    }
+                }
+                for a in head {
+                    new.push((substitute(a, &subst), k, rests_on));
+                }
+            }
+        }
+        let mut changed = false;
+        for (a, k, rests_on) in new {
+            if a.args.iter().all(|t| matches!(t, Term::Const(_))) {
+                changed |= c.add(a, Some(k), rests_on);
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    c
+}
+
+/// The told denial a question would contradict, if any. A denial is of its sentence as a
+/// whole: "West does not sell missiles to Cuba" is `¬∃e,m (sell(e) ∧ agent(e, west) ∧
+/// theme(e, m) ∧ missile(m) ∧ to(e, cuba))`. The answer is no when what the question says,
+/// with what holds, makes all of it true: "Does West sell missiles to Cuba?" does, "Does West
+/// sell missiles?" does not (to someone else, perhaps).
+fn refuted_by(question: &[Atom], c: &Closure, lex: &Lexicon) -> Option<usize> {
+    // The question's unknowns are things of their own, which the denial's "a missile" can be.
+    let asked: Vec<Atom> = question
+        .iter()
+        .map(|a| {
+            let args = a
+                .args
+                .iter()
+                .map(|t| match t {
+                    Term::Var(v) => Term::Const(format!("?{v}")),
+                    t => t.clone(),
+                })
+                .collect();
+            Atom { pred: a.pred.clone(), args }
+        })
+        .collect();
+    for (denied, k) in &c.negative {
+        let mut skolems: HashMap<String, u32> = HashMap::new();
+        let goals: Vec<Atom> = denied
+            .iter()
+            .map(|a| {
+                let args = a
+                    .args
+                    .iter()
+                    .map(|t| match t {
+                        Term::Const(n) if n.starts_with('#') => {
+                            let next = skolems.len() as u32;
+                            Term::Var(*skolems.entry(n.clone()).or_insert(next))
+                        }
+                        t => t.clone(),
+                    })
+                    .collect();
+                Atom { pred: a.pred.clone(), args }
+            })
+            .collect();
+        let wanted: BTreeSet<String> = goals
+            .iter()
+            .flat_map(|g| if g.args.len() == 1 { lex.alternatives(&g.pred) } else { vec![g.pred.clone()] })
+            .collect();
+        let mut world = Closure::default();
+        for a in c.facts.iter().filter(|a| wanted.contains(&a.pred)) {
+            world.add(a.clone(), None, None);
+        }
+        let from_question = world.facts.len();
+        for a in &asked {
+            world.add(a.clone(), None, None);
+        }
+        // The question must be what makes it true (not what was told alone).
+        if solve(&goals, &world, lex, MAX_SOLUTIONS).iter().any(|s| s.used.iter().any(|&f| f >= from_question)) {
+            return Some(*k);
+        }
+    }
+    None
+}
+
+/// What a question found, before it is said.
+enum Found {
+    /// It holds; with the rule it follows from.
+    Yes(Option<usize>),
+    /// It was denied.
+    No,
+    /// The things asked for, as said ("Cuba", "In the kitchen"), or a description.
+    Said(Vec<String>),
+}
+
 /// A question as the statement it asks about.
 enum Shifted {
     /// Holds or not.
@@ -1775,10 +1986,7 @@ impl<'a> Lexicon<'a> {
     fn new(entries: &[Entry], background: Option<&'a crate::commonsense::Store>) -> Self {
         let mut unary = BTreeSet::new();
         for e in entries {
-            let atoms: Vec<&Atom> = match &e.clause {
-                Clause::Fact { atoms, .. } => atoms.iter().collect(),
-                Clause::Rule { body, head } => body.iter().chain(head).collect(),
-            };
+            let atoms = e.clause.atoms();
             unary.extend(atoms.into_iter().filter(|a| a.args.len() == 1).map(|a| a.pred.clone()));
         }
         Self { unary, background, ancestors: Default::default() }
@@ -1817,13 +2025,12 @@ struct Solution {
     used: Vec<usize>,
 }
 
-/// Every way `goals` match the facts (`negative`: the negative facts), up to `limit`.
-fn solve(goals: &[Atom], c: &Closure, lex: &Lexicon, negative: bool, limit: usize) -> Vec<Solution> {
+/// Every way `goals` match the facts, up to `limit`.
+fn solve(goals: &[Atom], c: &Closure, lex: &Lexicon, limit: usize) -> Vec<Solution> {
     let mut alternatives: HashMap<String, Vec<String>> = HashMap::new();
     for g in goals {
         if g.args.len() == 1 && !alternatives.contains_key(&g.pred) {
-            alternatives
-                .insert(g.pred.clone(), if negative { vec![g.pred.clone()] } else { lex.alternatives(&g.pred) });
+            alternatives.insert(g.pred.clone(), lex.alternatives(&g.pred));
         }
     }
     let mut out = Vec::new();
@@ -1831,7 +2038,7 @@ fn solve(goals: &[Atom], c: &Closure, lex: &Lexicon, negative: bool, limit: usiz
     let mut used = Vec::new();
     let mut s = BTreeMap::new();
     let remaining: Vec<&Atom> = goals.iter().collect();
-    search(&remaining, c, &alternatives, negative, &mut s, &mut used, &mut out, limit, &mut steps);
+    search(&remaining, c, &alternatives, &mut s, &mut used, &mut out, limit, &mut steps);
     out
 }
 
@@ -1840,7 +2047,6 @@ fn search(
     goals: &[&Atom],
     c: &Closure,
     alternatives: &HashMap<String, Vec<String>>,
-    negative: bool,
     s: &mut BTreeMap<u32, Term>,
     used: &mut Vec<usize>,
     out: &mut Vec<Solution>,
@@ -1854,7 +2060,7 @@ fn search(
         out.push(Solution { subst: s.clone(), used: used.clone() });
         return;
     }
-    let (facts, index) = if negative { (&c.negative, &c.negative_by_pred) } else { (&c.facts, &c.by_pred) };
+    let (facts, index) = (&c.facts, &c.by_pred);
     // The goal with the most bound arguments first.
     let bound = |a: &Atom| {
         a.args.iter().filter(|t| matches!(t, Term::Const(_)) || matches!(t, Term::Var(v) if s.contains_key(v))).count()
@@ -1898,7 +2104,7 @@ fn search(
             }
             if ok {
                 used.push(f);
-                search(&rest, c, alternatives, negative, s, used, out, limit, steps);
+                search(&rest, c, alternatives, s, used, out, limit, steps);
                 used.pop();
             }
             for v in bound_now {
@@ -1971,11 +2177,7 @@ impl ToldKb {
     pub fn to_csv(&self) -> String {
         let mut out = String::from("\u{feff}kind,sentence,logic\r\n");
         for e in &self.entries {
-            let (kind, logic) = match &e.clause {
-                Clause::Fact { atoms, negative: false } => ("fact", conjunction(atoms)),
-                Clause::Fact { atoms, negative: true } => ("negative fact", format!("¬({})", conjunction(atoms))),
-                Clause::Rule { body, head } => ("rule", format!("{} → {}", conjunction(body), conjunction(head))),
-            };
+            let (kind, logic) = e.clause.logic();
             out.push_str(&format!("{kind},{},{}\r\n", csv_field(&e.sentence), csv_field(&logic)));
         }
         for (a, why) in self.closure.facts.iter().zip(&self.closure.why) {
@@ -2008,6 +2210,12 @@ impl crate::SigmaEngine {
         Ok(match &e.clause {
             Clause::Rule { .. } => format!("Got it. From now on: {}.", e.sentence),
             Clause::Fact { .. } => format!("Got it: {}.", e.sentence),
+            Clause::Hedged { hedge, .. } => {
+                format!(
+                    "Got it: {}. Since you said \"{hedge}\", I'll keep it as something that may not hold.",
+                    e.sentence
+                )
+            }
         })
     }
 

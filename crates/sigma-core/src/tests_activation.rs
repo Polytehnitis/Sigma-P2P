@@ -104,3 +104,11 @@ fn stored_facts_are_kept_and_restored() {
     store.restore_engine(&mut again).unwrap();
     assert_eq!(again.activation, e.activation);
 }
+
+#[test]
+fn an_access_stamped_after_the_clock_does_not_underflow() {
+    // Restored from a damaged store: an access time past the clock. `clock - t` underflowed.
+    let mut a = crate::activation::Activation { clock: 1, ..Default::default() };
+    a.accesses.insert(("pets".into(), "rex".into()), [5].into());
+    assert_eq!(a.base_level("pets", "rex"), 0.0, "counts as an access made now");
+}

@@ -437,3 +437,40 @@ fn a_first_name_is_only_a_guess_at_he_or_she() {
     let r = e.converse("Ashley met Mary. He was late.");
     assert!(r.resolved.ends_with("Ashley was late."), "{}", r.resolved);
 }
+
+/// A single-valued fact said again replaces the old one for the told reader too: "My name is
+/// Bob" after "My name is Alice" leaves one name, in what was said and in what deduction uses.
+#[test]
+fn a_replaced_fact_is_forgotten_by_the_told_reader_too() {
+    let mut e = SigmaEngine::new();
+    say(&mut e, "My name is Alice.");
+    assert!(e.told().entries().iter().any(|t| t.sentence.contains("Alice")));
+    assert!(say(&mut e, "My name is Bob.").contains("updated"));
+    let told: Vec<&str> = e.told().entries().iter().map(|t| t.sentence.as_str()).collect();
+    assert!(told.iter().all(|t| !t.contains("Alice")), "{told:?}");
+    assert!(told.iter().any(|t| t.contains("Bob")), "{told:?}");
+    assert_eq!(say(&mut e, "What is my name?"), "Your name is Bob.");
+}
+
+/// Who a person is, said in a sentence ("Kiri is my brother"), settles "he" or "she" for
+/// them over Sigma's own earlier pick, which was only a guess: the next "he" and "she" are
+/// not asked about, and not bound by the guess.
+#[test]
+fn saying_who_someone_is_settles_he_or_she() {
+    let mut e = SigmaEngine::new();
+    // Neither name says who is "she": Sigma picks one, a guess that may be wrong.
+    let r = e.converse("Kiri met Tala. She was kind.");
+    assert_eq!(r.act, Act::Statement, "{}", r.text);
+    say(&mut e, "Kiri is my brother.");
+    say(&mut e, "Tala is my sister.");
+    let r = e.converse("He was tired.");
+    assert_eq!((r.act, r.resolved.as_str()), (Act::Statement, "Kiri was tired."), "{}", r.text);
+    let r = e.converse("She was happy.");
+    assert_eq!((r.act, r.resolved.as_str()), (Act::Statement, "Tala was happy."), "{}", r.text);
+    // A question is not a statement of who someone is.
+    let mut e = SigmaEngine::new();
+    say(&mut e, "Kiri met Tala.");
+    say(&mut e, "Is Kiri a woman?");
+    let r = e.converse("He left.");
+    assert_ne!(r.resolved, "Tala left.", "{}", r.text);
+}

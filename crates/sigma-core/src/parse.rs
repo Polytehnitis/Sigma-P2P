@@ -113,8 +113,94 @@ impl Parse {
     }
 }
 
+/// English function words, by tag: a closed class, so listed whole (auxiliaries and modals are
+/// verbs here; conjunctions and subordinators particles).
+pub const FUNCTION_WORDS: &[(usize, &str)] = &[
+    (
+        DET,
+        "the a an my your his her its our their this that these those some any every each no all both either \
+         neither another much many few several which whose such",
+    ),
+    (
+        PRON,
+        "i you he she it we they me him us them myself yourself himself herself itself ourselves yourselves \
+         themselves mine yours hers ours theirs who whom what whoever whatever something anything nothing \
+         everything someone anyone everyone nobody somebody anybody everybody one",
+    ),
+    (
+        PREP,
+        "for on in with at of from by about into onto over under above below between among through during \
+         before after since until without within across along around behind beside besides near toward \
+         towards against upon via per like than beneath beyond inside outside underneath throughout despite \
+         except",
+    ),
+    (
+        PART,
+        "please to and not or but nor so yet if because while although though unless whether whereas as \
+         n't",
+    ),
+    (
+        VERB,
+        "could can would will shall should may might must do does did done have has had be is are was were \
+         am been being go want need make get let",
+    ),
+    (
+        ADV,
+        "now ahead just again quickly very also too really always never often sometimes usually here there \
+         then soon already still even only ever maybe perhaps rather quite almost later today tomorrow \
+         yesterday tonight away back up down out off everywhere somewhere anywhere nowhere how why when where",
+    ),
+];
+
+/// What a word that is not a function word can be, as tag counts summing to about the
+/// unknown word's: from WordNet (each part of speech it has, by how many senses it has as
+/// one: "drive" is more often a verb than a noun), else from its ending ("-ly" an adverb,
+/// "-tion" a noun, "-ous" an adjective), else `None`.
+pub fn open_class(word: &str) -> Option<[f32; T]> {
+    const TOTAL: f32 = 8.0;
+    if word.chars().all(|c| c.is_ascii_digit()) && !word.is_empty() {
+        return Some(seed(&[(NOUN, 4.0), (ADJ, 4.0)]));
+    }
+    let wn = crate::wordnet::wordnet();
+    let mut c = [0.0; T];
+    for (pos, tag) in [
+        (crate::wordnet::Pos::Noun, NOUN),
+        (crate::wordnet::Pos::Verb, VERB),
+        (crate::wordnet::Pos::Adjective, ADJ),
+        (crate::wordnet::Pos::Adverb, ADV),
+    ] {
+        let senses = wn.senses(word, pos).len();
+        if senses > 0 {
+            c[tag] = 1.0 + (senses as f32).ln_1p();
+        }
+    }
+    let total: f32 = c.iter().sum();
+    if total > 0.0 {
+        return Some(c.map(|x| x * TOTAL / total));
+    }
+    let ends = |list: &[&str]| list.iter().any(|e| word.len() > e.len() + 2 && word.ends_with(e));
+    if ends(&["ly"]) {
+        Some(seed(&[(ADV, TOTAL)]))
+    } else if ends(&["ing"]) {
+        Some(seed(&[(VERB, 5.0), (NOUN, 3.0)]))
+    } else if ends(&["ed"]) {
+        Some(seed(&[(VERB, 5.0), (ADJ, 3.0)]))
+    } else if ends(&["ous", "ful", "ive", "able", "ible", "ical", "less", "ish"]) {
+        Some(seed(&[(ADJ, TOTAL)]))
+    } else if ends(&["tion", "sion", "ness", "ment", "ity", "ance", "ence", "ship", "ism", "ist"]) {
+        Some(seed(&[(NOUN, TOTAL)]))
+    } else if ends(&["ize", "ise", "ify"]) {
+        Some(seed(&[(VERB, TOTAL)]))
+    } else {
+        None
+    }
+}
+
 /// Verbs that lead on to the command verb (their last verb dependent) rather than being it.
-const LIGHT_VERBS: &[&str] = &["could", "can", "would", "will", "go", "want", "need", "please", "try", "lets"];
+const LIGHT_VERBS: &[&str] = &[
+    "could", "can", "would", "will", "go", "want", "need", "please", "try", "lets", "do", "does", "did", "should",
+    "might", "may", "must", "shall", "has", "have", "had",
+];
 
 /// Counts behind the parsing factors (add-one smoothed when used).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -138,69 +224,37 @@ fn seed<const N: usize>(pairs: &[(usize, f32)]) -> [f32; N] {
 }
 
 impl Grammar {
-    /// A small English grammar for spoken commands and reports.
+    /// An English grammar: the function words by their class ([`FUNCTION_WORDS`]), every
+    /// other word by what WordNet says it can be ([`open_class`]), and the tag transitions and
+    /// arcs of plain English sentences and commands.
     pub fn english() -> Self {
         let mut lexicon = BTreeMap::new();
-        let words: &[(&str, usize)] = &[
-            ("the", DET),
-            ("a", DET),
-            ("an", DET),
-            ("my", DET),
-            ("your", DET),
-            ("this", DET),
-            ("that", DET),
-            ("some", DET),
-            ("i", PRON),
-            ("you", PRON),
-            ("me", PRON),
-            ("it", PRON),
-            ("we", PRON),
-            ("us", PRON),
-            ("please", PART),
-            ("to", PART),
-            ("and", PART),
-            ("not", PART),
-            ("could", VERB),
-            ("can", VERB),
-            ("would", VERB),
-            ("will", VERB),
-            ("go", VERB),
-            ("want", VERB),
-            ("need", VERB),
-            ("make", VERB),
-            ("is", VERB),
-            ("are", VERB),
-            ("for", PREP),
-            ("on", PREP),
-            ("in", PREP),
-            ("with", PREP),
-            ("at", PREP),
-            ("of", PREP),
-            ("from", PREP),
-            ("now", ADV),
-            ("ahead", ADV),
-            ("just", ADV),
-            ("again", ADV),
-            ("quickly", ADV),
-            ("new", ADJ),
-            ("old", ADJ),
-            ("big", ADJ),
-            ("external", ADJ),
-        ];
-        for &(w, t) in words {
-            let mut c = [0.0; T];
-            c[t] = 5.0;
-            lexicon.insert(w.to_string(), c);
+        let words: Vec<(&str, usize)> = FUNCTION_WORDS
+            .iter()
+            .flat_map(|(tag, list)| list.split_whitespace().map(move |w| (w, *tag)))
+            .chain([("new", ADJ), ("old", ADJ), ("big", ADJ), ("external", ADJ)])
+            .collect();
+        for (w, t) in words {
+            lexicon.entry(w.to_string()).or_insert([0.0; T])[t] = 5.0;
         }
         let mut transitions = [[1.0; T]; T + 1];
         transitions[T] = seed(&[(VERB, 4.0), (PART, 3.0), (PRON, 3.0), (DET, 2.0), (NOUN, 2.0)]);
         transitions[DET] = seed(&[(NOUN, 6.0), (ADJ, 3.0)]);
         transitions[ADJ] = seed(&[(NOUN, 6.0), (ADJ, 1.0)]);
         transitions[PART] = seed(&[(VERB, 6.0), (PRON, 1.0), (ADV, 1.0)]);
-        transitions[VERB] =
-            seed(&[(DET, 4.0), (NOUN, 4.0), (PRON, 2.0), (VERB, 2.0), (PART, 2.0), (ADV, 2.0), (PREP, 2.0)]);
-        transitions[NOUN] = seed(&[(PREP, 3.0), (NOUN, 2.0), (PART, 2.0), (VERB, 1.0)]);
-        transitions[PRON] = seed(&[(VERB, 5.0), (PREP, 1.0), (PART, 1.0)]);
+        transitions[VERB] = seed(&[
+            (DET, 4.0),
+            (NOUN, 4.0),
+            (PRON, 2.0),
+            (VERB, 2.0),
+            (PART, 2.0),
+            (ADV, 2.0),
+            (PREP, 2.0),
+            (ADJ, 2.0),
+        ]);
+        // "the children quickly ate", "she carefully placed": an adverb before the verb.
+        transitions[NOUN] = seed(&[(PREP, 3.0), (NOUN, 2.0), (PART, 2.0), (VERB, 1.0), (ADV, 1.5)]);
+        transitions[PRON] = seed(&[(VERB, 5.0), (PREP, 1.0), (PART, 1.0), (ADV, 1.5)]);
         transitions[PREP] = seed(&[(DET, 4.0), (NOUN, 4.0), (PRON, 3.0)]);
         transitions[ADV] = seed(&[(VERB, 3.0), (PART, 2.0), (DET, 1.0), (NOUN, 1.0)]);
         let mut attachments = [[[0.1; 2]; T + 1]; T];
@@ -212,6 +266,7 @@ impl Grammar {
         arc(NOUN, PREP, 4.0, 0.2);
         arc(DET, NOUN, 0.2, 6.0);
         arc(ADJ, NOUN, 0.2, 6.0);
+        arc(ADJ, VERB, 2.0, 0.2); // "is inevitable": what the subject is
         arc(PRON, VERB, 3.0, 4.0);
         arc(PRON, PREP, 4.0, 0.2);
         arc(PART, VERB, 1.0, 5.0);
@@ -233,7 +288,7 @@ impl Grammar {
                 if g.lexicon.get(w).is_some_and(|c| c.iter().sum::<f32>() >= 5.0) {
                     continue; // a function word stays what it is
                 }
-                let c = g.lexicon.entry(w.clone()).or_insert([0.0; T]);
+                let c = g.lexicon.entry(w.clone()).or_insert_with(|| open_class(w).unwrap_or([0.0; T]));
                 let verbish = k == 0 && p.role != PredicateRole::Context && words.len() > 1;
                 c[if verbish { VERB } else { NOUN }] += 2.0;
             }
@@ -242,7 +297,14 @@ impl Grammar {
     }
 
     fn emission(&self, word: &str) -> [f32; T] {
-        let c = self.lexicon.get(word).unwrap_or(&self.unknown);
+        let open;
+        let c = match self.lexicon.get(word) {
+            Some(c) => c,
+            None => {
+                open = open_class(word).unwrap_or(self.unknown);
+                &open
+            }
+        };
         let total: f32 = c.iter().sum::<f32>() + 0.1 * T as f32;
         let mut e = [0.0; T];
         for t in 0..T {

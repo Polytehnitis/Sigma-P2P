@@ -454,3 +454,30 @@ fn the_nonprojective_parse_is_never_worse_than_the_chart_parse() {
     }
     assert!(g.parse_nonprojective(&[]).is_none());
 }
+
+/// The grammar knows every English function word by its class and any other word by what
+/// WordNet says it can be, so sentences far from its seed words parse: tags, the root verb,
+/// its subject and object, and the core.
+#[test]
+fn words_beyond_the_seed_lexicon_are_tagged_from_wordnet() {
+    let g = Grammar::english();
+    let tags = |p: &Parse| (0..p.words.len()).map(|i| p.tag(i)).collect::<Vec<_>>();
+    let p = g.parse(&words("the hungry children quickly devoured their sandwiches")).unwrap();
+    assert_eq!(tags(&p), ["DET", "ADJ", "NOUN", "ADV", "VERB", "DET", "NOUN"]);
+    assert_eq!(p.root(), Some(4));
+    assert_eq!((p.heads[2], p.heads[6]), (Some(4), Some(4)), "subject and object hang off the verb");
+    let p = g.parse(&words("she carefully placed the fragile vase on the wooden shelf")).unwrap();
+    assert_eq!(tags(&p), ["PRON", "ADV", "VERB", "DET", "ADJ", "NOUN", "PREP", "DET", "ADJ", "NOUN"]);
+    assert_eq!(p.core(), ["placed", "fragile", "vase", "wooden", "shelf"]);
+    let p = g.parse(&words("please archive the quarterly reports in the shared folder")).unwrap();
+    assert_eq!(p.core(), ["archive", "quarterly", "reports", "shared", "folder"]);
+    // An auxiliary leads on to the verb it helps.
+    let p = g.parse(&words("whom did they invite to the ceremony")).unwrap();
+    assert_eq!(p.tag(0), "PRON");
+    assert_eq!(p.core(), ["invite", "ceremony"], "{p:?}");
+    // Words WordNet lacks are read by their endings.
+    let p = g.parse(&words("the zorbification of glarbs is glarbous")).unwrap();
+    assert_eq!(p.tag(1), "NOUN");
+    assert_eq!(p.tag(5), "ADJ");
+    assert_eq!(crate::parse::open_class("blorpingly").map(|c| c.iter().cloned().fold(0.0, f32::max) > 7.0), Some(true));
+}
