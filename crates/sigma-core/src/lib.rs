@@ -104,7 +104,25 @@ pub use program::{
 };
 pub use storage::FactorStore;
 pub use substate::Substate;
-pub use sync::{SyncReport, SyncState};
+pub use sync::{SyncReport, SyncState, SyncSummary};
+
+/// Predicate options and flags set with [`SigmaEngine::set_predicate_options`],
+/// [`SigmaEngine::set_replace`] and [`SigmaEngine::set_vector`].
+#[derive(Clone, Debug, Default)]
+struct ManualOptions {
+    options: HashMap<String, PredicateOptions>,
+    replace: HashSet<String>,
+    vector: HashSet<String>,
+}
+
+/// The predicate options and flags a skill's extensions carry (v3 and v4 skills).
+fn skill_extensions(skill: &Skill) -> (&[(String, PredicateOptions)], Option<&Flags>) {
+    match &skill.body {
+        SkillBody::Extended(_, x) => (&x.predicate_options, None),
+        SkillBody::Flagged(_, x, f) => (&x.predicate_options, Some(f)),
+        SkillBody::Table { .. } | SkillBody::Program(_) => (&[], None),
+    }
+}
 
 /// Largest factor value a skill may carry.
 pub const MAX_FACTOR_VALUE: f32 = 100.0;
@@ -280,6 +298,62 @@ pub struct ImpasseEvent {
     pub goal: String,
     pub missing_predicate: String,
     pub role: PredicateRole,
+}
+
+impl ImpasseEvent {
+    /// Whether `skill` answers this impasse and nothing else, so it may be accepted from an
+    /// untrusted peer while the impasse is open. It must mention the missing predicate (with
+    /// the impasse's role); its only goals may be the impasse's goal and missing predicate;
+    /// and every one of its factors must hang off the missing predicate through the skill's
+    /// own subgoals (context and action predicates end a chain, they do not link one). So a
+    /// skill cannot carry unrelated goals or rules for other situations along with the answer.
+    pub fn admits(&self, skill: &Skill) -> Result<(), &'static str> {
+        let base = |name: &str| name.split('(').next().unwrap_or(name).to_string();
+        let (goal, missing) = (base(&self.goal), base(&self.missing_predicate));
+        // Each factor's predicates (by name) and every predicate's role.
+        let (factors, roles): (Vec<Vec<String>>, HashMap<String, PredicateRole>) = match &skill.body {
+            SkillBody::Table { predicates, .. } => (
+                vec![predicates.iter().map(|p| base(&p.name)).collect()],
+                predicates.iter().map(|p| (base(&p.name), p.role)).collect(),
+            ),
+            SkillBody::Program(p) | SkillBody::Extended(p, _) | SkillBody::Flagged(p, _, _) => (
+                p.conditionals.iter().map(|c| c.patterns.iter().map(|pat| pat.predicate.clone()).collect()).collect(),
+                p.predicates.iter().map(|d| (d.name.clone(), d.role)).collect(),
+            ),
+        };
+        if roles.get(&missing) != Some(&self.role) {
+            return Err("skill does not answer the impasse");
+        }
+        if roles.iter().any(|(name, role)| *role == PredicateRole::Goal && *name != goal && *name != missing) {
+            return Err("skill carries goals beyond the impasse");
+        }
+        // Walk from the missing predicate (and the goal) through subgoals.
+        let mut reached = vec![false; factors.len()];
+        let mut frontier: Vec<String> = vec![missing.clone(), goal.clone()];
+        let mut seen: HashSet<String> = frontier.iter().cloned().collect();
+        while let Some(p) = frontier.pop() {
+            for (i, f) in factors.iter().enumerate() {
+                if reached[i] || !f.contains(&p) {
+                    continue;
+                }
+                reached[i] = true;
+                for q in f {
+                    let links = matches!(roles.get(q), Some(PredicateRole::Subgoal | PredicateRole::Goal));
+                    if links && seen.insert(q.clone()) {
+                        frontier.push(q.clone());
+                    }
+                }
+            }
+        }
+        if reached.iter().any(|r| !r) {
+            return Err("skill carries rules unrelated to the impasse");
+        }
+        let used: HashSet<&String> = factors.iter().flatten().collect();
+        if roles.keys().any(|name| !used.contains(name)) {
+            return Err("skill declares predicates it does not use");
+        }
+        Ok(())
+    }
 }
 
 /// Sigma's decision impasses.
@@ -464,8 +538,11 @@ pub struct SigmaEngine {
     decisions: u64,
     /// Preferences over operators (see [`decision`]).
     pub preferences: Vec<Preference>,
-    /// Predicate options, by predicate name (see [`PredicateOptions`]).
+    /// Predicate options, by predicate name (see [`PredicateOptions`]): those set directly
+    /// (`manual`) and those the compiled skills' extensions carry.
     options: HashMap<String, PredicateOptions>,
+    /// Options and flags set directly rather than by a skill: they stay when skills come and go.
+    manual: ManualOptions,
     /// Evidence of multi-valued predicates: the set of values that hold.
     multi: HashMap<usize, Vec<usize>>,
     /// Sum-product (marginals) or max-product (MAP) message passing.
@@ -633,8 +710,7 @@ impl SigmaEngine {
     /// older versions of it.
     pub fn compile_skill(&mut self, skill: impl Into<Skill>) -> Result<(), &'static str> {
         let skill = skill.into();
-        skill.validate()?;
-        let grounding = skill.grounding()?;
+        let grounding = skill.validate_and_ground()?;
         let conflict = |p: &PredicateSchema| self.index.get(&p.name).is_some_and(|&v| self.vars[v].schema != *p);
         let range_conflict = |(n, lo, hi): &(String, f32, f32)| {
             self.index.get(n).is_some_and(|&v| self.vars[v].range.is_some_and(|r| r != (*lo, *hi)))
@@ -647,17 +723,15 @@ impl SigmaEngine {
         if self.skill(&skill.skill_name).is_some_and(|old| old.version > skill.version) {
             return Err("stale skill version");
         }
+        // Checked against the options set directly and by other skills: a new version of a
+        // skill may change its own.
+        let others = self.options_excluding(&skill.skill_name);
         for (name, o) in &grounding.options {
-            if self.options.get(name).is_some_and(|old| old != o) {
+            if others.get(name).is_some_and(|old| old != o) {
                 return Err("predicate option conflict");
             }
         }
         self.remove_skill(&skill.skill_name);
-        for (name, o) in &grounding.options {
-            self.options.insert(name.clone(), *o);
-        }
-        self.replace.extend(grounding.flags.replace.iter().cloned());
-        self.vector.extend(grounding.flags.vector.iter().cloned());
         for p in &grounding.atoms {
             self.register_predicate(p)?;
         }
@@ -686,6 +760,7 @@ impl SigmaEngine {
             });
         }
         self.skills.push(skill);
+        self.rebuild_options();
         // Memory factors stay after the skill factors.
         self.factors.sort_by_key(|f| f.memory);
         self.apply_learned_functions();
@@ -797,6 +872,7 @@ impl SigmaEngine {
         if continuous && (options.closed_world || !options.unique) {
             return Err("a continuous predicate is open world and unique");
         }
+        self.manual.options.insert(name.to_string(), options);
         self.options.insert(name.to_string(), options);
         Ok(())
     }
@@ -816,6 +892,12 @@ impl SigmaEngine {
     fn flag(&mut self, name: &str, on: bool, replace: bool) -> Result<(), &'static str> {
         if self.vars.iter().any(|n| atom_base(&n.schema.name) == name && n.range.is_some()) {
             return Err("replace and vector apply to discrete predicates");
+        }
+        let manual = if replace { &mut self.manual.replace } else { &mut self.manual.vector };
+        if on {
+            manual.insert(name.to_string());
+        } else {
+            manual.remove(name);
         }
         let set = if replace { &mut self.replace } else { &mut self.vector };
         if on {
@@ -1552,8 +1634,49 @@ impl SigmaEngine {
 
     fn remove_skill(&mut self, skill_name: &str) {
         self.factors.retain(|f| f.skill.skill_name != skill_name);
+        let before = self.skills.len();
         self.skills.retain(|s| s.skill_name != skill_name);
         self.initial.remove(skill_name);
+        if self.skills.len() != before {
+            // The options and flags only that skill carried go with it.
+            self.rebuild_options();
+        }
+    }
+
+    /// Removes every skill `author` signed (an author that fell into quarantine), with the
+    /// predicate options their extensions set. Returns the skills removed.
+    pub fn evict_author(&mut self, author: &[u8; 32]) -> Vec<Skill> {
+        let names: HashSet<String> =
+            self.skills.iter().filter(|s| s.author_pubkey == *author).map(|s| s.skill_name.clone()).collect();
+        let gone = self.skills.iter().filter(|s| names.contains(&s.skill_name)).map(|s| (**s).clone()).collect();
+        names.iter().for_each(|n| self.remove_skill(n));
+        self.trace = None;
+        gone
+    }
+
+    /// The predicate options set directly and by every compiled skill but `skill_name`.
+    fn options_excluding(&self, skill_name: &str) -> HashMap<String, PredicateOptions> {
+        let mut options = self.manual.options.clone();
+        for s in self.skills.iter().filter(|s| s.skill_name != skill_name) {
+            for (name, o) in skill_extensions(s).0 {
+                options.entry(name.clone()).or_insert(*o);
+            }
+        }
+        options
+    }
+
+    /// Recomputes the live predicate options and flags from those set directly and those of
+    /// the compiled skills.
+    fn rebuild_options(&mut self) {
+        self.options = self.options_excluding("");
+        self.replace = self.manual.replace.clone();
+        self.vector = self.manual.vector.clone();
+        for s in &self.skills {
+            if let Some(f) = skill_extensions(s).1 {
+                self.replace.extend(f.replace.iter().cloned());
+                self.vector.extend(f.vector.iter().cloned());
+            }
+        }
     }
 
     /// Whether factor `fi` sits out message passing: outside the attention budget, or idle
@@ -2297,6 +2420,8 @@ mod tests_generalize;
 mod tests_gpu;
 #[cfg(test)]
 mod tests_graph_memory;
+#[cfg(test)]
+mod tests_hardening;
 #[cfg(test)]
 mod tests_hierarchy;
 #[cfg(test)]

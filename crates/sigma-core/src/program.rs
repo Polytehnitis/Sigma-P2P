@@ -19,6 +19,20 @@ use std::sync::Arc;
 pub const MAX_GROUNDINGS: usize = 4096;
 /// Most values a symbolic type may have.
 pub const MAX_TYPE_VALUES: usize = 256;
+/// Most conditionals one program may carry. A conditional that grounds to no factor still
+/// tabulates its function, so this bounds work that [`MAX_GROUNDINGS`] does not.
+pub const MAX_CONDITIONALS: usize = 4096;
+/// Most flat weights (tabulated function values, all conditionals together) one program may
+/// expand to: 16 MiB of `f32`.
+pub const MAX_TOTAL_WEIGHTS: usize = 1 << 22;
+/// Most elementary steps (table entries times the cost of evaluating the function at one
+/// entry) tabulating one program may take, so a few bytes of piecewise-linear or neural
+/// function cannot make a peer spend minutes in validation.
+pub const MAX_TABULATION_WORK: usize = 1 << 28;
+/// Most types and predicates one program may declare.
+pub const MAX_DECLARATIONS: usize = 4096;
+/// Most table entries the ground factors of one program may hold together (64 MiB of `f32`).
+pub const MAX_GROUND_ENTRIES: usize = 1 << 24;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TypeDef {
@@ -77,7 +91,11 @@ impl TypeDef {
 /// pattern's value. A point's coordinate along a dimension is the symbol's index, or the
 /// region's midpoint for a continuous value. Every form is tabulated over the region grid
 /// when the skill is compiled.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+///
+/// Decoding refuses a [`Function::Mapped`] whose inner function is mapped again (nested maps
+/// are invalid anyway), so a message from a peer cannot nest maps deep enough to overflow the
+/// stack before any check runs.
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub enum Function {
     /// Explicit row-major values.
     Table(Vec<f32>),
@@ -106,6 +124,46 @@ pub enum Function {
 pub struct ValueMap {
     pub coef: f32,
     pub offset: f32,
+}
+
+/// [`Function`] as it is decoded, with the inner function of a map as `F`. The variants (and
+/// so the wire format) are [`Function`]'s.
+#[derive(Deserialize)]
+#[serde(rename = "Function")]
+enum FunctionWire<F> {
+    Table(Vec<f32>),
+    PiecewiseLinear { default: f32, pieces: Vec<Piece> },
+    Gaussian { target: usize, mean: Vec<f32>, std: f32 },
+    Mapped { maps: Vec<Option<ValueMap>>, function: Box<F> },
+    Neural(crate::neural::NeuralNet),
+}
+
+/// The inner function of a map that is itself a map: never decoded.
+enum NestedMap {}
+
+impl<'de> Deserialize<'de> for NestedMap {
+    fn deserialize<D: serde::Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
+        Err(serde::de::Error::custom("nested value maps"))
+    }
+}
+
+impl<F> FunctionWire<F> {
+    fn into_function(self, inner: impl FnOnce(F) -> Function) -> Function {
+        match self {
+            FunctionWire::Table(v) => Function::Table(v),
+            FunctionWire::PiecewiseLinear { default, pieces } => Function::PiecewiseLinear { default, pieces },
+            FunctionWire::Gaussian { target, mean, std } => Function::Gaussian { target, mean, std },
+            FunctionWire::Mapped { maps, function } => Function::Mapped { maps, function: Box::new(inner(*function)) },
+            FunctionWire::Neural(net) => Function::Neural(net),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Function {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let wire = FunctionWire::<FunctionWire<NestedMap>>::deserialize(d)?;
+        Ok(wire.into_function(|inner| inner.into_function(|never| match never {})))
+    }
 }
 
 /// An axis-aligned box `[lo_i, hi_i)` per dimension with an affine function on it.
@@ -257,9 +315,24 @@ impl Function {
         }
     }
 
+    /// Rough number of elementary steps one [`eval`](Self::eval) of this (resolved) form takes
+    /// over `n` dimensions.
+    fn eval_cost(&self, n: usize) -> usize {
+        let n = n.max(1);
+        match self {
+            Function::Table(_) => 1,
+            Function::PiecewiseLinear { pieces, .. } => pieces.len().max(1).saturating_mul(n),
+            Function::Gaussian { .. } => n,
+            Function::Neural(net) => net.parameter_count().max(1),
+            // Resolved again at every point.
+            Function::Mapped { function, .. } => function.eval_cost(n).saturating_mul(2),
+        }
+    }
+
     /// Values at every grid point (row-major); `axes[i]` lists dimension i's coordinates and
     /// `widths[i]` its region width (1 for symbols).
-    fn tabulate(&self, axes: &[Vec<f32>], widths: &[f32]) -> Result<Vec<f32>, &'static str> {
+    /// `work` is what is left of the program's [`MAX_TABULATION_WORK`]; tabulating spends it.
+    fn tabulate(&self, axes: &[Vec<f32>], widths: &[f32], work: &mut usize) -> Result<Vec<f32>, &'static str> {
         let n = axes.len();
         let len = product(axes.iter().map(|a| a.len()), MAX_TABLE_LEN).ok_or("conditional table too large")?;
         let values = match self {
@@ -268,6 +341,8 @@ impl Function {
             _ => {
                 self.check(n)?;
                 let resolved = self.resolved()?;
+                let cost = len.saturating_mul(resolved.eval_cost(n));
+                *work = work.checked_sub(cost).ok_or("functions too costly to tabulate")?;
                 let mut out = Vec::with_capacity(len);
                 for_each_assignment(&axes.iter().map(|a| a.len()).collect::<Vec<_>>(), |idx| {
                     let x: Vec<f32> = idx.iter().zip(axes).map(|(&i, a)| a[i]).collect();
@@ -334,6 +409,10 @@ impl Extensions {
     /// Checks the options against the program they extend: each names one of its predicates
     /// once, and a continuous predicate keeps the defaults for world and uniqueness.
     pub fn check(&self, program: &Program) -> Result<(), &'static str> {
+        // Each names a distinct predicate, so there are no more than there are predicates.
+        if self.predicate_options.len() > program.predicates.len().min(MAX_DECLARATIONS) {
+            return Err("duplicate predicate options");
+        }
         let mut seen = HashSet::new();
         for (name, o) in &self.predicate_options {
             let def = program.predicates.iter().find(|p| &p.name == name).ok_or("options for an unknown predicate")?;
@@ -498,28 +577,23 @@ impl Program {
     /// Checks the program and expands it into ground factors. This is the only
     /// interpretation the engine ever applies to a v2 skill.
     pub fn ground(&self) -> Result<Grounding, &'static str> {
-        // A continuous type used as an argument ranges over its regions, each named by its
-        // lower bound (see `TypeDef::argument_values`).
-        let regions: HashMap<&str, Vec<String>> = self
-            .types
-            .iter()
-            .filter_map(|t| match t.kind {
-                TypeKind::Continuous { .. } => Some((t.name.as_str(), t.argument_values())),
-                _ => None,
-            })
-            .collect();
-        // Symbolic types, and continuous ones as (lo, hi, bins).
+        if self.conditionals.len() > MAX_CONDITIONALS {
+            return Err("too many conditionals");
+        }
+        if self.types.len() > MAX_DECLARATIONS || self.predicates.len() > MAX_DECLARATIONS {
+            return Err("too many declarations");
+        }
+        // Symbolic types, and continuous ones as (lo, hi, bins). Every type is checked here,
+        // before anything is allocated from its size.
         let mut types: HashMap<&str, &[String]> = HashMap::new();
         let mut reals: HashMap<&str, (f32, f32, usize)> = HashMap::new();
         for t in &self.types {
             let fresh = match &t.kind {
                 TypeKind::Symbolic(values) => {
-                    let distinct: HashSet<_> = values.iter().collect();
-                    if values.is_empty()
-                        || values.len() > MAX_TYPE_VALUES
-                        || distinct.len() != values.len()
-                        || !values.iter().all(|v| plain(v))
-                    {
+                    if values.is_empty() || values.len() > MAX_TYPE_VALUES || !values.iter().all(|v| plain(v)) {
+                        return Err("invalid type values");
+                    }
+                    if values.iter().collect::<HashSet<_>>().len() != values.len() {
                         return Err("invalid type values");
                     }
                     !reals.contains_key(t.name.as_str()) && types.insert(&t.name, values).is_none()
@@ -535,6 +609,16 @@ impl Program {
                 return Err("duplicate type");
             }
         }
+        // A continuous type used as an argument ranges over its regions, each named by its
+        // lower bound (see `TypeDef::argument_values`).
+        let regions: HashMap<&str, Vec<String>> = self
+            .types
+            .iter()
+            .filter_map(|t| match t.kind {
+                TypeKind::Continuous { .. } => Some((t.name.as_str(), t.argument_values())),
+                _ => None,
+            })
+            .collect();
         // The values an argument of type `t` ranges over: a symbolic type's, or a continuous
         // type's regions.
         let arg_values = |t: &str| -> Option<&[String]> {
@@ -616,6 +700,8 @@ impl Program {
 
         let mut factors = Vec::new();
         let mut offset = 0;
+        let mut work = MAX_TABULATION_WORK;
+        let (mut entries, mut too_large) = (0usize, false);
         for c in &self.conditionals {
             if c.patterns.is_empty() {
                 return Err("conditional without patterns");
@@ -669,7 +755,12 @@ impl Program {
                 axes.push(a);
                 widths.push(w);
             }
-            let function = c.function.tabulate(&axes, &widths)?;
+            if offset + product(axes.iter().map(|a| a.len()), MAX_TABLE_LEN).ok_or("conditional table too large")?
+                > MAX_TOTAL_WEIGHTS
+            {
+                return Err("too many weights");
+            }
+            let function = c.function.tabulate(&axes, &widths, &mut work)?;
             let dims: Vec<usize> = var_types.iter().map(|(_, v)| v.len()).collect();
             if factors.len() + product(dims.iter().copied(), MAX_GROUNDINGS).ok_or("too many groundings")?
                 > MAX_GROUNDINGS
@@ -678,6 +769,11 @@ impl Program {
             }
             let kinds: Vec<PatternKind> = c.patterns.iter().map(|p| p.kind).collect();
             for_each_assignment(&dims, |a| {
+                // Each factor holds up to a slice of the table: bound what they hold together.
+                if too_large || entries + slice_len > MAX_GROUND_ENTRIES {
+                    too_large = true;
+                    return;
+                }
                 let index = |x: &str| var_types.iter().position(|(n, _)| *n == x).expect("bound above");
                 // Each pattern's ground atom, or the value it is padded with.
                 let mut atoms: Vec<Result<PredicateSchema, usize>> = Vec::with_capacity(c.patterns.len());
@@ -733,6 +829,7 @@ impl Program {
                     (function[start..start + slice_len].to_vec(), None)
                 };
                 let kept = |i: usize| atoms[i].is_ok();
+                entries += values.len();
                 factors.push(GroundFactor {
                     predicates,
                     kinds: kinds.iter().enumerate().filter(|&(i, _)| kept(i)).map(|(_, k)| *k).collect(),
@@ -752,6 +849,9 @@ impl Program {
                     layout,
                 });
             });
+            if too_large {
+                return Err("ground factors too large");
+            }
             offset += function.len();
             weights.extend(function);
         }
@@ -798,6 +898,9 @@ impl Flags {
     /// Each flag names one of the program's discrete predicates once.
     pub fn check(&self, program: &Program) -> Result<(), &'static str> {
         for list in [&self.replace, &self.vector] {
+            if list.len() > program.predicates.len().min(MAX_DECLARATIONS) {
+                return Err("duplicate predicate flag");
+            }
             let mut seen = HashSet::new();
             for name in list {
                 let def = program.predicates.iter().find(|p| &p.name == name).ok_or("flag on an unknown predicate")?;
@@ -918,22 +1021,37 @@ impl Skill {
 
     /// Structural, numerical and cryptographic checks. Must pass before compilation.
     pub fn validate(&self) -> Result<(), &'static str> {
+        self.validate_and_ground().map(|_| ())
+    }
+
+    /// [`validate`](Self::validate) and [`grounding`](Self::grounding) in one pass: the
+    /// signature is checked first (it is cheap, and nothing an unauthenticated author sends is
+    /// expanded), then the program is grounded once and its grounding returned.
+    pub fn validate_and_ground(&self) -> Result<Grounding, &'static str> {
         match &self.body {
-            SkillBody::Table { .. } => self.as_v1().expect("table body").validate(),
+            SkillBody::Table { .. } => {
+                self.as_v1().expect("table body").validate()?;
+                self.grounding()
+            }
             SkillBody::Program(p) => {
-                p.ground()?;
-                NodeIdentity::verify_any_skill(self)
+                NodeIdentity::verify_any_skill(self)?;
+                p.ground()
             }
             SkillBody::Extended(p, x) => {
-                p.ground()?;
+                NodeIdentity::verify_any_skill(self)?;
                 x.check(p)?;
-                NodeIdentity::verify_any_skill(self)
+                let mut g = p.ground()?;
+                g.options = x.predicate_options.clone();
+                Ok(g)
             }
             SkillBody::Flagged(p, x, f) => {
-                p.ground()?;
+                NodeIdentity::verify_any_skill(self)?;
                 x.check(p)?;
                 f.check(p)?;
-                NodeIdentity::verify_any_skill(self)
+                let mut g = p.ground()?;
+                g.options = x.predicate_options.clone();
+                g.flags = f.clone();
+                Ok(g)
             }
         }
     }

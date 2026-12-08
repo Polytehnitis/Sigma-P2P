@@ -468,6 +468,7 @@ impl SigmaEngine {
             idle: self.idle.clone(),
             inference: self.inference,
             options: self.options.clone(),
+            manual: self.manual.clone(),
             replace: self.replace.clone(),
             vector: self.vector.clone(),
             multi: self.multi.clone(),

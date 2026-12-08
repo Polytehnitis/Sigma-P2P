@@ -65,6 +65,9 @@ impl Default for EpisodicMemory {
 
 /// Most episodes any replica may keep.
 pub const MAX_EPISODIC_CAPACITY: usize = 1 << 20;
+/// Latest Lamport time an episode from another replica may carry: far past any real history,
+/// far enough from `u64::MAX` that the clock never overflows.
+pub const MAX_EPISODE_TIME: u64 = 1 << 48;
 
 /// A deliberate episodic query, as Soar's epmem commands: a cue of values the episode should
 /// hold, values it should not (Soar's negative query), the goals it served, and bounds on when
@@ -206,6 +209,25 @@ impl EpisodicMemory {
         self.episodes = episodes;
         self.clock = clock;
         changed
+    }
+
+    /// A part of a replica as delta sync sends it: `episodes` (oldest first) at Lamport time
+    /// `clock`, with room for every episode so joining parts never drops one.
+    pub fn part(episodes: VecDeque<Episode>, clock: u64) -> Self {
+        let newest = episodes.iter().map(|e| e.time).max().unwrap_or(0);
+        Self { episodes, clock: clock.max(newest), last: None, capacity: MAX_EPISODIC_CAPACITY }
+    }
+
+    /// This replica's Lamport clock.
+    pub fn clock(&self) -> u64 {
+        self.clock
+    }
+
+    /// Drops episodes stamped after `max` and keeps the clock at or below it (a replica's
+    /// times are checked before they are merged).
+    pub fn limit_times(&mut self, max: u64) {
+        self.episodes.retain(|e| e.time <= max);
+        self.clock = self.clock.min(max);
     }
 
     /// The episode recorded at Lamport time `time`.
@@ -375,6 +397,20 @@ impl SemanticMemory {
             *own = (*own).max(*d);
         }
         *self != before
+    }
+
+    /// This memory split by concept into `n` parts (a concept goes to the part its name's
+    /// BLAKE3 hash picks), each with every feature domain, so merging every part equals
+    /// merging the whole: delta sync compares and sends them separately.
+    pub fn parts(&self, n: usize) -> Vec<SemanticMemory> {
+        let n = n.max(1);
+        let mut parts = vec![SemanticMemory { concepts: BTreeMap::new(), domains: self.domains.clone() }; n];
+        for (name, c) in &self.concepts {
+            let h = blake3::hash(name.as_bytes());
+            let i = (u64::from_le_bytes(h.as_bytes()[..8].try_into().expect("8 bytes")) % n as u64) as usize;
+            parts[i].concepts.insert(name.clone(), c.clone());
+        }
+        parts
     }
 
     /// Every concept with its count.

@@ -24,7 +24,9 @@ fn open_store() -> Arc<FactorStore> {
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let dir = std::env::temp_dir().join(format!("sigma-devsync-{}-{nanos}-{n}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    Arc::new(FactorStore::open(dir.join("sigma_memory.redb")).unwrap())
+    let store = Arc::new(FactorStore::open(dir.join("sigma_memory.redb")).unwrap());
+    store.set_proof_bits(8);
+    store
 }
 
 async fn spawn(lookup: &MemoryLookup, store: Arc<FactorStore>, bootstrap: Vec<EndpointId>) -> SkillMeshNode {

@@ -114,6 +114,30 @@ pub fn actions_digest(m: &ActionManifest) -> blake3::Hash {
     blake3::Hasher::new_derive_key("sigma-actions v1").update(&bytes).finalize()
 }
 
+/// Leading zero bits a key's proof of work needs by default: about 16 million hashes, a few
+/// seconds once per device, so minting keys in bulk to escape a quarantine costs real work.
+pub const SYBIL_PROOF_BITS: u32 = 24;
+
+/// Leading zero bits of the proof-of-work digest of `nonce` for `pubkey`: BLAKE3 under the
+/// key-derivation context `sigma-sybil v1`, so it is useless for anything else.
+pub fn sybil_proof_bits(pubkey: &[u8; 32], nonce: u64) -> u32 {
+    let mut h = blake3::Hasher::new_derive_key("sigma-sybil v1");
+    h.update(pubkey).update(&nonce.to_le_bytes());
+    let digest = h.finalize();
+    let first = u128::from_be_bytes(digest.as_bytes()[..16].try_into().expect("16 bytes"));
+    first.leading_zeros().min(128)
+}
+
+/// Whether `nonce` proves `bits` bits of work for `pubkey`.
+pub fn sybil_proof_ok(pubkey: &[u8; 32], nonce: u64, bits: u32) -> bool {
+    sybil_proof_bits(pubkey, nonce) >= bits
+}
+
+/// The first nonce proving `bits` bits of work for `pubkey` (about `2^bits` hashes).
+pub fn solve_sybil_proof(pubkey: &[u8; 32], bits: u32) -> u64 {
+    (0..=u64::MAX).find(|&n| sybil_proof_ok(pubkey, n, bits)).expect("a nonce exists")
+}
+
 pub fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
