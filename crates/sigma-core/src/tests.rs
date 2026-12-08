@@ -159,6 +159,9 @@ fn e_reputation_quarantine_survives_restart() {
         let store = FactorStore::open(&path).unwrap();
         let me = store.load_or_create_identity().unwrap();
         assert_eq!(store.get_peer_reputation(&me.author_pubkey()), 1.0);
+        // A key never seen is quarantined until it is admitted; the user vouches for Mallory.
+        assert!(store.get_peer_reputation(&mallory.author_pubkey()) < QUARANTINE);
+        store.vouch(&mallory.author_pubkey()).unwrap();
         assert_eq!(store.get_peer_reputation(&mallory.author_pubkey()), DEFAULT_REP);
         store.save_skill(&junk).unwrap();
 

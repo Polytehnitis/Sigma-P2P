@@ -295,6 +295,11 @@ pub fn init_agent(storage_dir: String, swarm_passphrase: String, bootstrap_peers
     let (e, n, s) = (engine.clone(), node.clone(), store.clone());
     rt.spawn(async move {
         while let Some(skill) = downloads.recv().await {
+            // A skill's name stays with its author (sigma-net checked this too).
+            let held = s.skill_author(&skill.skill_name).ok().flatten();
+            if held.is_some_and(|a| a != skill.author_pubkey) {
+                continue;
+            }
             if e.lock().unwrap().compile_skill(skill.clone()).is_ok() && s.save_skill(&skill).is_ok() {
                 let _ = n.publish_local_skill(skill);
             }
@@ -312,10 +317,15 @@ pub fn init_agent(storage_dir: String, swarm_passphrase: String, bootstrap_peers
                     *p.lock().unwrap() = book;
                 }
             }
-            let compiled = s.refresh_engine(&mut e.lock().unwrap(), &report).unwrap_or_default();
+            let mut engine = e.lock().unwrap();
+            let compiled = s.refresh_engine(&mut engine, &report).unwrap_or_default();
             for skill in compiled.into_iter().filter(offered_to_peers) {
                 let _ = n.publish_local_skill(skill);
             }
+            // Skills a paired device deleted or quarantined are no longer offered.
+            n.retain_offered(|o| {
+                engine.skills().iter().any(|k| k.skill_name == o.skill_name && k.author_pubkey == o.author_pubkey)
+            });
         }
     });
     let gate = Mutex::new(ConfirmationGate::new());
@@ -893,6 +903,8 @@ pub fn provide_feedback(reward: f32) -> Result<FeedbackResult> {
         .evict_skills(|f| f.utility_score < QUARANTINE || a.store.get_peer_reputation(&f.author_pubkey) < QUARANTINE);
     for skill in &evicted {
         a.store.delete_skill(&skill.skill_name).map_err(err)?;
+        // Nor is it offered to the swarm any longer.
+        a.node.withdraw_skill(&skill.skill_name);
     }
     Ok(FeedbackResult { reputations, evicted_skills: evicted.into_iter().map(|s| s.skill_name).collect() })
 }

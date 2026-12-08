@@ -10,7 +10,7 @@ use crate::{
     crypto, language, ActionManifest, EpisodicMemory, NodeIdentity, PredicateSchema, SemanticMemory, SigmaEngine,
     Skill, QUARANTINE,
 };
-use redb::{Database, ReadableTable, TableDefinition, WriteTransaction};
+use redb::{Database, ReadTransaction, ReadableTable, TableDefinition, WriteTransaction};
 use std::path::Path;
 
 const IDENTITY: TableDefinition<&str, &[u8]> = TableDefinition::new("identity");
@@ -28,22 +28,47 @@ const MEMORIES: TableDefinition<&str, &[u8]> = TableDefinition::new("memories");
 const SYNC: TableDefinition<&str, &[u8]> = TableDefinition::new("sync");
 /// "local" -> postcard(ActionManifest): this node's action safety specs (undo, confirmations).
 const ACTIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("actions");
+/// author pubkey -> proof-of-work nonce (see [`crypto::sybil_proof_ok`]), so this device can
+/// show the proof of an author whose skills it passes on.
+const PROOFS: TableDefinition<&[u8], u64> = TableDefinition::new("proofs");
 const CLOCK_KEY: &str = "sync_clock";
+/// Set once the authors of skills stored before keys needed admission were admitted.
+const ADMITTED_KEY: &str = "authors_admitted";
 
-/// Default reputation of an unknown author.
+/// Reputation of an author vouched for by the user (or by one of the user's devices), and of
+/// authors whose skills were kept before new keys needed admission.
 pub const DEFAULT_REPUTATION: f32 = 0.5;
+/// Reputation of a key never seen before: below [`QUARANTINE`], so a fresh key is not trusted
+/// until it is admitted (see [`FactorStore::admit`]). Minting keys therefore does not escape a
+/// quarantine.
+pub const NEW_KEY_REPUTATION: f32 = 0.2;
+/// Reputation a key starts at once it is admitted by its proof of work: on probation, one
+/// fully negative feedback from quarantine.
+pub const PROVEN_REPUTATION: f32 = QUARANTINE + REPUTATION_STEP * 0.66;
 /// Reputation change per unit of reward.
 pub const REPUTATION_STEP: f32 = 0.15;
+/// How far ahead of this device's wall clock a synced stamp may be. A register stamped
+/// further ahead (a paired device with a wrong clock, or one near `u64::MAX`) is ignored: it
+/// would win every later write and stop this device's clock from advancing.
+pub const MAX_CLOCK_SKEW_MS: u64 = 24 * 60 * 60 * 1000;
 
 pub type StoreResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub struct FactorStore {
     db: Database,
+    /// Leading zero bits a key's proof of work needs to be admitted (see [`Self::admit`]).
+    proof_bits: std::sync::atomic::AtomicU32,
 }
 
 impl FactorStore {
     pub fn open(path: impl AsRef<Path>) -> StoreResult<Self> {
-        let store = Self { db: Database::create(path)? };
+        let path = path.as_ref();
+        let store = Self {
+            db: Database::create(path)?,
+            proof_bits: std::sync::atomic::AtomicU32::new(crypto::SYBIL_PROOF_BITS),
+        };
+        // The file holds this device's secret key and the user's private memories.
+        restrict_to_owner(path)?;
         store.write(|tx| {
             tx.open_table(IDENTITY)?;
             tx.open_table(REPUTATION)?;
@@ -53,7 +78,8 @@ impl FactorStore {
             tx.open_table(MEMORIES)?;
             tx.open_table(SYNC)?;
             tx.open_table(ACTIONS)?;
-            Ok(())
+            tx.open_table(PROOFS)?;
+            admit_stored_authors(tx)
         })?;
         Ok(store)
     }
@@ -65,6 +91,46 @@ impl FactorStore {
         Ok(out)
     }
 
+    /// A read-only transaction: readers never wait for (or block) a writer.
+    fn read(&self) -> StoreResult<ReadTransaction> {
+        Ok(self.db.begin_read()?)
+    }
+
+    /// One replicated register, read without the write lock.
+    fn register(&self, key: &str) -> StoreResult<Option<Register>> {
+        let tx = self.read()?;
+        let row = tx.open_table(SYNC)?.get(key)?.map(|g| g.value().to_vec());
+        Ok(row.map(|b| postcard::from_bytes::<Register>(&b)).transpose()?)
+    }
+
+    /// Every register whose key starts with `prefix`, in key order, read without the write
+    /// lock (and without decoding the memories, as [`Self::export_sync_state`] would).
+    fn registers(&self, prefix: &str) -> StoreResult<Vec<(String, Register)>> {
+        let tx = self.read()?;
+        let table = tx.open_table(SYNC)?;
+        let mut out = Vec::new();
+        for row in table.range(prefix..)? {
+            let (k, v) = row?;
+            let key = k.value();
+            if !key.starts_with(prefix) {
+                break;
+            }
+            out.push((key.to_string(), postcard::from_bytes(v.value())?));
+        }
+        Ok(out)
+    }
+
+    /// This device's public key, read without the write lock once it exists.
+    fn own_key(&self) -> StoreResult<[u8; 32]> {
+        let tx = self.read()?;
+        let row = tx.open_table(IDENTITY)?.get("signing_key")?.map(|g| g.value().to_vec());
+        drop(tx);
+        match row {
+            Some(bytes) => Ok(NodeIdentity::from_bytes(bytes.as_slice().try_into()?).author_pubkey()),
+            None => self.write(device_key),
+        }
+    }
+
     /// Loads this node's Ed25519 key, creating and persisting one on first boot.
     /// The node always trusts itself (reputation 1.0).
     pub fn load_or_create_identity(&self) -> StoreResult<NodeIdentity> {
@@ -73,22 +139,93 @@ impl FactorStore {
         Ok(id)
     }
 
-    /// Reputation in `[0, 1]`; unknown peers get 0.5. Fails closed (0.0) on storage errors.
+    /// Reputation in `[0, 1]`. A key with no reputation yet gets [`NEW_KEY_REPUTATION`], which
+    /// is quarantined: it must be admitted first ([`Self::admit`], [`Self::vouch`]). Fails
+    /// closed (0.0) on storage errors.
     pub fn get_peer_reputation(&self, pubkey: &[u8; 32]) -> f32 {
-        let read = || -> StoreResult<Option<f32>> {
-            let tx = self.db.begin_read()?;
-            let t = tx.open_table(REPUTATION)?;
-            let v = t.get(pubkey.as_slice())?.map(|g| g.value());
+        self.stored_reputation(pubkey).map_or(0.0, |v| v.unwrap_or(NEW_KEY_REPUTATION))
+    }
+
+    /// The reputation recorded for `pubkey`, if it was ever admitted or scored.
+    pub fn stored_reputation(&self, pubkey: &[u8; 32]) -> StoreResult<Option<f32>> {
+        let tx = self.read()?;
+        let t = tx.open_table(REPUTATION)?;
+        let v = t.get(pubkey.as_slice())?.map(|g| g.value());
+        Ok(v)
+    }
+
+    /// Leading zero bits a proof of work needs here (default [`crypto::SYBIL_PROOF_BITS`]).
+    pub fn proof_bits(&self) -> u32 {
+        self.proof_bits.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Changes how much work admission asks of a new key (tests and private swarms).
+    pub fn set_proof_bits(&self, bits: u32) {
+        self.proof_bits.store(bits.min(64), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Admits a key this device has no reputation for, if `proof` is a valid proof of work for
+    /// it: it then starts on probation at [`PROVEN_REPUTATION`] (replicated to the user's
+    /// devices, with the proof). A key that already has a reputation keeps it. Returns whether
+    /// the key is now above quarantine.
+    pub fn admit(&self, pubkey: &[u8; 32], proof: Option<u64>) -> StoreResult<bool> {
+        if let Some(r) = self.stored_reputation(pubkey)? {
+            return Ok(r >= QUARANTINE);
+        }
+        let Some(nonce) = proof.filter(|&n| crypto::sybil_proof_ok(pubkey, n, self.proof_bits())) else {
+            return Ok(false);
+        };
+        self.write(|tx| {
+            if tx.open_table(REPUTATION)?.get(pubkey.as_slice())?.is_none() {
+                set_reputation(tx, pubkey, PROVEN_REPUTATION)?;
+            }
+            tx.open_table(PROOFS)?.insert(pubkey.as_slice(), nonce)?;
+            stamp(tx, &keys::proof(pubkey), Some(postcard::to_allocvec(&nonce)?))
+        })?;
+        Ok(PROVEN_REPUTATION >= QUARANTINE)
+    }
+
+    /// Vouches for a key the user knows (a friend's device, say): with no reputation yet, it
+    /// starts at [`DEFAULT_REPUTATION`] without a proof of work. A key with a reputation keeps it.
+    pub fn vouch(&self, pubkey: &[u8; 32]) -> StoreResult<()> {
+        self.write(|tx| {
+            if tx.open_table(REPUTATION)?.get(pubkey.as_slice())?.is_none() {
+                set_reputation(tx, pubkey, DEFAULT_REPUTATION)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The proof of work recorded for `pubkey` (this device's own once
+    /// [`Self::own_proof`] has run), to show peers along with the skills it signed.
+    pub fn proof_of(&self, pubkey: &[u8; 32]) -> Option<u64> {
+        let read = || -> StoreResult<Option<u64>> {
+            let tx = self.read()?;
+            let v = tx.open_table(PROOFS)?.get(pubkey.as_slice())?.map(|g| g.value());
             Ok(v)
         };
-        read().map_or(0.0, |v| v.unwrap_or(DEFAULT_REPUTATION))
+        read().ok().flatten().filter(|&n| crypto::sybil_proof_ok(pubkey, n, self.proof_bits()))
+    }
+
+    /// This device's own proof of work, found (once: a few seconds of hashing) and kept.
+    pub fn own_proof(&self) -> StoreResult<u64> {
+        let me = self.own_key()?;
+        if let Some(n) = self.proof_of(&me) {
+            return Ok(n);
+        }
+        let nonce = crypto::solve_sybil_proof(&me, self.proof_bits());
+        self.write(|tx| {
+            tx.open_table(PROOFS)?.insert(me.as_slice(), nonce)?;
+            Ok(())
+        })?;
+        Ok(nonce)
     }
 
     /// Moves a peer's reputation by `REPUTATION_STEP * reward` and returns the new score.
     pub fn update_peer_reputation(&self, pubkey: &[u8; 32], reward: f32) -> StoreResult<f32> {
         self.write(|tx| {
             let mut t = tx.open_table(REPUTATION)?;
-            let old = t.get(pubkey.as_slice())?.map_or(DEFAULT_REPUTATION, |g| g.value());
+            let old = t.get(pubkey.as_slice())?.map_or(NEW_KEY_REPUTATION, |g| g.value());
             let new = (old + REPUTATION_STEP * reward.clamp(-1.0, 1.0)).clamp(0.0, 1.0);
             t.insert(pubkey.as_slice(), new)?;
             stamp(tx, &keys::reputation(pubkey), Some(postcard::to_allocvec(&new)?))?;
@@ -123,9 +260,11 @@ impl FactorStore {
 
     /// The user's other devices this one syncs with.
     pub fn paired_devices(&self) -> StoreResult<Vec<[u8; 32]>> {
-        let state = self.export_sync_state()?;
-        let me = self.write(device_key)?;
-        Ok(paired(&state).filter(|d| *d != me).collect())
+        let me = self.own_key()?;
+        let devices = self.registers(keys::DEVICE)?.into_iter().filter(|(_, r)| r.value.is_some());
+        let keys =
+            devices.filter_map(|(k, _)| k.strip_prefix(keys::DEVICE).and_then(|h| crypto::pubkey_from_hex(h).ok()));
+        Ok(keys.filter(|d| *d != me).collect())
     }
 
     pub fn is_paired(&self, pubkey: &[u8; 32]) -> bool {
@@ -159,6 +298,32 @@ impl FactorStore {
             }
             Ok(gone)
         })
+    }
+
+    /// Forgets every stored skill `author` signed (an author that fell into quarantine), on
+    /// all the user's paired devices. Returns their names.
+    pub fn evict_author(&self, author: &[u8; 32]) -> StoreResult<Vec<String>> {
+        let mut names = Vec::new();
+        {
+            let tx = self.read()?;
+            for (table, format) in [(SKILLS, 1), (SKILLS_V2, 2)] {
+                for row in tx.open_table(table)?.iter()? {
+                    let (skill, _) = decode_skill(row?.1.value(), format)?;
+                    if skill.author_pubkey == *author {
+                        names.push(skill.skill_name);
+                    }
+                }
+            }
+        }
+        for name in &names {
+            self.delete_skill(name)?;
+        }
+        Ok(names)
+    }
+
+    /// The author of the stored skill `name`, if there is one.
+    pub fn skill_author(&self, name: &str) -> StoreResult<Option<[u8; 32]>> {
+        Ok(self.load_skill(name)?.map(|(s, _)| s.author_pubkey))
     }
 
     pub fn save_predicate(&self, p: &PredicateSchema) -> StoreResult<()> {
@@ -240,17 +405,15 @@ impl FactorStore {
 
     /// The stored operator preferences (bounded; an unreadable value reads as none).
     pub fn load_preferences(&self) -> StoreResult<Vec<crate::Preference>> {
-        let state = self.export_sync_state()?;
-        let value = state.registers.get(keys::PREFERENCES).and_then(|r| r.value.as_deref());
-        let mut prefs: Vec<crate::Preference> = value.and_then(|v| postcard::from_bytes(v).ok()).unwrap_or_default();
+        let value = self.register(keys::PREFERENCES)?.and_then(|r| r.value);
+        let mut prefs: Vec<crate::Preference> = value.and_then(|v| postcard::from_bytes(&v).ok()).unwrap_or_default();
         prefs.truncate(crate::decision::MAX_PREFERENCES);
         Ok(prefs)
     }
 
     pub fn load_goal_stack(&self) -> StoreResult<Vec<String>> {
-        let state = self.export_sync_state()?;
-        let value = state.registers.get(keys::GOALS).and_then(|r| r.value.as_deref());
-        Ok(value.map(postcard::from_bytes).transpose()?.unwrap_or_default())
+        let value = self.register(keys::GOALS)?.and_then(|r| r.value);
+        Ok(value.map(|v| postcard::from_bytes(&v)).transpose()?.unwrap_or_default())
     }
 
     /// Teaches the language layer a phrase (`Some`) or forgets it (`None`). Phrases are
@@ -277,12 +440,8 @@ impl FactorStore {
     /// Every stored fact (this device's and those synced from paired devices), as
     /// `(kb, node, attribute, value)`. Malformed entries are skipped.
     pub fn load_facts(&self) -> StoreResult<Vec<(String, String, String, String)>> {
-        let state = self.export_sync_state()?;
         let mut out = Vec::new();
-        for (key, register) in state.registers.range(keys::FACT.to_string()..) {
-            if !key.starts_with(keys::FACT) {
-                break;
-            }
+        for (_, register) in self.registers(keys::FACT)? {
             let Some(fact) = register.value.as_deref().and_then(|v| postcard::from_bytes(v).ok()) else { continue };
             out.push(fact);
         }
@@ -304,9 +463,8 @@ impl FactorStore {
     /// Every taught phrase, this device's and those synced from paired devices. Malformed or
     /// oversized entries are skipped.
     pub fn load_phrases(&self) -> StoreResult<language::PhraseBook> {
-        let state = self.export_sync_state()?;
         let mut book = language::PhraseBook::default();
-        for (key, register) in state.registers.range(keys::PHRASE.to_string()..) {
+        for (key, register) in self.registers(keys::PHRASE)? {
             let Some(phrase) = key.strip_prefix(keys::PHRASE) else { break };
             let intent = register.value.as_deref().and_then(|v| postcard::from_bytes(v).ok());
             if let Some(intent) = intent {
@@ -392,9 +550,8 @@ impl FactorStore {
 
     /// Every learned `(question, answer)`, this device's and those synced, oldest first.
     pub fn load_learned(&self) -> StoreResult<Vec<(String, String)>> {
-        let state = self.export_sync_state()?;
         let mut out: Vec<(u64, (String, String))> = Vec::new();
-        for (key, register) in state.registers.range(keys::LEARNED.to_string()..) {
+        for (key, register) in self.registers(keys::LEARNED)? {
             let Some(k) = key.strip_prefix(keys::LEARNED) else { break };
             let pair = register.value.as_deref().and_then(|v| postcard::from_bytes::<(String, String)>(v).ok());
             if let Some((q, a)) = pair {
@@ -418,8 +575,7 @@ impl FactorStore {
     }
 
     fn delete_sentence(&self, key: &str) -> StoreResult<bool> {
-        let state = self.export_sync_state()?;
-        if state.registers.get(key).is_none_or(|r| r.value.is_none()) {
+        if self.register(key)?.is_none_or(|r| r.value.is_none()) {
             return Ok(false);
         }
         self.write(|tx| stamp(tx, key, None))?;
@@ -428,9 +584,8 @@ impl FactorStore {
 
     /// Sentences kept under `prefix` (keyed by their normalized text), oldest first.
     fn load_sentences(&self, prefix: &str, max_len: usize, max: usize) -> StoreResult<Vec<String>> {
-        let state = self.export_sync_state()?;
         let mut out: Vec<(u64, String)> = Vec::new();
-        for (key, register) in state.registers.range(prefix.to_string()..) {
+        for (key, register) in self.registers(prefix)? {
             let Some(normalized) = key.strip_prefix(prefix) else { break };
             let sentence = register.value.as_deref().and_then(|v| postcard::from_bytes::<String>(v).ok());
             if let Some(s) = sentence {
@@ -461,9 +616,8 @@ impl FactorStore {
     /// Skills that do not validate (or are kept under another name's key) are left out.
     pub fn load_procedures(&self) -> StoreResult<Vec<crate::procedures::Procedure>> {
         use crate::procedures::{Procedure, MAX_PROCEDURES};
-        let state = self.export_sync_state()?;
         let mut out: Vec<(u64, Procedure)> = Vec::new();
-        for (key, register) in state.registers.range(keys::PROCEDURE.to_string()..) {
+        for (key, register) in self.registers(keys::PROCEDURE)? {
             let Some(name) = key.strip_prefix(keys::PROCEDURE) else { break };
             let p = register.value.as_deref().and_then(|v| postcard::from_bytes::<Procedure>(v).ok());
             if let Some(p) = p.filter(|p| p.validate().is_ok() && p.key() == name) {
@@ -554,13 +708,34 @@ impl FactorStore {
 
     /// Everything this device replicates to the user's other devices.
     pub fn export_sync_state(&self) -> StoreResult<SyncState> {
-        self.write(read_sync_state)
+        let tx = self.read()?;
+        let (episodic, semantic) = memories_in(&tx.open_table(MEMORIES)?)?;
+        let registers = registers_in(&tx.open_table(SYNC)?)?;
+        Ok(SyncState { episodic, semantic, registers })
+    }
+
+    /// Digests of what this device replicates, the first message of delta sync (see
+    /// [`SyncState::summary`]).
+    pub fn sync_summary(&self) -> StoreResult<crate::sync::SyncSummary> {
+        Ok(self.export_sync_state()?.summary())
+    }
+
+    /// What of this device's replicated state a device that sent `theirs` lacks, in parts of
+    /// about `max_bytes` (see [`SyncState::delta`]). Join the parts with
+    /// [`SyncState::accumulator`] and merge them with [`Self::merge_sync_state`].
+    pub fn sync_delta(&self, theirs: &crate::sync::SyncSummary, max_bytes: usize) -> StoreResult<Vec<SyncState>> {
+        Ok(self.export_sync_state()?.delta(theirs, max_bytes))
     }
 
     /// Merges a paired device's state into this store in one transaction and applies the
     /// registers it won to the skill, predicate and reputation tables. Call
     /// [`refresh_engine`](Self::refresh_engine) with the report to update a running engine.
-    pub fn merge_sync_state(&self, from: [u8; 32], remote: SyncState) -> StoreResult<SyncReport> {
+    pub fn merge_sync_state(&self, from: [u8; 32], mut remote: SyncState) -> StoreResult<SyncReport> {
+        // A stamp from far ahead of this device's clock would win every later write (and one
+        // near u64::MAX would stop the clock): such registers, and such episode times, are left out.
+        let horizon = crate::sync::clock_horizon(MAX_CLOCK_SKEW_MS);
+        remote.registers.retain(|_, r| r.stamp.clock <= horizon);
+        remote.episodic.limit_times(crate::memory::MAX_EPISODE_TIME);
         self.write(|tx| {
             let mut state = read_sync_state(tx)?;
             let remote_clock = remote.max_clock();
@@ -622,6 +797,13 @@ impl FactorStore {
                     }
                     None => _ = engine.remove_ontology(name),
                 }
+            } else if let Some(hex) = key.strip_prefix(keys::REPUTATION) {
+                // A paired device quarantined an author: its skills leave this engine too.
+                if let Ok(pk) = crypto::pubkey_from_hex(hex) {
+                    if self.get_peer_reputation(&pk) < QUARANTINE {
+                        engine.evict_author(&pk);
+                    }
+                }
             } else if key.starts_with(keys::TOLD) {
                 told = true;
             } else if key.starts_with(keys::SAID) {
@@ -671,7 +853,7 @@ impl FactorStore {
             }
         }
         if report.memories_changed {
-            let (episodic, semantic) = self.write(read_memories)?;
+            let (episodic, semantic) = memories_in(&self.read()?.open_table(MEMORIES)?)?;
             engine.episodic.merge(&episodic);
             engine.semantic.merge(&semantic);
         }
@@ -751,7 +933,7 @@ impl FactorStore {
             engine.load_learned_skills(h);
         }
         if let Some(m) = self.load_action_manifest()? {
-            let me = self.write(device_key)?;
+            let me = self.own_key()?;
             if m.author_pubkey == me || self.is_paired(&m.author_pubkey) {
                 let _ = engine.apply_action_manifest(&m);
             }
@@ -778,6 +960,10 @@ impl FactorStore {
 
     fn put_skill(&self, skill: &Skill, weights: &[f32]) -> StoreResult<()> {
         self.write(|tx| {
+            // Keeping a skill admits its author (if nothing admitted it yet), so it restores.
+            if tx.open_table(REPUTATION)?.get(skill.author_pubkey.as_slice())?.is_none() {
+                set_reputation(tx, &skill.author_pubkey, DEFAULT_REPUTATION)?;
+            }
             write_skill(tx, skill, weights)?;
             stamp(tx, &keys::skill(&skill.skill_name), Some(postcard::to_allocvec(&(skill, weights))?))
         })
@@ -856,14 +1042,30 @@ fn stored_capacity(t: &impl ReadableTable<&'static str, &'static [u8]>) -> Store
 }
 
 fn read_memories(tx: &WriteTransaction) -> StoreResult<(EpisodicMemory, SemanticMemory)> {
-    let t = tx.open_table(MEMORIES)?;
+    memories_in(&tx.open_table(MEMORIES)?)
+}
+
+/// The two long-term memories in the `memories` table, as either kind of transaction opens it.
+fn memories_in(t: &impl ReadableTable<&'static str, &'static [u8]>) -> StoreResult<(EpisodicMemory, SemanticMemory)> {
     let mut episodic: EpisodicMemory =
         t.get("episodic")?.map(|g| postcard::from_bytes(g.value())).transpose()?.unwrap_or_default();
-    if let Some(n) = stored_capacity(&t)? {
+    if let Some(n) = stored_capacity(t)? {
         episodic.set_capacity(n);
     }
-    let semantic = read_semantic(&t)?;
+    let semantic = read_semantic(t)?;
     Ok((episodic, semantic.unwrap_or_default()))
+}
+
+/// Every register in the `sync` table, as either kind of transaction opens it.
+fn registers_in(
+    t: &impl ReadableTable<&'static str, &'static [u8]>,
+) -> StoreResult<std::collections::BTreeMap<String, Register>> {
+    let mut registers = std::collections::BTreeMap::new();
+    for row in t.iter()? {
+        let (k, v) = row?;
+        registers.insert(k.value().to_string(), postcard::from_bytes(v.value())?);
+    }
+    Ok(registers)
 }
 
 fn write_memories(tx: &WriteTransaction, episodic: &EpisodicMemory, semantic: &SemanticMemory) -> StoreResult<()> {
@@ -903,11 +1105,7 @@ fn read_semantic(t: &impl ReadableTable<&'static str, &'static [u8]>) -> StoreRe
 
 fn read_sync_state(tx: &WriteTransaction) -> StoreResult<SyncState> {
     let (episodic, semantic) = read_memories(tx)?;
-    let mut registers = std::collections::BTreeMap::new();
-    for row in tx.open_table(SYNC)?.iter()? {
-        let (k, v) = row?;
-        registers.insert(k.value().to_string(), postcard::from_bytes(v.value())?);
-    }
+    let registers = registers_in(&tx.open_table(SYNC)?)?;
     Ok(SyncState { episodic, semantic, registers })
 }
 
@@ -921,10 +1119,23 @@ fn apply_register(tx: &WriteTransaction, key: &str, value: Option<&[u8]>, own: &
         }
     } else if let Some(name) = key.strip_prefix(keys::SKILL) {
         match value.map(postcard::from_bytes::<(Skill, Vec<f32>)>).transpose()? {
-            // Validated again (signature, bounds) before anything compiles it.
-            Some((skill, w)) if skill.skill_name == name && skill.validate().is_ok() => write_skill(tx, &skill, &w)?,
+            // Validated again (signature, bounds) before anything compiles it. A skill's name
+            // stays with its author: it replaces a stored skill of that name only if the same
+            // author signed both, or the stored one was signed by one of the user's devices.
+            Some((skill, w)) if skill.skill_name == name && skill.validate().is_ok() => {
+                let held = stored_author(tx, name)?;
+                if held.is_none_or(|a| a == skill.author_pubkey || own.contains(&a)) {
+                    write_skill(tx, &skill, &w)?;
+                }
+            }
             Some(_) => {}
             None => _ = remove_skill(tx, name)?,
+        }
+    } else if let Some(hex) = key.strip_prefix(keys::PROOF) {
+        // Checked whenever it is read (see `FactorStore::proof_of`).
+        let nonce = value.and_then(|v| postcard::from_bytes::<u64>(v).ok());
+        if let (Ok(pk), Some(nonce)) = (crypto::pubkey_from_hex(hex), nonce) {
+            tx.open_table(PROOFS)?.insert(pk.as_slice(), nonce)?;
         }
     } else if let Some(name) = key.strip_prefix(keys::PREDICATE) {
         if let Some(v) = value {
@@ -1010,6 +1221,54 @@ fn write_skill(tx: &WriteTransaction, skill: &Skill, weights: &[f32]) -> StoreRe
     };
     tx.open_table(other)?.remove(skill.skill_name.as_str())?;
     tx.open_table(own)?.insert(skill.skill_name.as_str(), bytes.as_slice())?;
+    Ok(())
+}
+
+/// The author of the stored skill `name`, if there is one.
+fn stored_author(tx: &WriteTransaction, name: &str) -> StoreResult<Option<[u8; 32]>> {
+    if let Some(g) = tx.open_table(SKILLS)?.get(name)? {
+        return Ok(Some(decode_skill(g.value(), 1)?.0.author_pubkey));
+    }
+    let row = tx.open_table(SKILLS_V2)?.get(name)?.map(|g| g.value().to_vec());
+    Ok(row.map(|b| decode_skill(&b, 2)).transpose()?.map(|(s, _)| s.author_pubkey))
+}
+
+/// Restricts the store's file to its owner (Unix): it holds this device's secret key.
+fn restrict_to_owner(path: &Path) -> StoreResult<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Once, when a store from before keys needed admission is first opened: every author of a
+/// stored skill (kept because it was trusted then) is admitted at [`DEFAULT_REPUTATION`], so
+/// upgrading does not quarantine skills the user already has. Local only: each device does it.
+fn admit_stored_authors(tx: &WriteTransaction) -> StoreResult<()> {
+    let mut ids = tx.open_table(IDENTITY)?;
+    if ids.get(ADMITTED_KEY)?.is_some() {
+        return Ok(());
+    }
+    ids.insert(ADMITTED_KEY, [1u8].as_slice())?;
+    drop(ids);
+    let mut authors = Vec::new();
+    for (table, format) in [(SKILLS, 1), (SKILLS_V2, 2)] {
+        for row in tx.open_table(table)?.iter()? {
+            if let Ok((skill, _)) = decode_skill(row?.1.value(), format) {
+                authors.push(skill.author_pubkey);
+            }
+        }
+    }
+    let mut reputation = tx.open_table(REPUTATION)?;
+    for a in authors {
+        if reputation.get(a.as_slice())?.is_none() {
+            reputation.insert(a.as_slice(), DEFAULT_REPUTATION)?;
+        }
+    }
     Ok(())
 }
 
