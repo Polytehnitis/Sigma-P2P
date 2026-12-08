@@ -190,6 +190,63 @@ fn trees_still_converge_without_damping() {
     assert!((engine.posterior("B").unwrap()[1] - 0.65).abs() < 1e-4);
 }
 
+#[test]
+fn ep_damping_keeps_its_messages_gaussian_on_the_exact_path() {
+    // Audit: EP was damped linearly, mixing two Gaussian messages into a two-humped density
+    // that is no EP site. Damping mixes the sites' natural parameters: halfway between N(0, 1)
+    // and N(4, 1) is N(2, 1), where the linear mix has variance 1 + 2² = 5.
+    let mut engine = ep_with_likelihood(PatternKind::Condact);
+    engine.inference = Inference::ExpectationPropagation;
+    let v = engine.index["X"];
+    let gaussian = |mean: f64| crate::exact::Site { precision: 1.0, shift: mean };
+    let flat = crate::exact::Site { precision: 0.0, shift: 0.0 };
+    let (new, old) = (gaussian(0.0), gaussian(4.0));
+    let old_msg = engine.site_message(v, old, flat);
+    let update = (engine.site_message(v, new, flat), Some((new, flat)));
+    let (msg, site) = engine.damped(v, update, &old_msg, Some(old), 0.5);
+    let (mean, var) = msg.mean_variance();
+    assert!((mean - 2.0).abs() < 1e-3 && (var - 1.0).abs() < 1e-2, "N({mean}, {var})");
+    let (site, _) = site.expect("still a site");
+    assert!((site.precision - 1.0).abs() < 1e-12 && (site.shift - 2.0).abs() < 1e-12, "{site:?}");
+    // Sum-product's messages are mixed linearly, as densities.
+    engine.inference = Inference::SumProduct;
+    let update = (engine.site_message(v, new, flat), None);
+    let (msg, _) = engine.damped(v, update, &old_msg, None, 0.5);
+    let (_, var) = msg.mean_variance();
+    assert!((var - 5.0).abs() < 0.05, "linear mix: variance {var}");
+}
+
+#[test]
+fn ep_damping_keeps_its_messages_gaussian_on_the_grid() {
+    // The same on the grid: EP's messages into a continuous variable are damped in log space,
+    // which mixes the natural parameters of Gaussian sites. Discrete variables and sum-product
+    // stay linear.
+    let mut engine = ep_with_likelihood(PatternKind::Condact);
+    engine.tabulate_continuous = true;
+    engine.inference = Inference::ExpectationPropagation;
+    let v = engine.index["X"];
+    let (lo, hi, bins) = (-10.0f32, 20.0f32, 60);
+    let w = (hi - lo) / bins as f32;
+    let gaussian = |mean: f32| -> Vec<f32> {
+        normalize((0..bins).map(|i| (-0.5 * (lo + (i as f32 + 0.5) * w - mean).powi(2)).exp()).collect())
+    };
+    assert!(engine.damps_in_log_space(v));
+    let mixed = damp_grid(gaussian(0.0), &gaussian(4.0), 0.5, engine.damps_in_log_space(v));
+    let (mean, var) = grid_moments(&mixed, lo, hi);
+    assert!((mean - 2.0).abs() < 1e-3 && (var - 1.0).abs() < 1e-2, "N({mean}, {var})");
+    // Its log is still a parabola: the second difference is the same everywhere it is defined.
+    let logs: Vec<f32> = mixed.iter().map(|p| p.ln()).collect();
+    let curvature = |i: usize| logs[i + 1] - 2.0 * logs[i] + logs[i - 1];
+    for i in 20..32 {
+        assert!((curvature(i) - curvature(24)).abs() < 1e-3, "region {i}: {} vs {}", curvature(i), curvature(24));
+    }
+    engine.inference = Inference::SumProduct;
+    assert!(!engine.damps_in_log_space(v));
+    let mixed = damp_grid(gaussian(0.0), &gaussian(4.0), 0.5, engine.damps_in_log_space(v));
+    let (_, var) = grid_moments(&mixed, lo, hi);
+    assert!((var - 5.0).abs() < 0.05, "linear mix: variance {var}");
+}
+
 /// X ~ N(10, 1), Y ~ N(15, 1), Z ~ N(X + Y, 0.5²) over [0, 40), with Z observed at 27.
 fn sum_of_two(bins: usize) -> SigmaEngine {
     let c = |v: &str| pat(PatternKind::Condact, v);

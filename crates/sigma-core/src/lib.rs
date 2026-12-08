@@ -2181,10 +2181,7 @@ impl SigmaEngine {
                             n.into_iter()
                                 .zip(old)
                                 .zip(&f.vars)
-                                .map(|((n, o), &v)| {
-                                    let log_space = variational || (ep && self.vars[v].range.is_some());
-                                    damp_grid(n, o, t, log_space)
-                                })
+                                .map(|((n, o), &v)| damp_grid(n, o, t, self.damps_in_log_space(v)))
                                 .collect()
                         })
                     })
@@ -2207,6 +2204,19 @@ impl SigmaEngine {
             }
         }
         msgs
+    }
+
+    /// Whether grid messages into `v` are damped in log space ([`damp_grid`]): VMP's messages
+    /// `exp(E_q[ln f])`, and EP's into a continuous variable, whose quotient `q / c` is a
+    /// Gaussian site wherever the cavity is. In log space the old and new sites' natural
+    /// parameters are mixed, so damping keeps a Gaussian a Gaussian. Sum-product and
+    /// max-product messages, and EP's into discrete variables, are mixed linearly.
+    pub(crate) fn damps_in_log_space(&self, v: usize) -> bool {
+        match self.inference {
+            Inference::VariationalMessagePassing => true,
+            Inference::ExpectationPropagation => self.vars[v].range.is_some(),
+            _ => false,
+        }
     }
 
     /// Expectation propagation's projection of a factor's message `msg` into continuous
@@ -2554,7 +2564,7 @@ impl Damping {
 /// A grid message damped toward the old one, keeping share `t` of it: linearly, or in log
 /// space (`new^(1-t)·old^t`). In log space a value the new message rules out stays zero, and
 /// one the old message had at zero is floored at the smallest positive value, so it recovers.
-fn damp_grid(new: Vec<f32>, old: &[f32], t: f32, log_space: bool) -> Vec<f32> {
+pub(crate) fn damp_grid(new: Vec<f32>, old: &[f32], t: f32, log_space: bool) -> Vec<f32> {
     let mixed = new.iter().zip(old).map(|(&n, &o)| {
         if !log_space {
             (1.0 - t) * n + t * o

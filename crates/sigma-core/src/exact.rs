@@ -80,8 +80,8 @@ pub(crate) struct ExactState {
 /// with both zero.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Site {
-    precision: f64,
-    shift: f64,
+    pub(crate) precision: f64,
+    pub(crate) shift: f64,
 }
 
 impl Site {
@@ -100,7 +100,7 @@ impl Site {
 }
 
 /// A new message, with (for an EP site) the site and its cavity's natural parameters.
-type Update = (Plm, Option<(Site, Site)>);
+pub(crate) type Update = (Plm, Option<(Site, Site)>);
 
 /// A message's log-density, as a function of its variable's value.
 type LogDensity<'a> = Box<dyn Fn(f64) -> f64 + 'a>;
@@ -246,17 +246,9 @@ impl SigmaEngine {
                         slots
                             .into_iter()
                             .enumerate()
-                            .map(|(s, (new, site))| {
-                                let (old, old_site) = (&state.msgs[fi][s], state.sites[fi][s]);
+                            .map(|(s, update)| {
                                 let v = self.factors[fi].vars[s];
-                                match (site, old_site) {
-                                    (Some((new, cavity)), Some(old)) => {
-                                        let mixed = new.mix(old, t);
-                                        (self.site_message(v, mixed, cavity), Some((mixed, cavity)))
-                                    }
-                                    _ if variational => (geometric_mix(&new, old, t), None),
-                                    _ => (new.mix_1d(old, t).normalized(), None),
-                                }
+                                self.damped(v, update, &state.msgs[fi][s], state.sites[fi][s], t)
                             })
                             .collect()
                     })
@@ -289,6 +281,24 @@ impl SigmaEngine {
             }
         }
         Some(state)
+    }
+
+    /// A new message into `v` mixed with the old one (`old`, with its site `old_site`), the old
+    /// one's share being `t`. An EP site is mixed in its natural parameters, so it stays a
+    /// Gaussian: halfway between N(0, 1) and N(4, 1) is N(2, 1), where mixing the densities
+    /// would give a two-humped curve of variance 5. A VMP message `exp(E_q[ln f])` is mixed in
+    /// log space, its natural parameters; any other message linearly.
+    pub(crate) fn damped(&self, v: usize, new: Update, old: &Plm, old_site: Option<Site>, t: f64) -> Update {
+        match (new, old_site) {
+            ((_, Some((site, cavity))), Some(old_site)) => {
+                let mixed = site.mix(old_site, t);
+                (self.site_message(v, mixed, cavity), Some((mixed, cavity)))
+            }
+            ((msg, _), _) if self.inference == crate::Inference::VariationalMessagePassing => {
+                (geometric_mix(&msg, old, t), None)
+            }
+            ((msg, _), _) => (msg.mix_1d(old, t).normalized(), None),
+        }
     }
 
     /// Variational message passing on exact functions: the message into slot `s` (variable
@@ -536,7 +546,7 @@ impl SigmaEngine {
 
     /// An EP site over `v`'s range, laid out from its log-density where it meets its cavity
     /// (`cavity`, in natural parameters): around their product, the new belief's Gaussian.
-    fn site_message(&self, v: usize, site: Site, cavity: Site) -> Plm {
+    pub(crate) fn site_message(&self, v: usize, site: Site, cavity: Site) -> Plm {
         let bounds = self.grid_bounds(v);
         let (lo, hi) = (bounds[0], bounds[bounds.len() - 1]);
         let belief = Site { precision: site.precision + cavity.precision, shift: site.shift + cavity.shift };
