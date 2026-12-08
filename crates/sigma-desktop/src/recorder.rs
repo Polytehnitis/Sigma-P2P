@@ -425,7 +425,7 @@ mod imp {
                     // answered, the character is not kept either.
                     secret = ua
                         .as_ref()
-                        .is_some_and(|ua| ua.get_focused_element().and_then(|e| e.is_password()).unwrap_or(true));
+                        .is_none_or(|ua| ua.get_focused_element().and_then(|e| e.is_password()).unwrap_or(true));
                     if secret {
                         if !matches!(out.last(), Some(DemoEvent::Secret { .. })) {
                             out.push(DemoEvent::Secret { ms: ms(t) });
