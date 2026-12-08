@@ -1,6 +1,6 @@
 //! Turtle (and N-Triples, which is a subset of it) into triples.
 
-use super::{resolve, Term, Triple, RDF};
+use super::{resolve, too_deep, Term, Triple, MAX_NESTING, RDF};
 use std::collections::HashMap;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -200,6 +200,8 @@ struct Parser {
     base: String,
     prefixes: HashMap<String, String>,
     blanks: usize,
+    /// How many blank-node property lists and collections the parser is inside.
+    depth: usize,
     out: Vec<Triple>,
 }
 
@@ -221,6 +223,15 @@ impl Parser {
         } else {
             Err(format!("expected {t:?}, found {got:?}"))
         }
+    }
+
+    /// Enters a `[ … ]` or `( … )`: at most [`MAX_NESTING`] deep, so the recursion stays small.
+    fn enter(&mut self) -> Result<(), String> {
+        self.depth += 1;
+        if self.depth > MAX_NESTING {
+            return Err(too_deep());
+        }
+        Ok(())
     }
 
     fn fresh(&mut self) -> Term {
@@ -337,11 +348,13 @@ impl Parser {
 
     fn blank_property_list(&mut self) -> Result<Term, String> {
         self.expect(Tok::LBracket)?;
+        self.enter()?;
         let b = self.fresh();
         if self.peek() != Some(&Tok::RBracket) {
             self.predicate_objects(&b)?;
         }
         self.expect(Tok::RBracket)?;
+        self.depth -= 1;
         Ok(b)
     }
 
@@ -349,10 +362,12 @@ impl Parser {
     /// not imported.
     fn collection(&mut self) -> Result<Term, String> {
         self.expect(Tok::LParen)?;
+        self.enter()?;
         while self.peek() != Some(&Tok::RParen) {
             self.object()?;
         }
         self.expect(Tok::RParen)?;
+        self.depth -= 1;
         Ok(self.fresh())
     }
 
@@ -397,7 +412,16 @@ impl Parser {
 /// Reads a Turtle or N-Triples document.
 pub(super) fn parse(src: &str, base: &str) -> Result<Vec<Triple>, String> {
     let (toks, lines) = tokenize(src)?;
-    Parser { toks, lines, pos: 0, base: base.to_string(), prefixes: HashMap::new(), blanks: 0, out: Vec::new() }
-        .document()
-        .map_err(|e| format!("Turtle: {e}"))
+    Parser {
+        toks,
+        lines,
+        pos: 0,
+        base: base.to_string(),
+        prefixes: HashMap::new(),
+        blanks: 0,
+        depth: 0,
+        out: Vec::new(),
+    }
+    .document()
+    .map_err(|e| format!("Turtle: {e}"))
 }

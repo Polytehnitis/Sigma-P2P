@@ -15,7 +15,9 @@
 //!     change, with these facts holding, is explained by this cause, and calls for these goals;
 //!   * a learned *precursor*: every time the change happened, these facts held just before.
 //!     The facts are learned as action schemas are, by keeping only what held every time, and
-//!     are trusted once the change has been seen twice;
+//!     are trusted once the change has been seen twice. The first sighting keeps every fact
+//!     that held (any of them may be the one that always holds), and later ones narrow them;
+//!     what all precursors hold together is bounded by [`MAX_PRECURSOR_FACTS`];
 //!   * otherwise it is reported unexplained.
 //! * **Goals.** The goals a pattern calls for, and, with `maintain_goals` on, an undone goal
 //!   again (MIDCA's maintenance goals: what was achieved and then spoiled is achieved again;
@@ -37,8 +39,13 @@ pub const DEFAULT_THRESHOLD: f32 = 0.5;
 pub const MAX_PATTERNS: usize = 256;
 /// Most changes whose precursors are learned.
 pub const MAX_PRECURSORS: usize = 512;
-/// Most facts a pattern or precursor holds.
+/// Most facts a pattern holds.
 pub const MAX_FACTS: usize = 64;
+/// Most facts all learned precursors hold together. One precursor may hold more than a
+/// pattern may (the first time a change is seen, everything that held is a candidate), until
+/// later sightings narrow it. A change first seen when the precursors cannot take in all that
+/// held is not learned, rather than learned from part of it.
+pub const MAX_PRECURSOR_FACTS: usize = MAX_PRECURSORS * MAX_FACTS;
 /// Times a change is seen before its precursor explains it.
 pub const PRECURSOR_SIGHTINGS: u32 = 2;
 /// Most goals pushed in one cycle.
@@ -188,20 +195,29 @@ impl Autonomy {
             .map(|p| p.facts.as_slice())
     }
 
+    /// The facts all learned precursors hold.
+    pub fn precursor_facts(&self) -> usize {
+        self.precursors.values().map(|p| p.facts.len()).sum()
+    }
+
     /// Learns from `anomaly` having happened after `before`: only what held every time stays.
+    /// Nothing is dropped for being late in the alphabet: the first sighting keeps all that
+    /// held, or, if the precursors cannot take that in, the change is not learned at all.
     fn sighted(&mut self, anomaly: &Fact, before: &State) {
         let held = |f: &Fact| before.get(&f.0) == Some(&f.1);
         let full = self.precursors.len() >= MAX_PRECURSORS;
+        let room = MAX_PRECURSOR_FACTS.saturating_sub(self.precursor_facts());
         match self.precursors.get_mut(anomaly) {
             Some(p) => {
                 p.sightings = p.sightings.saturating_add(1);
                 p.facts.retain(held);
             }
             None if !full => {
-                let mut facts: Vec<Fact> =
+                let facts: Vec<Fact> =
                     before.iter().filter(|(a, _)| **a != anomaly.0).map(|(a, x)| (a.clone(), *x)).collect();
-                facts.truncate(MAX_FACTS);
-                self.precursors.insert(anomaly.clone(), Precursor { sightings: 1, facts });
+                if facts.len() <= room {
+                    self.precursors.insert(anomaly.clone(), Precursor { sightings: 1, facts });
+                }
             }
             None => {}
         }
@@ -233,10 +249,16 @@ impl Autonomy {
         let mut a: Self = postcard::from_bytes(bytes).unwrap_or_default();
         a.patterns.retain(|p| p.validate().is_ok());
         a.patterns.truncate(MAX_PATTERNS);
-        a.precursors.retain(|_, p| p.facts.len() <= MAX_FACTS);
         while a.precursors.len() > MAX_PRECURSORS {
             a.precursors.pop_last();
         }
+        // What they hold together stays bounded: the first ones in order are kept whole.
+        let mut held = 0usize;
+        a.precursors.retain(|_, p| {
+            let keep = held + p.facts.len() <= MAX_PRECURSOR_FACTS;
+            held += if keep { p.facts.len() } else { 0 };
+            keep
+        });
         if !a.threshold.is_finite() {
             a.threshold = DEFAULT_THRESHOLD;
         }

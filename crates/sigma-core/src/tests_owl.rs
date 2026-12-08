@@ -388,3 +388,185 @@ fn undeclared_properties_link_individuals() {
     e.remove_ontology("geo");
     assert_eq!(e.answer_text("What is the capital of France?"), None);
 }
+
+/// The same ontology nested `depth` levels deep, in each serialization: class expressions in
+/// functional syntax and OWL/XML, blank nodes and lists in Turtle, node and property elements
+/// in RDF/XML.
+fn nested(depth: usize) -> Vec<(Format, String)> {
+    let x = "http://x.org/";
+    let functional = format!(
+        "Prefix(:=<{x}>)\nOntology(<{x}o>\nDeclaration(Class(:A))\nSubClassOf(:A {}:B{}))\n",
+        "ObjectIntersectionOf(".repeat(depth.saturating_sub(2)),
+        ")".repeat(depth.saturating_sub(2)),
+    );
+    let owl_xml = format!(
+        "<Ontology xmlns=\"http://www.w3.org/2002/07/owl#\" ontologyIRI=\"{x}o\">\
+         <Declaration><Class IRI=\"{x}A\"/></Declaration>{}{}</Ontology>",
+        "<ObjectIntersectionOf>".repeat(depth - 1),
+        "</ObjectIntersectionOf>".repeat(depth - 1),
+    );
+    let turtle_blanks = format!(
+        "@prefix : <{x}> .\n:A a <http://www.w3.org/2002/07/owl#Class> ; :p {}:b{} .\n",
+        "[ :p ".repeat(depth),
+        " ]".repeat(depth)
+    );
+    let turtle_lists = format!(
+        "@prefix : <{x}> .\n:A a <http://www.w3.org/2002/07/owl#Class> ; :p {}{} .\n",
+        "( ".repeat(depth),
+        ")".repeat(depth)
+    );
+    let rdf_xml = format!(
+        "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:x=\"{x}\">\
+         <rdf:Description rdf:about=\"{x}a\"><rdf:type rdf:resource=\"http://www.w3.org/2002/07/owl#Class\"/>{}{}\
+         </rdf:Description></rdf:RDF>",
+        "<x:p><rdf:Description>".repeat((depth - 2) / 2),
+        "</rdf:Description></x:p>".repeat((depth - 2) / 2),
+    );
+    vec![
+        (Format::Functional, functional),
+        (Format::OwlXml, owl_xml),
+        (Format::Turtle, turtle_blanks),
+        (Format::Turtle, turtle_lists),
+        (Format::RdfXml, rdf_xml),
+    ]
+}
+
+#[test]
+fn deeply_nested_files_are_refused_and_never_overflow_the_stack() {
+    // A hostile or broken file nested a hundred thousand levels deep is refused with a reason
+    // instead of overflowing the stack (which aborts the whole process). The work runs on a
+    // small stack, so a parser that recursed without bound would crash here.
+    let refused = std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(|| {
+            nested(100_000)
+                .into_iter()
+                .map(|(format, src)| (format, detect_format(&src).unwrap(), parse_ontology(&src, "deep.owl")))
+                .collect::<Vec<_>>()
+        })
+        .unwrap()
+        .join()
+        .expect("parsing a deeply nested file must not crash");
+    for (format, detected, result) in refused {
+        assert_eq!(detected, format);
+        let e = result.expect_err("a file nested 100000 levels deep is refused");
+        assert!(e.contains("nested more than"), "{format:?}: {e}");
+    }
+}
+
+#[test]
+fn files_nested_up_to_the_limit_are_read_on_a_small_stack() {
+    // Everything up to the limit is read, with room to spare on a 1 MiB stack in an
+    // unoptimized build; one level more is refused.
+    std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(|| {
+            for (format, src) in nested(MAX_NESTING) {
+                let (o, f) = parse_ontology(&src, "deep.owl").unwrap_or_else(|e| panic!("{format:?}: {e}"));
+                assert_eq!(f, format);
+                o.validate().unwrap();
+            }
+            for (format, src) in nested(MAX_NESTING + 2) {
+                assert!(parse_ontology(&src, "deep.owl").unwrap_err().contains("nested more than"), "{format:?}");
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// A small ontology named `name`, in which country `n` has capital city `n`.
+fn capitals(name: &str, n: usize) -> Ontology {
+    let src = format!(
+        "@prefix : <http://example.org/c{n}#> .\n@prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+         <http://example.org/c{n}> a owl:Ontology ; rdfs:label \"{name}\" .\n:Country a owl:Class .\n\
+         :Land{n} a :Country ; rdfs:label \"Land{n}\" ; :hasCapital :Town{n} .\n:Town{n} rdfs:label \"Town{n}\" .\n"
+    );
+    let (o, _) = parse_ontology(&src, "c.ttl").unwrap();
+    assert_eq!(o.name, name);
+    o
+}
+
+#[test]
+fn ontologies_whose_names_differ_only_in_case_or_punctuation_are_kept_apart() {
+    // These names are all different, but read alike once case and punctuation are dropped.
+    let names = ["Geo", "geo", "GEO", "ge-o", "ge o", "ge.o", "ge_o", "-", "_", "."];
+    let ontologies: Vec<Ontology> = names.iter().enumerate().map(|(n, name)| capitals(name, n)).collect();
+    let mut seen = HashSet::new();
+    for o in &ontologies {
+        for kb in o.knowledge().unwrap() {
+            assert!(seen.insert(kb.name.clone()), "{} shares knowledge base {}", o.name, kb.name);
+        }
+    }
+    let id = NodeIdentity::generate();
+    let mut e = SigmaEngine::new();
+    e.install_starting_knowledge(&id).unwrap();
+    for o in &ontologies {
+        e.install_ontology(o.clone(), &id).unwrap();
+    }
+    assert_eq!(e.ontologies().len(), names.len());
+    let capital = |e: &SigmaEngine, n: usize| e.answer_text(&format!("what is the capital of land{n}?"));
+    for (n, name) in names.iter().enumerate() {
+        assert_eq!(capital(&e, n).as_deref(), Some(format!("The capital of Land{n} is Town{n}.").as_str()), "{name}");
+    }
+    // Should two names still give the same knowledge base names, the second is refused
+    // rather than overwriting the first's knowledge.
+    let clash = capitals("Clash", 20);
+    let mut squatter = capitals("Other", 21).knowledge().unwrap().remove(0);
+    squatter.name = clash.knowledge().unwrap()[0].name.clone();
+    e.install_knowledge(squatter.clone(), &id).unwrap();
+    assert!(e.install_ontology(clash, &id).unwrap_err().contains("clashes"));
+    assert!(e.knowledge_bases().iter().any(|k| k.name == squatter.name && k.prefix == squatter.prefix));
+    assert!(e.uninstall_knowledge(&squatter.name));
+    // Forgetting one forgets nothing of the others.
+    assert!(e.remove_ontology("geo"));
+    assert_eq!(capital(&e, 1), None);
+    for n in [0, 2, 3, 4, 5, 6, 7, 8, 9] {
+        assert_eq!(
+            capital(&e, n).as_deref(),
+            Some(format!("The capital of Land{n} is Town{n}.").as_str()),
+            "{}",
+            names[n]
+        );
+    }
+}
+
+#[test]
+fn whatever_is_parsed_passes_validation_and_installs() {
+    // Long labels and names, labels that read alike, labels that are only punctuation, long
+    // IRI values, long property names and an individual with more properties than are kept:
+    // all of it is legal OWL, so it is imported, trimmed to the bounds `validate` checks.
+    let long = "word ".repeat(80);
+    let mut src = String::from(
+        "@prefix : <http://example.org/odd#> .\n@prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+         <http://example.org/odd> a owl:Ontology .\n:source a owl:AnnotationProperty .\n",
+    );
+    src.push_str(&format!(":LongLabel a owl:Class ; rdfs:label \"{long}\"@en .\n"));
+    src.push_str(&format!(":{} a owl:Class .\n", "Very".repeat(60)));
+    for i in 0..4 {
+        // Four classes whose labels are the same 200 characters.
+        src.push_str(&format!(
+            ":Same{i} a owl:Class ; rdfs:subClassOf :LongLabel ; rdfs:label \"{}\" .\n",
+            "a".repeat(200)
+        ));
+    }
+    src.push_str(":Punct a owl:Class ; rdfs:label \"(),\" .\n");
+    src.push_str(&format!(":hasThing rdfs:label \"{long}\" .\n:thing1 :hasThing :thing2 .\n"));
+    src.push_str(&format!(":thing1 :source <http://example.org/odd#{}> .\n", "Long".repeat(100)));
+    src.push_str(":many a owl:NamedIndividual");
+    for i in 0..300 {
+        src.push_str(&format!(" ; :prop{i} \"value {i}\""));
+    }
+    src.push_str(" .\n");
+    let (o, _) = parse_ontology(&src, "odd.ttl").unwrap();
+    o.validate().unwrap();
+    assert_eq!(o.entities.iter().filter(|e| e.word.starts_with("aaaa")).count(), 4);
+    let many = o.entities.iter().find(|e| e.word == "many").unwrap();
+    assert!(many.facts.len() <= 256 && many.facts.len() > 200, "{}", many.facts.len());
+    // Its knowledge compiles and installs.
+    let e = engine_with(o.clone());
+    assert_eq!(e.ontologies().len(), 1);
+    assert_eq!(e.owl_parents("odd", &o.entities.iter().find(|e| e.word.starts_with("aaaa")).unwrap().word).len(), 1);
+}

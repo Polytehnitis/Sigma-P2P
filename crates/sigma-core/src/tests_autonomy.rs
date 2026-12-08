@@ -1,7 +1,7 @@
 //! Explaining surprises and making goals from them, as MIDCA's goal-driven autonomy does.
 
 use super::*;
-use crate::autonomy::{Autonomy, Cause, ExplanationPattern};
+use crate::autonomy::{Autonomy, Cause, ExplanationPattern, MAX_FACTS, MAX_PRECURSORS, MAX_PRECURSOR_FACTS};
 use crate::storage::FactorStore;
 use PredicateRole::*;
 
@@ -120,4 +120,64 @@ fn autonomy_can_be_turned_off_and_is_kept_on_the_device() {
     assert_eq!(again.autonomy.patterns(), e.autonomy.patterns());
     assert!(!again.autonomy.enabled);
     assert_eq!(Autonomy::decode(b"garbage"), Autonomy::default());
+}
+
+#[test]
+fn a_precursor_is_learned_however_many_facts_come_before_it_in_the_alphabet() {
+    // Eighty facts whose names sort before "Wind" held the first time the door opened, and
+    // not the second. Only the wind held both times, so it alone explains the door, though it
+    // is the 81st fact in alphabetical order.
+    let mut e = engine();
+    let background: Vec<String> = (0..80).map(|i| format!("Background{i:02}")).collect();
+    for b in &background {
+        e.register_predicate(&PredicateSchema::binary(b, Context)).unwrap();
+        e.set_evidence(b, 0).unwrap();
+    }
+    e.cognitive_cycle();
+    let mut causes = Vec::new();
+    for round in 0..3 {
+        e.set_evidence("Wind", 1).unwrap();
+        for b in &background {
+            e.set_evidence(b, usize::from(round == 0)).unwrap();
+        }
+        e.cognitive_cycle();
+        e.set_evidence("Door", 1).unwrap();
+        let out = e.cognitive_cycle();
+        causes.push(out.discrepancies.iter().find(|d| d.atom == "Door").unwrap().cause.clone());
+        e.set_evidence("Door", 0).unwrap();
+        e.set_evidence("Wind", 0).unwrap();
+        e.cognitive_cycle();
+    }
+    assert_eq!(causes[0], Cause::Unexplained);
+    assert_eq!(causes[1], Cause::Precursor(vec![("Wind".into(), 1)]));
+    assert_eq!(causes[2], causes[1]);
+}
+/// A stored precursor: how often its change was seen, and the facts that held every time.
+type StoredPrecursor = (u32, Vec<(String, usize)>);
+
+/// How an [`Autonomy`] is stored, field by field, to make stored bytes a device would never
+/// write itself.
+#[derive(serde::Serialize)]
+struct StoredAutonomy {
+    enabled: bool,
+    threshold: f32,
+    maintain_goals: bool,
+    patterns: Vec<ExplanationPattern>,
+    precursors: std::collections::BTreeMap<(String, usize), StoredPrecursor>,
+}
+
+#[test]
+fn stored_precursors_are_bounded_in_all() {
+    // A precursor may hold more facts than a pattern may, until later sightings narrow it;
+    // what all of them hold together stays bounded.
+    let facts = |n: usize| (0..n).map(|i| (format!("Fact{i:05}"), 1)).collect::<Vec<_>>();
+    let mut precursors = std::collections::BTreeMap::new();
+    precursors.insert(("Door".to_string(), 1), (2, facts(MAX_FACTS * 4)));
+    for i in 0..MAX_PRECURSORS {
+        precursors.insert((format!("Light{i:04}"), 1), (1, facts(MAX_FACTS)));
+    }
+    let stored = StoredAutonomy { enabled: true, threshold: 0.5, maintain_goals: false, patterns: vec![], precursors };
+    let a = Autonomy::decode(&postcard::to_allocvec(&stored).unwrap());
+    assert_eq!(a.precursor(&("Door".into(), 1)).map(<[_]>::len), Some(MAX_FACTS * 4), "kept whole");
+    assert!(a.precursor_facts() <= MAX_PRECURSOR_FACTS, "{}", a.precursor_facts());
 }
