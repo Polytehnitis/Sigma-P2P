@@ -1491,11 +1491,12 @@ impl SigmaEngine {
     /// operator already being carried out, and decomposed operators as steps that achieve
     /// their completion goal.
     fn usable_schemas(&self) -> Vec<ActionSchema> {
+        let now = crate::decision::Situation::new(self);
         let usable = |a: &str| {
             self.index.get(a).is_some_and(|&v| {
                 self.vars[v].schema.role == PredicateRole::Action
                     && !self.operator_blocked(a)
-                    && !self.preferences_over(&[(v, 1.0)], false).ranked.is_empty()
+                    && !self.preferences_over(&[(v, 1.0)], false, &now).ranked.is_empty()
             })
         };
         let mut out: Vec<ActionSchema> = self.schemas.iter().filter(|s| usable(&s.action)).cloned().collect();

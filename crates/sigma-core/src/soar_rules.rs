@@ -10,7 +10,9 @@
 //!   its value: `(<s> ^light on)` is the atom `Light(on)`, `(<s> ^io.input-link.x 3)` is
 //!   `IoInputLinkX(3)`. Values are the constants the rules mention for that path. As in Soar's
 //!   working memory, what is not there is false (closed world), except for attributes that
-//!   elaborations derive, which are inferred.
+//!   elaborations derive, which are inferred. Preferences, applications and halts test both
+//!   kinds alike: an absent closed-world attribute is false, and a derived one holds when
+//!   message passing infers it from working memory.
 //! * **Proposals** (`(<s> ^operator <o> +) (<o> ^name switch ^to on)`) become conditionals from
 //!   the agent's goal and the rule's conditions to an `Action` atom, `Switch(on)`. Each Soar
 //!   operator is a Sigma operator, so several proposals without preferences tie, as in Soar.
@@ -21,8 +23,13 @@
 //!   instantiation support: the result holds while the conditions do).
 //! * **Applications** (rules that test the selected operator) are kept as data,
 //!   [`ApplyRule`]s, and [`SoarAgent::apply`] makes their changes to working memory once the
-//!   host has taken the action (Soar's operator support). `(halt)` marks the agent's goal
-//!   achieved.
+//!   host has taken the action (Soar's operator support).
+//! * **Halts.** `(halt)` marks the agent's goal achieved: in an application, when the operator
+//!   is applied; in a rule that tests no operator, as soon as its conditions hold
+//!   ([`SoarAgent::halt_if_done`], which [`SoarAgent::apply`] and
+//!   [`SigmaEngine::run_soar_agent`] call). A rule that changes the state or halts on a
+//!   *proposed* operator (`^operator <o> +`) is skipped, since nothing in working memory tells
+//!   which operators are proposed.
 //!
 //! Variables are grounded over the values the rules mention, so `(<s> ^light <old>)` stands
 //! for `Light(on)` and `Light(off)`. Rules outside the subset (math on the right-hand side,
@@ -30,7 +37,7 @@
 //! guessed at: they are listed in [`SoarAgent::skipped`] with the reason. `(write …)` and
 //! `(crlf)` are ignored.
 
-use crate::decision::{Preference, PreferenceKind};
+use crate::decision::{Preference, PreferenceKind, Situation};
 use crate::program::{atom_name, Conditional, Function, Pattern, PatternKind, PredicateDef, PredicateOptions, Program};
 use crate::program::{Skill, Term, TypeDef};
 use crate::{CycleOutcome, NodeIdentity, PredicateRole, SigmaEngine};
@@ -77,6 +84,14 @@ pub struct ApplyRule {
     pub halt: bool,
 }
 
+/// A rule that halts the agent without a selected operator: as soon as `conditions` hold, the
+/// agent's goal is achieved.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HaltRule {
+    pub rule: String,
+    pub conditions: Vec<(Atom, bool)>,
+}
+
 /// A Soar agent read into Sigma's terms.
 #[derive(Clone, Debug)]
 pub struct SoarAgent {
@@ -87,9 +102,11 @@ pub struct SoarAgent {
     pub options: Vec<(String, PredicateOptions)>,
     pub preferences: Vec<Preference>,
     pub applications: Vec<ApplyRule>,
+    /// Rules that halt without a selected operator.
+    pub halts: Vec<HaltRule>,
     /// Action atom name -> (Soar operator name, parameters).
     pub operators: BTreeMap<String, (String, Vec<(String, String)>)>,
-    /// Rules that were read: proposals, preferences, elaborations and applications.
+    /// Rules that were read: proposals, preferences, elaborations, applications and halts.
     pub rules: Vec<String>,
     /// Rules outside the supported subset, with the reason.
     pub skipped: Vec<Skipped>,
@@ -660,6 +677,11 @@ fn analyse(rule: &Rule) -> Result<Analysed, String> {
     if a.proposed.values().any(|p| p.0.is_none()) {
         return Err("proposed operator without a ^name".into());
     }
+    // A proposed operator is not in working memory, so state changes conditioned on one would
+    // hold whatever is proposed.
+    if (!a.writes.is_empty() || a.halt) && a.ops.values().any(|o| !o.0) {
+        return Err("changes the state or halts on a proposed operator".into());
+    }
     if !a.ops.is_empty() && a.ops.values().any(|o| o.1.is_none()) && a.prefs.is_empty() && a.writes.is_empty() {
         return Err("operator without a ^name".into());
     }
@@ -813,6 +835,7 @@ impl SoarAgent {
             options: vec![],
             preferences: vec![],
             applications: vec![],
+            halts: vec![],
             operators: BTreeMap::new(),
             rules: vec![],
             skipped,
@@ -989,38 +1012,29 @@ impl SoarAgent {
                     let (_, n, ps) = &a.ops[o];
                     for op in matching(n, ps, b) {
                         for pref in prefs {
-                            let kinds: Vec<PreferenceKind> = match pref {
+                            let other = match pref {
                                 Pref::Better(Value::Var(x))
                                 | Pref::Worse(Value::Var(x))
-                                | Pref::IndifferentTo(Value::Var(x)) => {
-                                    let Some((_, n2, ps2)) = a.ops.get(x) else { continue };
-                                    matching(n2, ps2, b)
-                                        .into_iter()
-                                        .filter(|o2| *o2 != op)
-                                        .map(|o2| match pref {
-                                            Pref::Better(_) => PreferenceKind::Better { other: o2 },
-                                            Pref::Worse(_) => PreferenceKind::Better { other: op.clone() },
-                                            _ => PreferenceKind::Indifferent { other: Some(o2) },
-                                        })
-                                        .collect()
-                                }
-                                p => unary(p).into_iter().collect(),
-                            };
-                            for kind in kinds {
-                                let operator = match (&kind, pref) {
-                                    (PreferenceKind::Better { .. }, Pref::Worse(Value::Var(x))) => {
-                                        // `<o1> < <o2>`: o2 is better than o1, for every o2.
-                                        let (_, n2, ps2) = &a.ops[x];
-                                        for o2 in matching(n2, ps2, b).into_iter().filter(|o2| *o2 != op) {
-                                            agent.preferences.push(Preference {
-                                                operator: o2,
-                                                kind: PreferenceKind::Better { other: op.clone() },
-                                                when: when.clone(),
-                                            });
-                                        }
-                                        continue;
+                                | Pref::IndifferentTo(Value::Var(x)) => x,
+                                p => {
+                                    if let Some(kind) = unary(p) {
+                                        agent.preferences.push(Preference {
+                                            operator: op.clone(),
+                                            kind,
+                                            when: when.clone(),
+                                        });
                                     }
-                                    _ => op.clone(),
+                                    continue;
+                                }
+                            };
+                            let Some((_, n2, ps2)) = a.ops.get(other) else { continue };
+                            // One preference per pair of distinct operators.
+                            for o2 in matching(n2, ps2, b).into_iter().filter(|o2| *o2 != op) {
+                                let (operator, kind) = match pref {
+                                    Pref::Better(_) => (op.clone(), PreferenceKind::Better { other: o2 }),
+                                    // `<o1> < <o2>`: o2 is better than o1.
+                                    Pref::Worse(_) => (o2, PreferenceKind::Better { other: op.clone() }),
+                                    _ => (op.clone(), PreferenceKind::Indifferent { other: Some(o2) }),
                                 };
                                 agent.preferences.push(Preference { operator, kind, when: when.clone() });
                             }
@@ -1051,10 +1065,14 @@ impl SoarAgent {
                         halt: a.halt,
                     });
                 } else {
-                    // An elaboration: conditions write the attributes, by message passing.
-                    if conds.len() + writes.len() > MAX_RULE_CONDITIONS {
+                    // An elaboration: conditions write the attributes, by message passing; a
+                    // `(halt)` halts the agent as soon as they hold.
+                    if !writes.is_empty() && conds.len() + writes.len() > MAX_RULE_CONDITIONS {
                         agent.skipped.push((rule.clone(), "too many conditions".into()));
                         continue;
+                    }
+                    if a.halt {
+                        agent.halts.push(HaltRule { rule: rule.clone(), conditions: conds.clone() });
                     }
                     for (w, add) in &writes {
                         if *add && seen_derived.insert(w.clone()) {
@@ -1096,21 +1114,20 @@ impl SoarAgent {
     }
 
     /// Makes the changes of every application rule of `action` whose conditions hold in the
-    /// engine's working memory (what is not there is false). Removals come before additions,
-    /// as in Soar. Returns the changes, as `(atom, value)`.
+    /// engine (an absent closed-world attribute is false, a derived one holds when inferred).
+    /// Removals come before additions, as in Soar. The agent then halts if an application or a
+    /// state-level `(halt)` rule says so. Returns the changes, as `(atom, value)`.
     pub fn apply(&self, engine: &mut SigmaEngine, action: &str) -> Vec<(String, usize)> {
         let Some((n, ps)) = self.operators.get(action) else { return vec![] };
-        let wm: HashMap<String, usize> = engine.working_memory().into_iter().collect();
-        let holds = |a: &Atom, positive: bool| (wm.get(&a.name()).copied().unwrap_or(0) == 1) == positive;
         let mut changes: Vec<(Atom, bool)> = Vec::new();
         let mut halt = false;
-        for r in &self.applications {
-            if r.operator == *n
-                && r.params.iter().all(|p| ps.contains(p))
-                && r.conditions.iter().all(|(a, p)| holds(a, *p))
-            {
-                changes.extend(r.effects.iter().cloned());
-                halt |= r.halt;
+        {
+            let now = Situation::new(engine);
+            for r in &self.applications {
+                if r.operator == *n && r.params.iter().all(|p| ps.contains(p)) && all_hold(&now, &r.conditions) {
+                    changes.extend(r.effects.iter().cloned());
+                    halt |= r.halt;
+                }
             }
         }
         changes.sort_by_key(|(_, add)| *add);
@@ -1120,11 +1137,28 @@ impl SoarAgent {
                 out.push((a.name(), usize::from(add)));
             }
         }
-        if halt && engine.set_evidence(&self.goal, 1).is_ok() {
+        if (halt && engine.set_evidence(&self.goal, 1).is_ok()) || self.halt_if_done(engine) {
             out.push((self.goal.clone(), 1));
         }
         out
     }
+
+    /// Halts the agent (marks its goal achieved) when the conditions of one of its state-level
+    /// `(halt)` rules hold in the engine. Returns whether it did.
+    pub fn halt_if_done(&self, engine: &mut SigmaEngine) -> bool {
+        if self.halts.is_empty() {
+            return false;
+        }
+        let now = Situation::new(engine);
+        let done = self.halts.iter().any(|h| all_hold(&now, &h.conditions));
+        done && engine.set_evidence(&self.goal, 1).is_ok()
+    }
+}
+
+/// Whether every condition holds in `now`: `(atom, true)` that the atom is there, `(atom,
+/// false)` that it is not.
+fn all_hold(now: &Situation, conditions: &[(Atom, bool)]) -> bool {
+    conditions.iter().all(|(a, positive)| now.holds(&a.name(), usize::from(*positive)))
 }
 
 fn ground_tests(
@@ -1246,10 +1280,14 @@ impl SigmaEngine {
 
     /// Runs a Soar agent for up to `max_cycles` decision cycles: each cycle's action is taken
     /// at once (drained from the motor buffer) and its application rules change working
-    /// memory. Stops when the goal is achieved (the agent halts) or a cycle selects nothing.
+    /// memory. Stops when the goal is achieved (the agent halts, before a cycle when a
+    /// state-level `(halt)` rule already holds) or a cycle selects nothing.
     pub fn run_soar_agent(&mut self, agent: &SoarAgent, max_cycles: usize) -> Vec<CycleOutcome> {
         let mut out = Vec::new();
         for _ in 0..max_cycles {
+            if self.goal_stack.contains(&agent.goal) && agent.halt_if_done(self) {
+                self.pop_satisfied_goals();
+            }
             if !self.goal_stack.contains(&agent.goal) {
                 break;
             }
