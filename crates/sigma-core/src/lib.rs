@@ -938,6 +938,7 @@ impl SigmaEngine {
         self.vars[v].evidence = None;
         self.exact.remove(&v);
         self.multi.insert(v, set);
+        self.touch(v);
         Ok(())
     }
 
@@ -977,11 +978,21 @@ impl SigmaEngine {
         Ok((((x - lo) / (hi - lo) * bins as f32).floor().max(0.0) as usize).min(bins - 1))
     }
 
-    /// Sets a continuous predicate to `x` (its region, and the exact value for particles).
+    /// Sets a continuous predicate to `x` (its region, and the exact value for the exact and
+    /// particle paths).
+    ///
+    /// Like its region, the exact value is clamped to the range `[lo, hi]`. Every function is
+    /// cut into half-open pieces `[a, b)`, so a reading at the top of the range is kept as the
+    /// largest value below `hi`: the limit from below, where the last piece ends (not a point
+    /// outside every piece, where every function would be zero).
     pub fn set_value(&mut self, name: &str, x: f32) -> Result<(), &'static str> {
         let r = self.region_of(name, x)?;
+        let v = self.index[name];
+        let (lo, hi) = self.vars[v].range.expect("region_of accepts only continuous predicates");
+        let x = x.clamp(lo, hi);
+        let x = if x >= hi { hi.next_down().max(lo) } else { x };
         self.set_evidence(name, r)?;
-        self.exact.insert(self.index[name], x);
+        self.exact.insert(v, x);
         Ok(())
     }
 
@@ -1025,7 +1036,8 @@ impl SigmaEngine {
 
     /// Posterior mean of a continuous predicate.
     pub fn expected_value(&self, name: &str) -> Option<f32> {
-        if self.particle_count.is_some() {
+        // VMP and EP run on the exact path or the grid, never on particles.
+        if self.particle_count.is_some() && !self.inference.grid_only() {
             return self.particle_belief(name).map(|p| p.mean());
         }
         let v = *self.index.get(name)?;
@@ -1038,28 +1050,17 @@ impl SigmaEngine {
         Some(self.posterior(name)?.iter().zip(&centres).map(|(p, c)| p * c).sum())
     }
 
-    /// Draws a particle message from the posterior of a continuous predicate: a region by its
-    /// probability, then a uniform point inside it. Equal weights.
+    /// Draws a particle message from the posterior of a continuous predicate, equally weighted:
+    /// resampled from the particle belief when particles are in use, else drawn from the exact
+    /// piecewise-linear density, or from the region posterior (a region by its probability,
+    /// then a uniform point inside it) on the grid.
     pub fn sample_particles(&self, name: &str, n: usize, rng: &mut impl rand::Rng) -> Option<Particles> {
-        let v = &self.vars[*self.index.get(name)?];
-        let (lo, hi) = v.range?;
-        if self.particle_count.is_some() {
+        let v = *self.index.get(name)?;
+        self.vars[v].range?;
+        if self.particle_count.is_some() && !self.inference.grid_only() {
             return Some(self.particle_belief(name)?.resample(n, rng));
         }
-        let post = self.posterior(name)?;
-        let width = (hi - lo) / post.len() as f32;
-        let values = (0..n)
-            .map(|_| {
-                let mut u: f32 = rng.gen();
-                let r = post.iter().position(|p| {
-                    u -= p;
-                    u < 0.0
-                });
-                let r = r.unwrap_or(post.len() - 1);
-                lo + (r as f32 + rng.gen::<f32>()) * width
-            })
-            .collect();
-        Some(Particles { values, weights: vec![1.0 / n.max(1) as f32; n] })
+        self.posterior_draws(v, n, rng)
     }
 
     fn centres(&self, name: &str) -> Result<Vec<f32>, &'static str> {
@@ -1468,8 +1469,9 @@ impl SigmaEngine {
 
     /// One step of Sigma-style gradient descent on the likelihood of working memory.
     ///
-    /// As in Sigma, a learnable factor's gradient is the normalized product of its incoming
-    /// messages. The (normalized) function moves `rate` along it and is renormalized: per
+    /// A learnable factor's function moves `rate` toward the factor's belief (the normalized
+    /// product of its function and its incoming messages; see [`gradient_step`]: an EM step,
+    /// which fills in latent slots from what the function already says) and is renormalized: per
     /// configuration of the other slots when the factor has a `normal` slot (a conditional
     /// distribution), else over the whole table. Each group keeps its original total weight,
     /// so only the shape of the function is learned. With full evidence this converges to the
@@ -1495,8 +1497,15 @@ impl SigmaEngine {
                 })
                 .collect();
             // Gaussian and neural functions learn their parameters, not just their tables.
-            if let Some(ll) = self.learn_analytic(fi, rate) {
+            if let Some(ll) = self.learn_analytic(fi, rate, &inbound) {
                 log_z += ll;
+                continue;
+            }
+            // Their tables are their tabulation at every slice: a step on one factor's table
+            // alone would fork it from the function (and be undone when it is tabulated again).
+            let parametric =
+                |a: &program::Analytic| matches!(a.function, Function::Gaussian { .. } | Function::Neural(_));
+            if self.factors[fi].analytic.as_deref().is_some_and(parametric) {
                 continue;
             }
             let Some(z) = gradient_step(&mut self.factors[fi], &inbound, rate) else { continue };
@@ -1646,7 +1655,17 @@ impl SigmaEngine {
     /// evidence. A `Condition` slot never receives messages from its factor, and an `Action`
     /// slot never sends any into it.
     fn infer(&self, clamp: impl Fn(usize) -> Option<usize>) -> Vec<Vec<f32>> {
-        let mut beliefs = self.infer_raw(clamp);
+        let mut beliefs = self.infer_raw(&clamp);
+        let exponential: Vec<usize> = if self.options.is_empty() {
+            Vec::new()
+        } else {
+            (0..self.vars.len()).filter(|&v| self.options_of(v).exponential).collect()
+        };
+        if !exponential.is_empty() {
+            for (v, b) in self.boltzmann_beliefs(&clamp, &exponential) {
+                beliefs[v] = b;
+            }
+        }
         if !self.options.is_empty() || !self.vector.is_empty() {
             for (v, b) in beliefs.iter_mut().enumerate() {
                 *b = self.shape_belief(v, std::mem::take(b));
@@ -1668,14 +1687,74 @@ impl SigmaEngine {
         self.beliefs(&prior, &msgs)
     }
 
-    /// A predicate's options applied to its belief (a distribution): exponential, then
-    /// normalized to sum 1 or, for a multi-valued or unnormalized predicate, scaled so the
-    /// largest value is 1.
+    /// The beliefs of the exponential predicates `vars` (see [`PredicateOptions::exponential`]):
+    /// the Boltzmann distribution `exp(U(x)) / Σ exp(U)` over each one's utility
+    /// `U(x) = u_0(x) + Σ_i u_i(x)`.
+    ///
+    /// The incoming terms are read as additive utilities (log-domain values), not as
+    /// probabilities: `u_0` is what working memory says of the predicate (a percept's values;
+    /// a value that evidence or a clamp rules out gets `−∞`), and each factor's `u_i(x)` is its
+    /// expected value at `x`, `Σ f(x, y) Π_j q_j(y_j)` over the other slots' cavities `q_j` (the
+    /// maximum instead under max-product), left unnormalized so its scale is the utility's.
+    /// Exponentiating the normalized product of the messages instead, as this once did,
+    /// multiplied the utilities rather than adding them and squashed them into `[0, 1]` first,
+    /// which flattened a peaked choice (`[0.01, 0.81]` became `[0.31, 0.69]`).
+    ///
+    /// The cavities come from the exact path when the graph has continuous variables (as region
+    /// masses, with each factor at its tabulation over the region grid), else from grid
+    /// message passing; particle inference reads exponential predicates the same way.
+    fn boltzmann_beliefs(&self, clamp: &impl Fn(usize) -> Option<usize>, vars: &[usize]) -> Vec<(usize, Vec<f32>)> {
+        let exact = self.exact_state(clamp);
+        let (prior, msgs) = match exact {
+            Some(_) => (self.grid_prior(clamp), Vec::new()),
+            None => self.propagate(clamp),
+        };
+        let maximize = self.inference == Inference::MaxProduct;
+        let slots = self.slots_by_var();
+        let cavity = |u: usize, fi: usize, j: usize| -> Vec<f32> {
+            if self.factors[fi].kinds[j] == PatternKind::Action {
+                return normalize(vec![1.0; prior[u].len()]);
+            }
+            match &exact {
+                Some(state) => state.grid_belief(self, u, Some((fi, j))),
+                None => self.belief_over(u, &prior, &msgs, Some((fi, j)), &slots[u]),
+            }
+        };
+        vars.iter()
+            .map(|&v| {
+                let mut utility: Vec<f64> =
+                    prior[v].iter().map(|&p| if p > 0.0 { p as f64 } else { f64::NEG_INFINITY }).collect();
+                for &(fi, s) in &slots[v] {
+                    let f = &self.factors[fi];
+                    if self.masked(fi) || f.kinds[s] == PatternKind::Condition {
+                        continue;
+                    }
+                    let cavities: Vec<Vec<f32>> =
+                        (0..f.vars.len()).map(|j| if j == s { Vec::new() } else { cavity(f.vars[j], fi, j) }).collect();
+                    let mut u = vec![0.0f64; utility.len()];
+                    for_each_indexed(&f.table, |idx, w| {
+                        let q = (0..idx.len())
+                            .filter(|&j| j != s)
+                            .fold(w as f64, |acc, j| acc * cavities[j][idx[j]] as f64);
+                        u[idx[s]] = if maximize { u[idx[s]].max(q) } else { u[idx[s]] + q };
+                    });
+                    utility.iter_mut().zip(u).for_each(|(a, b)| *a += b);
+                }
+                let top = utility.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let b = if top.is_finite() {
+                    utility.iter().map(|&x| (x - top).exp() as f32).collect()
+                } else {
+                    vec![1.0; utility.len()]
+                };
+                (v, normalize(b))
+            })
+            .collect()
+    }
+
+    /// A predicate's options applied to its belief (a distribution; an exponential predicate's
+    /// is already its Boltzmann distribution, see [`Self::boltzmann_beliefs`]): normalized to
+    /// sum 1 or, for a multi-valued or unnormalized predicate, scaled so the largest value is 1.
     fn shape_belief(&self, v: usize, mut b: Vec<f32>) -> Vec<f32> {
-        let o = self.options_of(v);
-        if o.exponential {
-            b.iter_mut().for_each(|x| *x = x.exp());
-        }
         if self.is_vector(v) {
             let n = b.iter().map(|x| x * x).sum::<f32>().sqrt();
             if n > 0.0 && n.is_finite() {
@@ -1683,6 +1762,7 @@ impl SigmaEngine {
             }
             return b;
         }
+        let o = self.options_of(v);
         if o.normalize && o.unique {
             return normalize(b);
         }
@@ -1734,20 +1814,33 @@ impl SigmaEngine {
 
     /// Loopy sum-product over `tables` (one per factor, indexed like `prior`'s domains).
     fn message_passing(&self, prior: &[Vec<f32>], tables: &[&ArrayD<f32>]) -> Vec<Vec<Vec<f32>>> {
-        self.message_passing_traced(prior, tables, None)
+        self.message_passing_traced(prior, tables, None, None)
     }
 
     /// [`Self::message_passing`], recording each sweep's largest change and the messages that
     /// changed in it into `trace` (see [`inspect`]).
+    ///
+    /// `base` is, per variable, what an `Action` slot sends into its factor in place of the
+    /// variable's belief: the base measure that "no information" means over the variable's
+    /// domain. On the grid (`None`) that is uniform over the values or the equal-width regions;
+    /// over particles it is the importance weight of each particle, since a sum over particles
+    /// drawn from a proposal `q` estimates an integral only with weights `1/q`.
+    ///
+    /// Updates are damped adaptively (see [`Damping`]): geometrically, in log space, for
+    /// variational messages and EP's messages into continuous variables (the natural
+    /// parameters of the messages' exponential family, so a damped EP message stays a
+    /// Gaussian quotient), and linearly for sum- and max-product.
     pub(crate) fn message_passing_traced(
         &self,
         prior: &[Vec<f32>],
         tables: &[&ArrayD<f32>],
+        base: Option<&[Vec<f32>]>,
         mut trace: Option<&mut inspect::Recorder>,
     ) -> Vec<Vec<Vec<f32>>> {
         let fixed = prior;
         let uniforms: Vec<Vec<f32>> = prior.iter().map(|p| normalize(vec![1.0; p.len()])).collect();
         let uniform = |v: usize| uniforms[v].clone();
+        let unobserved = |v: usize| base.map_or_else(|| uniform(v), |b| b[v].clone());
         let mut msgs: Vec<Vec<Vec<f32>>> =
             self.factors.iter().map(|f| f.vars.iter().map(|&v| uniform(v)).collect()).collect();
         // Slots over multi-valued predicates, which are maximized over (Sigma's universal).
@@ -1788,7 +1881,7 @@ impl SigmaEngine {
                 .map(|(s, &v)| {
                     let c = cav[v].as_ref().expect("a variable of an active factor has cavities");
                     match f.kinds[s] {
-                        PatternKind::Action => uniform(v),
+                        PatternKind::Action => unobserved(v),
                         // Mean field: the other variables' whole beliefs, not cavities.
                         _ if variational => c.full(),
                         _ => c.without(slot_pos[fi][s]),
@@ -1804,6 +1897,7 @@ impl SigmaEngine {
                 gpu::Sweep::new(tables, &domains)
             })
             .flatten();
+        let mut damping = Damping::default();
         for _ in 0..BP_ITERS {
             // On the GPU: incoming messages here, the factor products there, normalized here.
             #[cfg(feature = "gpu")]
@@ -1875,7 +1969,15 @@ impl SigmaEngine {
                                                 .filter(|&j| j != s)
                                                 .fold(w, |acc, j| acc * inbound[j][idx[j]]);
                                         });
-                                        return self.ep_project(f.vars[s], &inbound[s], normalize(out));
+                                        // The cavity is the variable's belief without this
+                                        // factor, on an `Action` slot too: its belief does not
+                                        // flow into the factor there, but the message still
+                                        // meets it in the variable's belief.
+                                        let cavity = cav[f.vars[s]]
+                                            .as_ref()
+                                            .expect("a variable of an active factor has cavities")
+                                            .without(slot_pos[fi][s]);
+                                        return self.ep_project(f.vars[s], &cavity, normalize(out));
                                     }
                                     if maximize {
                                         // Max-product: every other slot is maximized over.
@@ -1930,12 +2032,36 @@ impl SigmaEngine {
                 },
                 |all| all.into_iter().map(Some).collect(),
             );
+            // The largest change the undamped update makes: the residual, which decides
+            // convergence.
             let delta = next
                 .iter()
                 .zip(&msgs)
                 .filter_map(|(n, m)| n.as_ref().map(|n| (n, m)))
                 .flat_map(|(n, m)| n.iter().flatten().zip(m.iter().flatten()))
                 .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+            damping.observe(f64::from(delta), f64::from(BP_TOLERANCE));
+            let next: Vec<Option<Vec<Vec<f32>>>> = if damping.share > 0.0 {
+                let t = damping.share as f32;
+                next.into_iter()
+                    .zip(&msgs)
+                    .zip(&self.factors)
+                    .map(|((n, old), f)| {
+                        n.map(|n| {
+                            n.into_iter()
+                                .zip(old)
+                                .zip(&f.vars)
+                                .map(|((n, o), &v)| {
+                                    let log_space = variational || (ep && self.vars[v].range.is_some());
+                                    damp_grid(n, o, t, log_space)
+                                })
+                                .collect()
+                        })
+                    })
+                    .collect()
+            } else {
+                next
+            };
             if let Some(t) = trace.as_deref_mut() {
                 let full: Vec<Vec<Vec<f32>>> =
                     next.iter().zip(&msgs).map(|(n, m)| n.clone().unwrap_or_else(|| m.clone())).collect();
@@ -2021,42 +2147,48 @@ impl SigmaEngine {
 }
 
 /// One gradient step on factor `f` given its incoming messages `inbound` (one per slot): the
-/// normalized function moves `rate` along the normalized product of the messages, then each
-/// group of entries normalized together (per row of the `normal` slot, else the whole table)
-/// is renormalized and keeps its total weight. Returns the local partition function before the
-/// step, or `None` when it is zero.
+/// normalized function moves `rate` toward the factor's belief, then each group of entries
+/// normalized together (per row of the `normal` slot, else the whole table) is renormalized and
+/// keeps its total weight. Returns the local partition function before the step, or `None`
+/// when it is zero.
+///
+/// The factor's belief `b(x) = f(x) q(x) / Z`, with `q(x) = Π_j m_{j→f}(x_j)` and
+/// `Z = Σ_x f(x) q(x)`, is the posterior over the factor's configurations: the expected
+/// sufficient statistics of EM, and the gradient of `log Z` with respect to `log f`. It
+/// includes `f` itself, so a slot whose variable is latent (a uniform incoming message) is
+/// filled in by what the function already says about it, and hidden values specialize; a
+/// step toward `q` alone would give every hidden value the same share whatever `f` says. With
+/// every slot observed, `q` is one configuration and both agree.
 pub(crate) fn gradient_step(f: &mut FactorNode, inbound: &[Vec<f32>], rate: f32) -> Option<f32> {
     let groups = |idx: &[usize]| -> usize {
         // Rows that are normalized together: all slots except `normal`, or one group.
         f.normal.map_or(0, |n| (0..idx.len()).filter(|&j| j != n).fold(0, |a, j| a * f.table.shape()[j] + idx[j]))
     };
     let n_groups = f.normal.map_or(1, |n| f.table.len() / f.table.shape()[n]);
-    let (mut mass, mut z, mut q_sum) = (vec![0.0f32; n_groups], 0.0f32, 0.0f32);
-    let q: Vec<f32> = f
+    let (mut mass, mut z) = (vec![0.0f32; n_groups], 0.0f32);
+    let posterior: Vec<f32> = f
         .table
         .indexed_iter()
         .map(|(idx, &w)| {
             let q: f32 = idx.slice().iter().enumerate().map(|(j, &x)| inbound[j][x]).product();
             mass[groups(idx.slice())] += w;
             z += w * q;
-            q_sum += q;
-            q
+            w * q
         })
         .collect();
     if z <= 0.0 || !z.is_finite() {
         return None;
     }
-    // Step on p = w / mass, then renormalize each group and restore its mass. A group with no
-    // mass (a conditional row of zeros: a parent value the function rules out) has no
-    // distribution to step on and no mass to restore, so it stays zero (and is floored to
-    // `MIN_WEIGHT` below, as every zero is); dividing by its mass would make it NaN.
+    // Step on p = w / mass toward the belief, then renormalize each group and restore its mass.
+    // A group with no mass (a row the function rules out) has no distribution to step on and
+    // no mass to restore: it stays zero (floored to `MIN_WEIGHT` below) rather than NaN.
     let mut stepped: Vec<(usize, f32)> = f
         .table
         .indexed_iter()
-        .zip(&q)
-        .map(|((idx, &w), &q)| {
+        .zip(&posterior)
+        .map(|((idx, &w), &b)| {
             let g = groups(idx.slice());
-            (g, if mass[g] > 0.0 { w / mass[g] + rate * q / q_sum } else { 0.0 })
+            (g, if mass[g] > 0.0 { w / mass[g] + rate * b / z } else { 0.0 })
         })
         .collect();
     let mut sums = vec![0.0f32; n_groups];
@@ -2250,6 +2382,61 @@ impl<'a> Cavities<'a> {
     }
 }
 
+/// Adaptive damping of synchronous message passing (on the grid and on the exact path).
+///
+/// Updates run undamped while message passing makes progress, so a tree still converges in as
+/// many sweeps as its diameter, exactly as before. Once [`DAMPING_WARM_UP`] sweeps have passed,
+/// a residual (the largest change an undamped update would make) that has not halved over the
+/// last [`DAMPING_WINDOW`] sweeps means the messages are cycling or wandering instead of
+/// settling, as synchronous loopy propagation can. From then on each update keeps a share of
+/// the old message: half at first, and a tenth more each further window without progress, up
+/// to [`MAX_DAMPING`]. Damping leaves fixed points where they are: a damped update leaves a
+/// message unchanged exactly when the undamped one does.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Damping {
+    /// Share of the old message kept by each update (0: undamped).
+    pub(crate) share: f64,
+    residuals: Vec<f64>,
+    raised_at: Option<usize>,
+}
+
+/// Sweeps before [`Damping`] judges progress: enough for a tree of that diameter to settle.
+pub(crate) const DAMPING_WARM_UP: usize = 10;
+/// Sweeps over which the residual must halve (see [`Damping`]).
+pub(crate) const DAMPING_WINDOW: usize = 5;
+/// Largest share of the old message a damped update keeps.
+pub(crate) const MAX_DAMPING: f64 = 0.8;
+
+impl Damping {
+    /// Takes in one sweep's residual: the largest change its undamped update makes.
+    pub(crate) fn observe(&mut self, residual: f64, tolerance: f64) {
+        let t = self.residuals.len();
+        self.residuals.push(residual);
+        let waited = self.raised_at.is_none_or(|at| t - at >= DAMPING_WINDOW);
+        if t >= DAMPING_WARM_UP && waited && residual > tolerance && residual > 0.5 * self.residuals[t - DAMPING_WINDOW]
+        {
+            self.share = if self.share == 0.0 { 0.5 } else { (self.share + 0.1).min(MAX_DAMPING) };
+            self.raised_at = Some(t);
+        }
+    }
+}
+
+/// A grid message damped toward the old one, keeping share `t` of it: linearly, or in log
+/// space (`new^(1-t)·old^t`). In log space a value the new message rules out stays zero, and
+/// one the old message had at zero is floored at the smallest positive value, so it recovers.
+fn damp_grid(new: Vec<f32>, old: &[f32], t: f32, log_space: bool) -> Vec<f32> {
+    let mixed = new.iter().zip(old).map(|(&n, &o)| {
+        if !log_space {
+            (1.0 - t) * n + t * o
+        } else if n > 0.0 {
+            ((1.0 - t) * n.ln() + t * o.max(f32::MIN_POSITIVE).ln()).exp()
+        } else {
+            0.0
+        }
+    });
+    normalize(mixed.collect())
+}
+
 pub(crate) fn normalize(mut v: Vec<f32>) -> Vec<f32> {
     let sum: f32 = v.iter().sum();
     if sum > 0.0 && sum.is_finite() {
@@ -2287,6 +2474,8 @@ mod tests_console;
 mod tests_continuous;
 #[cfg(test)]
 mod tests_continuous_args;
+#[cfg(test)]
+mod tests_continuous_math;
 #[cfg(test)]
 mod tests_conversation;
 #[cfg(test)]

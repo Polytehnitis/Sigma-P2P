@@ -3,10 +3,11 @@
 //!
 //! Every element of working memory has a base-level activation from its history of use:
 //! `ln Σ (now − t + 1)^−d` over the cycles `t` it was set or tested, with decay `d`. An element is
-//! *set* when evidence is given for it and *tested* when the decision's active chain reads it.
-//! With [`SigmaEngine::forgetting`] set, context elements whose activation falls below the
-//! threshold are forgotten at the start of a cycle: their evidence is withdrawn (so the graph
-//! infers them again, or a closed-world predicate reads its default), and
+//! *set* when evidence is given for it (a value, or a set of values for a multi-valued
+//! predicate) and *tested* when the decision's active chain reads it. With
+//! [`SigmaEngine::forgetting`] set, context elements whose activation falls below the threshold
+//! are forgotten at the start of a cycle: their evidence (one value or a set of them) is
+//! withdrawn (so the graph infers them again, or a closed-world predicate reads its default), and
 //! [`CycleOutcome::forgotten`](crate::CycleOutcome) lists them. Nothing is lost for good: the
 //! episodes that held them keep them. Goals, subgoals, actions, knowledge and the predicates in
 //! [`Forgetting::keep`] are never forgotten. Forgetting is off by default.
@@ -37,6 +38,12 @@ impl Default for Forgetting {
 }
 
 impl SigmaEngine {
+    /// Whether variable `v` holds evidence: a value, or a set of values of a multi-valued
+    /// predicate (which keeps its evidence in `multi`, not `evidence`).
+    fn in_working_memory(&self, v: usize) -> bool {
+        self.vars[v].evidence.is_some() || self.multi.contains_key(&v)
+    }
+
     /// Records a use of variable `v` now.
     pub(crate) fn touch(&mut self, v: usize) {
         let uses = self.wm_uses.entry(v).or_default();
@@ -53,7 +60,9 @@ impl SigmaEngine {
     /// working memory or was never used).
     pub fn wm_activation(&self, atom: &str) -> Option<f32> {
         let v = *self.index.get(atom)?;
-        self.vars[v].evidence?;
+        if !self.in_working_memory(v) {
+            return None;
+        }
         let d = self.forgetting.as_ref().map_or(0.5, |f| f.decay);
         self.activation_of_var(v, d)
     }
@@ -72,7 +81,7 @@ impl SigmaEngine {
         let mut out = Vec::new();
         for v in 0..self.vars.len() {
             let n = &self.vars[v];
-            if n.evidence.is_none()
+            if !self.in_working_memory(v)
                 || n.schema.role != PredicateRole::Context
                 || crate::graph_memory::internal(&n.schema.name)
                 || self.is_knowledge(&n.schema.name)
@@ -101,7 +110,7 @@ impl SigmaEngine {
         let mut tested: Vec<usize> = factors
             .iter()
             .flat_map(|&f| self.factors[f].vars.iter().copied())
-            .filter(|&v| self.vars[v].evidence.is_some())
+            .filter(|&v| self.in_working_memory(v))
             .collect();
         tested.sort_unstable();
         tested.dedup();

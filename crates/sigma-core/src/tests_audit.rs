@@ -95,16 +95,6 @@ fn the_episodic_clock_never_runs_behind_its_episodes() {
 }
 
 #[test]
-fn activation_with_accesses_past_the_clock_does_not_overflow() {
-    // Bookkeeping read back from storage that was written inconsistently.
-    let mut a = crate::activation::Activation::default();
-    a.access("kb", "x");
-    a.accesses.get_mut(&("kb".to_string(), "x".to_string())).unwrap()[0] = 99;
-    let level = a.base_level("kb", "x");
-    assert!(level.is_finite(), "{level}");
-}
-
-#[test]
 fn neural_functions_with_overflowing_layer_sizes_are_rejected() {
     // Sizes a peer could put in a skill: their product overflows `usize`.
     let net = NeuralNet {

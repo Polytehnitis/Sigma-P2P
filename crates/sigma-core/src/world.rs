@@ -41,10 +41,17 @@
 //!
 //! The world model is on by default; [`WorldModel::on`] turns it off (for comparison: the
 //! benchmark's `--no-world-model`).
+//!
+//! What it learns is kept: the laws the host declared and the processes seen are persisted
+//! with the memories ([`crate::FactorStore::save_memories`], restored at start) and synced to
+//! the user's paired devices, one register per law (`world/law/…`, a grow-only set) and one per
+//! process (`world/process/…`, newest wins), so a kettle watched on the phone boils on the PC
+//! too. What arrives from elsewhere is checked ([`WorldMemory::is_valid`]) before it is used.
 
 use crate::lifted::split_call;
 use crate::planner::{Fact, State};
 use crate::wordnet::{wordnet, Pos};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{OnceLock, RwLock};
 
@@ -64,6 +71,14 @@ const MAX_OBSERVATIONS: usize = 16;
 const SENSES: usize = 4;
 /// Prefix of a planning-state atom counting the steps a process has run.
 const TIMER: &str = "@t:";
+/// Most laws the host may declare (and that are accepted from paired devices).
+pub const MAX_LAWS: usize = 256;
+/// Most processes kept (and accepted from paired devices).
+pub const MAX_PROCESSES: usize = 1024;
+/// Longest atom a persisted or synced law or process may hold.
+const MAX_ATOM: usize = 256;
+/// Most conditions one observation of a process may hold.
+const MAX_CONDITIONS: usize = 64;
 
 /// The table of things: kind -> (property -> whether it has it).
 fn table() -> &'static HashMap<String, BTreeMap<String, bool>> {
@@ -261,6 +276,14 @@ fn index<'a>(
 pub struct Law {
     pub head: Fact,
     pub body: Vec<Fact>,
+}
+
+impl std::fmt::Display for Law {
+    /// The law as [`Law::parse`] reads it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let body: Vec<&str> = self.body.iter().map(|b| b.0.as_str()).collect();
+        write!(f, "{} :- {}.", self.head.0, body.join(", "))
+    }
 }
 
 impl Law {
@@ -512,13 +535,25 @@ type ProcessObservation = BTreeMap<Fact, u32>;
 
 /// What Sigma has seen of one process: its effect over variables, the times it happened, and
 /// the times it was due and did not.
-#[derive(Clone, Debug, Default)]
-struct ProcessLearning {
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessLearning {
     observations: Vec<ProcessObservation>,
     misses: usize,
 }
 
 impl ProcessLearning {
+    /// Whether this is something [`WorldModel::observe`] could have learned: at most
+    /// [`MAX_OBSERVATIONS`] observations of bounded atoms (see [`WorldMemory::is_valid`]).
+    pub fn is_valid(&self) -> bool {
+        self.observations.len() <= MAX_OBSERVATIONS
+            && self.observations.iter().all(|o| {
+                !o.is_empty()
+                    && o.len() <= MAX_CONDITIONS
+                    && o.keys().all(|f| atom_ok(&f.0))
+                    && o.values().all(|&d| d > 0)
+            })
+    }
+
     fn process(&self, effect: &Fact) -> Option<Process> {
         let first = self.observations.first()?;
         let conditions: Vec<Fact> =
@@ -556,6 +591,31 @@ fn variablize(atom: &str, args: &[&str]) -> String {
     format!("{f}({})", own.join(","))
 }
 
+/// Whether `atom` may be kept in a persisted or synced law or process: a bounded atom
+/// `f(a,…)` that is not bookkeeping.
+fn atom_ok(atom: &str) -> bool {
+    !atom.is_empty() && atom.len() <= MAX_ATOM && !internal(atom) && split_call(atom).is_some()
+}
+
+/// What a world model has learned, as it is persisted: the laws the host declared (as text,
+/// read again with [`Law::parse`]) and what was seen of each process, by its effect.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorldMemory {
+    pub laws: Vec<String>,
+    pub processes: BTreeMap<Fact, ProcessLearning>,
+}
+
+impl WorldMemory {
+    /// Whether a world memory read from disk or received from a paired device is well formed:
+    /// bounded, every law readable, every process one that watching could have learned.
+    pub fn is_valid(&self) -> bool {
+        self.laws.len() <= MAX_LAWS
+            && self.laws.iter().all(|l| l.len() <= 4 * MAX_ATOM && Law::parse(l).is_some())
+            && self.processes.len() <= MAX_PROCESSES
+            && self.processes.iter().all(|(e, l)| atom_ok(&e.0) && l.is_valid())
+    }
+}
+
 /// The world model of one engine: what it knows and what it has learned (see the module docs).
 #[derive(Debug)]
 pub struct WorldModel {
@@ -563,6 +623,8 @@ pub struct WorldModel {
     pub on: bool,
     /// The laws: Sigma's own, then the host's.
     laws: Vec<Law>,
+    /// How many of `laws` are Sigma's own (the rest the host declared).
+    builtin: usize,
     /// What has been seen of each process, by its effect over variables.
     processes: BTreeMap<Fact, ProcessLearning>,
     /// The latest states, oldest first, to tell how long facts have held.
@@ -573,9 +635,11 @@ pub struct WorldModel {
 
 impl Default for WorldModel {
     fn default() -> Self {
+        let laws = parse_laws(LAWS_SOURCE);
         WorldModel {
             on: true,
-            laws: parse_laws(LAWS_SOURCE),
+            builtin: laws.len(),
+            laws,
             processes: BTreeMap::new(),
             history: VecDeque::new(),
             known: RwLock::new(HashMap::new()),
@@ -584,13 +648,60 @@ impl Default for WorldModel {
 }
 
 impl WorldModel {
-    /// Adds a law (see [`Law::parse`] for the form). Err when it cannot be read.
+    /// Adds a law (see [`Law::parse`] for the form). Err when it cannot be read, or when the
+    /// host already declared [`MAX_LAWS`].
     pub fn declare_law(&mut self, law: &str) -> Result<(), &'static str> {
         let law = Law::parse(law).ok_or("a law is `head(?x) :- body(?x), …`")?;
         if !self.laws.contains(&law) {
+            if self.laws.len() - self.builtin >= MAX_LAWS {
+                return Err("too many laws");
+            }
             self.laws.push(law);
         }
         Ok(())
+    }
+
+    /// The laws the host declared (Sigma's own are not kept: they come with Sigma).
+    pub fn declared_laws(&self) -> &[Law] {
+        &self.laws[self.builtin..]
+    }
+
+    /// What this world model has learned, to persist and sync (see [`WorldMemory`]).
+    pub fn memory(&self) -> WorldMemory {
+        WorldMemory {
+            laws: self.declared_laws().iter().map(Law::to_string).collect(),
+            processes: self.processes.clone(),
+        }
+    }
+
+    /// Takes in a persisted or synced [`WorldMemory`]: its laws are declared and its processes
+    /// replace what was seen of the same effects here. An invalid memory is refused whole.
+    /// Returns whether it was taken.
+    pub fn restore(&mut self, memory: &WorldMemory) -> bool {
+        if !memory.is_valid() {
+            return false;
+        }
+        for law in &memory.laws {
+            let _ = self.declare_law(law);
+        }
+        for (effect, learning) in &memory.processes {
+            self.adopt_process(effect.clone(), learning.clone());
+        }
+        true
+    }
+
+    /// Takes what a paired device has seen of the process giving `effect` (the newest write
+    /// wins, as for every synced register). Returns whether it was kept: it must be valid, and
+    /// a new effect is kept only below [`MAX_PROCESSES`].
+    pub fn adopt_process(&mut self, effect: Fact, learning: ProcessLearning) -> bool {
+        if !atom_ok(&effect.0)
+            || !learning.is_valid()
+            || (!self.processes.contains_key(&effect) && self.processes.len() >= MAX_PROCESSES)
+        {
+            return false;
+        }
+        self.processes.insert(effect, learning);
+        true
     }
 
     pub fn laws(&self) -> &[Law] {
@@ -724,6 +835,9 @@ impl WorldModel {
             }
             not_done.insert(atom.clone());
             let effect = (variablize(atom, &args), after.get(atom).copied().unwrap_or(0));
+            if !self.processes.contains_key(&effect) && self.processes.len() >= MAX_PROCESSES {
+                continue;
+            }
             let l = self.processes.entry(effect).or_default();
             if l.observations.len() >= MAX_OBSERVATIONS {
                 l.observations.remove(0);

@@ -63,6 +63,8 @@ impl Activation {
     /// Base-level activation of `node` in `kb`.
     pub fn base_level(&self, kb: &str, node: &str) -> f32 {
         let Some(times) = self.accesses.get(&(kb.to_string(), node.to_string())) else { return UNUSED };
+        // An access stamped after the clock (activation restored from a damaged store) counts
+        // as one made now, rather than underflowing the age.
         let sum: f32 = times.iter().map(|&t| ((self.clock.saturating_sub(t) + 1) as f32).powf(-BASE_DECAY)).sum();
         if sum > 0.0 {
             sum.ln()

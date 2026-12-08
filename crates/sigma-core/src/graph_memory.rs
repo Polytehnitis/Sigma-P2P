@@ -566,9 +566,14 @@ impl SigmaEngine {
         let rewarded = self.internal_var(REWARDED, 2)?;
         let clock = window.last().map_or(0, |e| e.time);
         let mut b = Builder::new(EPISODIC_SKILL);
-        // Recency prior; empty slots get no mass.
+        // Recency prior; empty slots get no mass. A kept episode keeps some, however old (a
+        // merge can bring in one more than ~10,400 cycles older, where `exp` reaches 0 in f32).
         let prior: Vec<f32> = (0..EPISODE_SLOTS)
-            .map(|i| window.get(i).map_or(0.0, |e| (-RECENCY * clock.saturating_sub(e.time) as f32).exp()))
+            .map(|i| {
+                window
+                    .get(i)
+                    .map_or(0.0, |e| (-RECENCY * clock.saturating_sub(e.time) as f32).exp().max(f32::MIN_POSITIVE))
+            })
             .collect();
         b.add(vec![ep], vec![PatternKind::Condact], &[EPISODE_SLOTS], prior, None);
         // `@Rewarded`: was the episode's decision rewarded?

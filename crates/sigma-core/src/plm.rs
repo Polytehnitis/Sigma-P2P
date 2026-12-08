@@ -74,13 +74,16 @@ impl Plm {
         &self.coef[r * n..(r + 1) * n]
     }
 
-    /// The slice of dimension `d` that contains `x`, if any.
+    /// The slice of dimension `d` that contains `x`, if any. Slices are half-open `[b_i, b_i+1)`
+    /// except the last, which also holds the domain's upper end: a continuous variable's range
+    /// is closed, and there the function takes its last piece's limit from below (a reading at
+    /// the top of the range is not outside it).
     pub fn slice_of(&self, d: usize, x: f64) -> Option<usize> {
         let b = &self.bounds[d];
-        if !(x >= b[0] && x < b[b.len() - 1]) {
+        if !(x >= b[0] && x <= b[b.len() - 1]) {
             return None;
         }
-        Some(b.partition_point(|&e| e <= x) - 1)
+        Some((b.partition_point(|&e| e <= x) - 1).min(b.len() - 2))
     }
 
     /// The function's value at `x` (0 outside its domain).
@@ -177,13 +180,16 @@ impl Plm {
     /// so the slice gives two candidate linear functions of the remaining dimensions; where
     /// `c_d·β < 0` it may peak inside the slice, at a point that moves with `y`.
     ///
+    /// When no dimension remains (a one-dimensional function) the result is the exact maximum:
+    /// every slice's ends and its clipped interior stationary point.
+    ///
     /// When one dimension remains (every message, and every two-slot factor):
     /// * a region whose slices all peak at their ends gets the exact upper envelope of its
-    ///   candidates: it is split where candidates cross, and each part keeps the candidate that
-    ///   is largest there;
+    ///   candidates: one piece per stretch where a candidate is the largest;
     /// * a region with an interior peak gets the exact maximum (ends and clipped interior
-    ///   stationary point of every slice) evaluated at knots placed by bisection until the
-    ///   chord between knots is within [`MAX_PRODUCT_TOLERANCE`] (relative) of it. The maximum
+    ///   stationary point of every slice) evaluated at knots placed by bisection, the worst
+    ///   chord first, until every chord is within [`MAX_PRODUCT_TOLERANCE`] (relative) of it or
+    ///   the result has [`MAX_PRODUCT_PIECES`] pieces (or one per region, if more). The maximum
     ///   of quadratics over `x` is convex in `y`, so the chords lie on or just above it.
     ///
     /// With two or more dimensions left the maximum is a convex function of them. Each cell
@@ -193,302 +199,18 @@ impl Plm {
     /// result never exceeds the true maximum; it is exact in cells that match, which includes
     /// every kink that follows an axis. A kink across the axes cannot be held by axis-aligned
     /// cells, so near one the result is off by about the slopes' difference times a cell's size.
-    pub fn mul_max_out(&self, d: usize, m: &Plm) -> Plm {
-        if self.dims() == 2 {
-            if let Some(out) = self.mul_max_out_quadratic(d, m) {
-                return out;
-            }
-        }
-        let p = self.refine(d, &merge_bounds(&self.bounds[d], &m.bounds[0]));
-        if p.dims() >= 3 {
-            return p.mul_max_out_nd(d, m);
-        }
-        let n = p.dims();
-        let shape = p.shape();
-        let mut bounds = p.bounds.clone();
-        bounds.remove(d);
-        let base = Plm::constant(bounds.clone(), 0.0);
-        // Candidate linear functions (`[c0, c1, …]` over the remaining dimensions) per region.
-        let mut candidates: Vec<Vec<Vec<f64>>> = vec![Vec::new(); base.regions()];
-        for_each_index(&base.shape(), |r_out, idx| {
-            let mut full = idx.to_vec();
-            full.insert(d, 0);
-            for k in 0..shape[d] {
-                full[d] = k;
-                let c = p.region(flat(&full, &shape));
-                let (a, b) = (p.bounds[d][k], p.bounds[d][k + 1]);
-                for x in [a, b - (b - a) * 1e-9] {
-                    let mx = m.eval(&[x]);
-                    let mut lin: Vec<f64> = Vec::with_capacity(n);
-                    lin.push((c[0] + c[d + 1] * x) * mx);
-                    lin.extend(c[1..].iter().enumerate().filter(|&(i, _)| i != d).map(|(_, &ci)| ci * mx));
-                    candidates[r_out].push(lin);
-                }
-            }
-        });
-        let value = |lin: &[f64], at: &[f64]| lin[0] + lin[1..].iter().zip(at).map(|(a, b)| a * b).sum::<f64>();
-        let best_at = |cands: &[Vec<f64>], at: &[f64]| -> Option<Vec<f64>> {
-            cands.iter().max_by(|a, b| value(a, at).total_cmp(&value(b, at))).cloned()
-        };
-        if bounds.len() == 1 {
-            // One dimension left: split each region where two candidates cross.
-            let old = &bounds[0];
-            let mut cuts: Vec<f64> = old.clone();
-            for (r, cands) in candidates.iter().enumerate() {
-                let (lo, hi) = (old[r], old[r + 1]);
-                for (i, a) in cands.iter().enumerate() {
-                    for b in &cands[i + 1..] {
-                        let slope = a[1] - b[1];
-                        if slope.abs() > 1e-12 {
-                            let y = (b[0] - a[0]) / slope;
-                            if y > lo + 1e-12 && y < hi - 1e-12 {
-                                cuts.push(y);
-                            }
-                        }
-                    }
-                }
-            }
-            cuts.sort_by(f64::total_cmp);
-            cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
-            let mut out = Plm::constant(vec![cuts.clone()], 0.0);
-            for k in 0..cuts.len() - 1 {
-                let mid = (cuts[k] + cuts[k + 1]) / 2.0;
-                let r = old.partition_point(|&b| b <= mid).saturating_sub(1).min(candidates.len() - 1);
-                if let Some(lin) = best_at(&candidates[r], &[mid]) {
-                    out.coef[k * n..(k + 1) * n].copy_from_slice(&lin);
-                }
-            }
-            return out;
-        }
-        // No dimension left: the largest candidate value.
-        let mut out = base;
-        if let Some(lin) = candidates.first().and_then(|c| best_at(c, &[])) {
-            out.coef[..n].copy_from_slice(&lin);
-        }
-        out
-    }
-
-    /// [`Plm::mul_max_out`] with two or more dimensions `y` left, on a function already cut
-    /// along `d` wherever the message changes.
     ///
-    /// For fixed `x` the product is linear in `y`, so `f(y) = max_x` of it is convex. In each
-    /// cell the result is the plane tangent to `f` at the cell's centre (the product at the
-    /// maximizing `x` there). A tangent plane never exceeds `f`, and `f` minus it is convex, so
-    /// its largest gap is at a corner: a cell whose corners all match within
-    /// [`MAX_PRODUCT_TOLERANCE`] (relative to the largest value) is within that tolerance
-    /// everywhere. Cells that miss are cut in half along the dimension with the largest gap,
-    /// for up to [`MAX_REFINE_ROUNDS`] rounds and [`MAX_REFINED_REGIONS`] cells. Where every
-    /// peak lies at a slice end `f` is a maximum of planes, and a matching cell is exact.
-    /// Beyond [`MAX_CORNER_DIMS`] dimensions left, cells are not checked or cut.
-    fn mul_max_out_nd(&self, d: usize, m: &Plm) -> Plm {
-        let n = self.dims();
-        let shape = self.shape();
-        let others: Vec<usize> = (0..n).filter(|&i| i != d).collect();
-        let orig: Vec<Vec<f64>> = others.iter().map(|&i| self.bounds[i].clone()).collect();
-        // Per slice of x: (a, b, α, β), the message being α + β·x there.
-        let slices: Vec<(f64, f64, f64, f64)> = (0..shape[d])
-            .map(|k| {
-                let (a, b) = (self.bounds[d][k], self.bounds[d][k + 1]);
-                let (xa, xb) = (a + (b - a) * 0.25, a + (b - a) * 0.75);
-                let (ma, mb) = (m.eval(&[xa]), m.eval(&[xb]));
-                let beta = (mb - ma) / (xb - xa);
-                (a, b, ma - beta * xa, beta)
-            })
-            .collect();
-        let coef_at = |idx: &[usize], k: usize| {
-            let mut full = idx.to_vec();
-            full.insert(d, k);
-            self.region(flat(&full, &shape))
-        };
-        // The exact maximum over x at y in the region `idx` of y, and where it is.
-        let best = |idx: &[usize], y: &[f64]| -> (f64, usize, f64) {
-            let mut top = (f64::NEG_INFINITY, 0, 0.0);
-            for (k, &(a, b, alpha, beta)) in slices.iter().enumerate() {
-                let c = coef_at(idx, k);
-                let cx = c[d + 1];
-                let base = c[0] + others.iter().zip(y).map(|(&i, &yi)| c[i + 1] * yi).sum::<f64>();
-                let g = |x: f64| (base + cx * x) * (alpha + beta * x);
-                let b_in = b - (b - a) * 1e-9;
-                let curvature = cx * beta;
-                let peak = if curvature < -1e-12 {
-                    (-(cx * alpha + beta * base) / (2.0 * curvature)).clamp(a, b_in)
-                } else {
-                    a
-                };
-                for x in [a, b_in, peak] {
-                    let v = g(x);
-                    if v > top.0 {
-                        top = (v, k, x);
-                    }
-                }
-            }
-            top
-        };
-        // The plane tangent to the maximum at y0: the product at the maximizing x.
-        let tangent = |idx: &[usize], y0: &[f64]| -> Vec<f64> {
-            let (_, k, x) = best(idx, y0);
-            let (_, _, alpha, beta) = slices[k];
-            let c = coef_at(idx, k);
-            let mx = alpha + beta * x;
-            let mut lin = Vec::with_capacity(n);
-            lin.push((c[0] + c[d + 1] * x) * mx);
-            lin.extend(others.iter().map(|&i| c[i + 1] * mx));
-            lin
-        };
-        let value = |lin: &[f64], y: &[f64]| lin[0] + lin[1..].iter().zip(y).map(|(a, b)| a * b).sum::<f64>();
-        let rest = others.len();
-        let mut cuts = orig.clone();
-        for round in 0..=MAX_REFINE_ROUNDS {
-            let mut out = Plm::constant(cuts.clone(), 0.0);
-            let check = rest <= MAX_CORNER_DIMS && round < MAX_REFINE_ROUNDS;
-            let mut scale = 0.0f64;
-            // Cells that miss: (gap, dimension to cut, where).
-            let mut misses: Vec<(f64, usize, f64)> = Vec::new();
-            for_each_index(&out.shape(), |r, cell| {
-                let lo: Vec<f64> = cell.iter().enumerate().map(|(j, &k)| cuts[j][k]).collect();
-                let hi: Vec<f64> = cell.iter().enumerate().map(|(j, &k)| cuts[j][k + 1]).collect();
-                let centre: Vec<f64> = lo.iter().zip(&hi).map(|(a, b)| 0.5 * (a + b)).collect();
-                let idx: Vec<usize> = centre
-                    .iter()
-                    .enumerate()
-                    .map(|(j, &y)| orig[j].partition_point(|&e| e <= y).saturating_sub(1).min(orig[j].len() - 2))
-                    .collect();
-                let lin = tangent(&idx, &centre);
-                out.coef[r * n..(r + 1) * n].copy_from_slice(&lin);
-                if !check {
-                    return;
-                }
-                let mut gap = 0.0f64;
-                for corner in 0..1usize << rest {
-                    let y: Vec<f64> = (0..rest).map(|j| if corner >> j & 1 == 1 { hi[j] } else { lo[j] }).collect();
-                    let f = best(&idx, &y).0;
-                    scale = scale.max(f.abs());
-                    gap = gap.max(f - value(&lin, &y));
-                }
-                if gap <= 0.0 {
-                    return;
-                }
-                // Cut where the gap along an axis is largest (widest cell side on a tie).
-                let (mut dim, mut along) = (0, f64::NEG_INFINITY);
-                for j in 0..rest {
-                    let mut y = centre.clone();
-                    let mut g = 0.0f64;
-                    for end in [lo[j], hi[j]] {
-                        y[j] = end;
-                        g = g.max(best(&idx, &y).0 - value(&lin, &y));
-                    }
-                    let span = orig[j][orig[j].len() - 1] - orig[j][0];
-                    let key = g + 1e-15 * (hi[j] - lo[j]) / span.max(EPS);
-                    if key > along {
-                        (dim, along) = (j, key);
-                    }
-                }
-                misses.push((gap, dim, centre[dim]));
-            });
-            let tolerance = MAX_PRODUCT_TOLERANCE * scale.max(1e-300);
-            misses.retain(|q| q.0 > tolerance);
-            if misses.is_empty() || !check {
-                return out;
-            }
-            // Add the worst cells' cuts first while the grid stays within the budget.
-            misses.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let mut added = false;
-            for (_, j, at) in misses {
-                if cuts[j].iter().any(|&e| (e - at).abs() < 1e-12) {
-                    continue;
-                }
-                let size: usize = cuts.iter().enumerate().map(|(i, c)| c.len() - 1 + usize::from(i == j)).product();
-                if size > MAX_REFINED_REGIONS {
-                    continue;
-                }
-                let at_pos = cuts[j].partition_point(|&e| e < at);
-                cuts[j].insert(at_pos, at);
-                added = true;
-            }
-            if !added {
-                return out;
-            }
+    /// The function is never copied onto the slices of `d` and of `m` together: memory grows
+    /// with their number plus the result's size, not with their product with the other
+    /// dimensions' slices (which could pass [`MAX_REGIONS`] many times over).
+    pub fn mul_max_out(&self, d: usize, m: &Plm) -> Plm {
+        assert_eq!(m.dims(), 1, "messages are one-dimensional");
+        let view = Aligned::new(self, d, m);
+        match self.dims() {
+            1 => view.max_all(),
+            2 => view.max_quadratic().unwrap_or_else(|| view.max_envelope()),
+            _ => view.max_nd(),
         }
-        unreachable!("the last round returns")
-    }
-
-    /// [`Plm::mul_max_out`] for two dimensions when some slice's product with the message peaks
-    /// inside the slice. `None` when none can (the end-point envelope is then exact).
-    fn mul_max_out_quadratic(&self, d: usize, m: &Plm) -> Option<Plm> {
-        let p = self.refine(d, &merge_bounds(&self.bounds[d], &m.bounds[0]));
-        let y_dim = 1 - d;
-        let shape = p.shape();
-        // Per slice of x: (a, b, α, β), the message being α + β·x there.
-        let slices: Vec<(f64, f64, f64, f64)> = (0..shape[d])
-            .map(|k| {
-                let (a, b) = (p.bounds[d][k], p.bounds[d][k + 1]);
-                let (xa, xb) = (a + (b - a) * 0.25, a + (b - a) * 0.75);
-                let (ma, mb) = (m.eval(&[xa]), m.eval(&[xb]));
-                let beta = (mb - ma) / (xb - xa);
-                (a, b, ma - beta * xa, beta)
-            })
-            .collect();
-        // The piece of region (x slice k, y slice r): (c0, c_x, c_y) in absolute coordinates.
-        let piece = |k: usize, r: usize| {
-            let idx = if d == 0 { [k, r] } else { [r, k] };
-            let c = p.region(flat(&idx, &shape));
-            (c[0], c[d + 1], c[y_dim + 1])
-        };
-        let interior = (0..shape[d]).any(|k| {
-            (0..shape[y_dim]).any(|r| {
-                let (_, cx, _) = piece(k, r);
-                cx * slices[k].3 < -1e-12
-            })
-        });
-        if !interior {
-            return None;
-        }
-        // The exact maximum over x at y, in y slice r.
-        let best = |r: usize, y: f64| -> f64 {
-            let mut top = f64::NEG_INFINITY;
-            for (k, &(a, b, alpha, beta)) in slices.iter().enumerate() {
-                let (c0, cx, cy) = piece(k, r);
-                let base = c0 + cy * y;
-                let g = |x: f64| (base + cx * x) * (alpha + beta * x);
-                let b_in = b - (b - a) * 1e-9;
-                top = top.max(g(a)).max(g(b_in));
-                let curvature = cx * beta;
-                if curvature < -1e-12 {
-                    let x = (-(cx * alpha + beta * base) / (2.0 * curvature)).clamp(a, b_in);
-                    top = top.max(g(x));
-                }
-            }
-            top
-        };
-        let ys = &p.bounds[y_dim];
-        // Linear pieces `(start, c0, c1)` of the result, region by region.
-        let mut pieces: Vec<(f64, f64, f64)> = Vec::new();
-        for r in 0..ys.len() - 1 {
-            let (lo, hi) = (ys[r], ys[r + 1] - (ys[r + 1] - ys[r]) * 1e-9);
-            let mut stack = vec![(lo, best(r, lo), hi, best(r, hi), 0usize)];
-            while let Some((a, fa, b, fb, depth)) = stack.pop() {
-                let mid = 0.5 * (a + b);
-                let fm = best(r, mid);
-                let chord = 0.5 * (fa + fb);
-                let scale = fa.abs().max(fb.abs()).max(fm.abs()).max(1e-300);
-                if depth >= MAX_BISECTIONS || (chord - fm).abs() <= MAX_PRODUCT_TOLERANCE * scale {
-                    let slope = (fb - fa) / (b - a);
-                    pieces.push((a, fa - slope * a, slope));
-                    continue;
-                }
-                // Right half first on the stack, so pieces come out in order.
-                stack.push((mid, fm, b, fb, depth + 1));
-                stack.push((a, fa, mid, fm, depth + 1));
-            }
-        }
-        let mut cuts: Vec<f64> = pieces.iter().map(|q| q.0).collect();
-        cuts.push(ys[ys.len() - 1]);
-        let mut out = Plm::constant(vec![cuts], 0.0);
-        for (k, &(_, c0, c1)) in pieces.iter().enumerate() {
-            out.coef[k * 2] = c0;
-            out.coef[k * 2 + 1] = c1;
-        }
-        Some(out)
     }
 
     /// The same function over the slices `bounds` of dimension `d`, each inside one old slice
@@ -589,7 +311,8 @@ impl Plm {
         Plm::linear_pieces(out_b, &pieces).nonnegative().simplified().capped()
     }
 
-    /// Replaces any region that dips below zero by its (non-negative) mean.
+    /// Makes every slice that dips below zero non-negative, keeping its mass (see
+    /// [`nonnegative_line`]).
     fn nonnegative(mut self) -> Plm {
         if self.dims() != 1 {
             return self;
@@ -598,8 +321,10 @@ impl Plm {
             let (a, b) = (self.bounds[0][k], self.bounds[0][k + 1]);
             let (c0, c1) = (self.coef[2 * k], self.coef[2 * k + 1]);
             if (c0 + c1 * a).min(c0 + c1 * b) < 0.0 {
-                self.coef[2 * k] = (c0 + c1 * (a + b) / 2.0).max(0.0);
-                self.coef[2 * k + 1] = 0.0;
+                let mid = (a + b) / 2.0;
+                let (mean, slope) = nonnegative_line(c0 + c1 * mid, c1, b - a);
+                self.coef[2 * k] = mean - slope * mid;
+                self.coef[2 * k + 1] = slope;
             }
         }
         self
@@ -607,8 +332,13 @@ impl Plm {
 
     /// Merges adjacent slices whose regions hold the same linear function, in every dimension:
     /// slices remain only where the function changes.
+    ///
+    /// "The same" is relative, to each coefficient and to the function's largest (below a
+    /// 1e-12 share of that, coefficients are noise): scaling a function scales nothing else, so
+    /// a product of messages whose values are all small keeps its shape.
     pub fn simplified(mut self) -> Plm {
         let n = self.dims();
+        let floor = 1e-12 * self.coef.iter().fold(0.0f64, |m, c| m.max(c.abs()));
         for d in 0..n {
             let shape = self.shape();
             // Flat positions of slice 0 along d; slice k adds k·stride.
@@ -617,7 +347,7 @@ impl Plm {
             let same = |a: usize, b: usize| {
                 starts.iter().all(|&r0| {
                     let (x, y) = (self.region(r0 + a * stride), self.region(r0 + b * stride));
-                    x.iter().zip(y).all(|(x, y)| (x - y).abs() <= 1e-9 * (1.0 + x.abs().max(y.abs())))
+                    x.iter().zip(y).all(|(x, y)| (x - y).abs() <= 1e-9 * x.abs().max(y.abs()) + floor)
                 })
             };
             let mut keep = vec![true; shape[d] + 1];
@@ -651,7 +381,10 @@ impl Plm {
     }
 
     /// Keeps a one-dimensional message within [`MAX_SLICES`] by merging the narrowest
-    /// neighbouring slices (each merge keeps the pair's integral and first moment).
+    /// neighbouring slices. Each merge keeps the pair's integral, and its first moment as far
+    /// as a non-negative line can: the line with both moments goes negative at one end when the
+    /// pair's centre of mass lies outside its middle third, and is then tilted back until it
+    /// touches zero there (see [`nonnegative_line`]).
     fn capped(mut self) -> Plm {
         while self.dims() == 1 && self.slices(0) > MAX_SLICES {
             let b = &self.bounds[0];
@@ -660,14 +393,74 @@ impl Plm {
                 .expect("more than one slice");
             let (a, c) = (b[k], b[k + 2]);
             let (m0, m1) = self.moments(a, c);
-            // The linear function on [a, c) with these two moments.
+            // The linear function on [a, c) with these two moments, kept non-negative.
             let (w, mid) = (c - a, (a + c) / 2.0);
-            let slope = 12.0 * (m1 - mid * m0) / w.powi(3);
-            let mean = m0 / w;
+            let (mean, slope) = nonnegative_line(m0 / w, 12.0 * (m1 - mid * m0) / w.powi(3), w);
             self.bounds[0].remove(k + 1);
             self.coef.splice(2 * k..2 * k + 4, [mean - slope * mid, slope]);
         }
         self
+    }
+
+    /// `(1 - t)·self + t·other`, of two one-dimensional functions (exact: both are linear on
+    /// every slice of the two together).
+    pub fn mix_1d(&self, other: &Plm, t: f64) -> Plm {
+        let bounds = merge_bounds(&self.bounds[0], &other.bounds[0]);
+        let pieces: Vec<(f64, f64)> = bounds
+            .windows(2)
+            .map(|w| {
+                let mid = (w[0] + w[1]) / 2.0;
+                let piece = |p: &Plm| p.slice_of(0, mid).map_or((0.0, 0.0), |k| (p.coef[2 * k], p.coef[2 * k + 1]));
+                let (a, b) = (piece(self), piece(other));
+                ((1.0 - t) * a.0 + t * b.0, (1.0 - t) * a.1 + t * b.1)
+            })
+            .collect();
+        Plm::linear_pieces(bounds, &pieces).simplified()
+    }
+
+    /// Draws a point from a one-dimensional density: a slice by its mass, then the point inside
+    /// it by inverting the slice's (quadratic) distribution function exactly. `None` when the
+    /// density has no mass.
+    pub fn sample_1d(&self, rng: &mut impl rand::Rng) -> Option<f64> {
+        let b = &self.bounds[0];
+        let masses = self.masses(b);
+        let total: f64 = masses.iter().sum();
+        if !(total > 0.0 && total.is_finite()) {
+            return None;
+        }
+        let mut u = rng.gen::<f64>() * total;
+        let k = masses.iter().position(|&m| {
+            u -= m;
+            u < 0.0
+        });
+        let k = k.unwrap_or_else(|| masses.iter().rposition(|&m| m > 0.0).expect("some slice has mass"));
+        let (a, w) = (b[k], b[k + 1] - b[k]);
+        // Density p0 + c1·s at s = x - a; its integral from 0 to s is p0·s + c1·s²/2 = t.
+        let (c0, c1) = (self.coef[2 * k], self.coef[2 * k + 1]);
+        let p0 = (c0 + c1 * a).max(0.0);
+        let t = rng.gen::<f64>() * masses[k];
+        let root = (p0 * p0 + 2.0 * c1 * t).max(0.0).sqrt();
+        let s = if p0 + root > 0.0 { 2.0 * t / (p0 + root) } else { 0.0 };
+        Some(a + s.clamp(0.0, w * (1.0 - 1e-12)))
+    }
+
+    /// The largest value of a one-dimensional function on each of the given slices (a linear
+    /// piece is largest at an end; the supremum is taken at a slice's open end).
+    pub fn maxima(&self, bounds: &[f64]) -> Vec<f64> {
+        let cuts = merge_bounds(&self.bounds[0], bounds);
+        let mut out = vec![0.0f64; bounds.len() - 1];
+        for w in cuts.windows(2) {
+            let mid = (w[0] + w[1]) / 2.0;
+            let (Some(k), Some(r)) = (
+                self.slice_of(0, mid),
+                (mid >= bounds[0] && mid < bounds[bounds.len() - 1]).then(|| bounds.partition_point(|&e| e <= mid) - 1),
+            ) else {
+                continue;
+            };
+            let (c0, c1) = (self.coef[2 * k], self.coef[2 * k + 1]);
+            out[r] = out[r].max((c0 + c1 * w[0]).max(c0 + c1 * w[1]));
+        }
+        out
     }
 
     /// Mass on each of the given one-dimensional slices.
@@ -761,8 +554,364 @@ impl Plm {
     }
 }
 
+/// The non-negative line on a slice of width `w` nearest to the line with mean value `mean`
+/// and slope `slope`, as `(mean, slope)`: the mass `mean·w` is kept (when it is not negative),
+/// and the slope is limited to `|slope| ≤ 2·mean/w`, where the line touches zero at one end.
+/// The first moment about the slice's centre is `slope·w³/12`, so among the non-negative lines
+/// with this mass this one has the nearest first moment.
+fn nonnegative_line(mean: f64, slope: f64, w: f64) -> (f64, f64) {
+    let mean = if mean.is_finite() { mean.max(0.0) } else { 0.0 };
+    let limit = 2.0 * mean / w;
+    (mean, if slope.is_finite() { slope.clamp(-limit, limit) } else { 0.0 })
+}
+
+/// A function `f` and a one-dimensional message `m` along dimension `d` of `f`, seen on the
+/// slices of `d` and of `m` together without copying `f` onto them (see
+/// [`Plm::mul_max_out`]). On each of those slices `m` is one line and `f` is one piece per
+/// region of the other dimensions.
+struct Aligned<'a> {
+    f: &'a Plm,
+    d: usize,
+    /// Per slice of `x_d` (the slices of `d` and of `m` together): `(a, b, α, β, k)`, the
+    /// message being `α + β·x` there and `k` the slice of `f` holding it (`None` outside `f`'s
+    /// domain, where `f` is zero).
+    slices: Vec<(f64, f64, f64, f64, Option<usize>)>,
+    /// The dimensions other than `d`, in order.
+    others: Vec<usize>,
+    shape: Vec<usize>,
+    zero: Vec<f64>,
+}
+
+impl<'a> Aligned<'a> {
+    fn new(f: &'a Plm, d: usize, m: &Plm) -> Self {
+        let slices = merge_bounds(&f.bounds[d], &m.bounds[0])
+            .windows(2)
+            .map(|w| {
+                let (a, b) = (w[0], w[1]);
+                let (xa, xb) = (a + (b - a) * 0.25, a + (b - a) * 0.75);
+                let (ma, mb) = (m.eval(&[xa]), m.eval(&[xb]));
+                let beta = (mb - ma) / (xb - xa);
+                (a, b, ma - beta * xa, beta, f.slice_of(d, (a + b) / 2.0))
+            })
+            .collect();
+        let others = (0..f.dims()).filter(|&i| i != d).collect();
+        Aligned { f, d, slices, others, shape: f.shape(), zero: vec![0.0; f.dims() + 1] }
+    }
+
+    /// `f`'s coefficients `[c0, c1, …]` on the region at slices `idx` of the other dimensions
+    /// (in order) and slice `k` of `x_d`.
+    fn region(&self, idx: &[usize], k: usize) -> &[f64] {
+        let Some(src) = self.slices[k].4 else { return &self.zero };
+        let mut r = 0;
+        let mut rest = idx.iter();
+        for (i, &size) in self.shape.iter().enumerate() {
+            let at = if i == self.d { src } else { *rest.next().expect("one index per other dimension") };
+            r = r * size + at;
+        }
+        self.f.region(r)
+    }
+
+    /// The largest value of `(base + c_x·x)(α + β·x)` over slice `k` of `x_d`, and where: at an
+    /// end, or where it peaks inside (it is quadratic in `x` with curvature `c_x·β`).
+    fn slice_max(&self, k: usize, base: f64, cx: f64) -> (f64, f64) {
+        let (a, b, alpha, beta, _) = self.slices[k];
+        let g = |x: f64| (base + cx * x) * (alpha + beta * x);
+        let b_in = b - (b - a) * 1e-9;
+        let mut top = (g(a), a);
+        let mut consider = |x: f64| {
+            let v = g(x);
+            if v > top.0 {
+                top = (v, x);
+            }
+        };
+        consider(b_in);
+        let curvature = cx * beta;
+        if curvature < 0.0 {
+            consider((-(cx * alpha + beta * base) / (2.0 * curvature)).clamp(a, b_in));
+        }
+        top
+    }
+
+    /// The maximum over `x_d` of a one-dimensional function times the message: exact.
+    fn max_all(&self) -> Plm {
+        let top = (0..self.slices.len())
+            .map(|k| {
+                let c = self.region(&[], k);
+                self.slice_max(k, c[0], c[self.d + 1]).0
+            })
+            .fold(f64::NEG_INFINITY, f64::max);
+        Plm::constant(vec![], top)
+    }
+
+    /// One dimension `y` left, no slice peaking inside: the exact upper envelope of the slices'
+    /// end candidates, region by region of `y`.
+    fn max_envelope(&self) -> Plm {
+        let (d, y) = (self.d, self.others[0]);
+        let ys = &self.f.bounds[y];
+        let mut pieces: Vec<(f64, f64, f64)> = Vec::new();
+        let mut lines: Vec<(f64, f64)> = Vec::with_capacity(2 * self.slices.len());
+        for r in 0..ys.len() - 1 {
+            lines.clear();
+            for (k, &(a, b, alpha, beta, _)) in self.slices.iter().enumerate() {
+                let c = self.region(&[r], k);
+                for x in [a, b - (b - a) * 1e-9] {
+                    let mx = alpha + beta * x;
+                    lines.push(((c[0] + c[d + 1] * x) * mx, c[y + 1] * mx));
+                }
+            }
+            pieces.extend(upper_envelope(&lines, ys[r], ys[r + 1]));
+        }
+        pieces_to_plm(&pieces, ys[ys.len() - 1])
+    }
+
+    /// One dimension `y` left: the exact maximum laid out at knots, or `None` when no slice can
+    /// peak inside (the end-point envelope is then exact).
+    fn max_quadratic(&self) -> Option<Plm> {
+        let (d, y) = (self.d, self.others[0]);
+        let ys = &self.f.bounds[y];
+        let regions = ys.len() - 1;
+        let interior = self.slices.iter().enumerate().any(|(k, s)| {
+            s.3 != 0.0 && s.4.is_some() && (0..regions).any(|r| self.region(&[r], k)[d + 1] * s.3 < -1e-12)
+        });
+        if !interior {
+            return None;
+        }
+        // The exact maximum over x at y, in y region r.
+        let best = |r: usize, at: f64| -> f64 {
+            (0..self.slices.len())
+                .map(|k| {
+                    let c = self.region(&[r], k);
+                    self.slice_max(k, c[0] + c[y + 1] * at, c[d + 1]).0
+                })
+                .fold(f64::NEG_INFINITY, f64::max)
+        };
+        // A stretch [a, b) of region r with the maximum at both ends and at its middle.
+        #[derive(Clone, Copy)]
+        struct Span {
+            r: usize,
+            a: f64,
+            fa: f64,
+            b: f64,
+            fb: f64,
+            fm: f64,
+            depth: usize,
+        }
+        let span = |r: usize, a: f64, fa: f64, b: f64, fb: f64, depth: usize| Span {
+            r,
+            a,
+            fa,
+            b,
+            fb,
+            fm: best(r, 0.5 * (a + b)),
+            depth,
+        };
+        // How far the chord misses the maximum at the middle, if by more than the tolerance.
+        let miss = |s: &Span| -> Option<f64> {
+            let gap = (0.5 * (s.fa + s.fb) - s.fm).abs();
+            let scale = s.fa.abs().max(s.fb.abs()).max(s.fm.abs()).max(1e-300);
+            (s.depth < MAX_BISECTIONS && gap > MAX_PRODUCT_TOLERANCE * scale).then_some(gap)
+        };
+        let mut spans: Vec<Span> = (0..regions)
+            .map(|r| {
+                let (lo, hi) = (ys[r], ys[r + 1] - (ys[r + 1] - ys[r]) * 1e-9);
+                span(r, lo, best(r, lo), hi, best(r, hi), 0)
+            })
+            .collect();
+        // Worst chord first, while the budget lasts (gaps are non-negative, so their bits sort
+        // as they do).
+        let budget = MAX_PRODUCT_PIECES.max(regions);
+        let mut heap: std::collections::BinaryHeap<(u64, usize)> =
+            spans.iter().enumerate().filter_map(|(i, s)| miss(s).map(|g| (g.to_bits(), i))).collect();
+        while spans.len() < budget {
+            let Some((_, i)) = heap.pop() else { break };
+            let s = spans[i];
+            let mid = 0.5 * (s.a + s.b);
+            let (left, right) =
+                (span(s.r, s.a, s.fa, mid, s.fm, s.depth + 1), span(s.r, mid, s.fm, s.b, s.fb, s.depth + 1));
+            spans[i] = left;
+            spans.push(right);
+            for j in [i, spans.len() - 1] {
+                if let Some(g) = miss(&spans[j]) {
+                    heap.push((g.to_bits(), j));
+                }
+            }
+        }
+        spans.sort_by(|p, q| p.a.total_cmp(&q.a));
+        let pieces: Vec<(f64, f64, f64)> = spans
+            .iter()
+            .map(|s| {
+                let slope = (s.fb - s.fa) / (s.b - s.a);
+                (s.a, s.fa - slope * s.a, slope)
+            })
+            .collect();
+        Some(pieces_to_plm(&pieces, ys[ys.len() - 1]))
+    }
+
+    /// Two or more dimensions `y` left. For fixed `x` the product is linear in `y`, so
+    /// `g(y) = max_x` of it is convex. In each cell the result is the plane tangent to `g` at
+    /// the cell's centre (the product at the maximizing `x` there). A tangent plane never
+    /// exceeds `g`, and `g` minus it is convex, so its largest gap is at a corner: a cell whose
+    /// corners all match within [`MAX_PRODUCT_TOLERANCE`] (relative to the largest value) is
+    /// within that tolerance everywhere. Cells that miss are cut in half along the dimension
+    /// with the largest gap, for up to [`MAX_REFINE_ROUNDS`] rounds and [`MAX_REFINED_REGIONS`]
+    /// cells. Where every peak lies at a slice end `g` is a maximum of planes, and a matching
+    /// cell is exact. Beyond [`MAX_CORNER_DIMS`] dimensions left, cells are not checked or cut.
+    fn max_nd(&self) -> Plm {
+        let (f, d) = (self.f, self.d);
+        let n = f.dims();
+        let others = &self.others;
+        let orig: Vec<Vec<f64>> = others.iter().map(|&i| f.bounds[i].clone()).collect();
+        // The exact maximum over x at y in the region `idx` of y, and where it is.
+        let best = |idx: &[usize], y: &[f64]| -> (f64, usize, f64) {
+            let mut top = (f64::NEG_INFINITY, 0, 0.0);
+            for k in 0..self.slices.len() {
+                let c = self.region(idx, k);
+                let base = c[0] + others.iter().zip(y).map(|(&i, &yi)| c[i + 1] * yi).sum::<f64>();
+                let (v, x) = self.slice_max(k, base, c[d + 1]);
+                if v > top.0 {
+                    top = (v, k, x);
+                }
+            }
+            top
+        };
+        // The plane tangent to the maximum at y0: the product at the maximizing x.
+        let tangent = |idx: &[usize], y0: &[f64]| -> Vec<f64> {
+            let (_, k, x) = best(idx, y0);
+            let (_, _, alpha, beta, _) = self.slices[k];
+            let c = self.region(idx, k);
+            let mx = alpha + beta * x;
+            let mut lin = Vec::with_capacity(n);
+            lin.push((c[0] + c[d + 1] * x) * mx);
+            lin.extend(others.iter().map(|&i| c[i + 1] * mx));
+            lin
+        };
+        let value = |lin: &[f64], y: &[f64]| lin[0] + lin[1..].iter().zip(y).map(|(a, b)| a * b).sum::<f64>();
+        let rest = others.len();
+        let mut cuts = orig.clone();
+        for round in 0..=MAX_REFINE_ROUNDS {
+            let mut out = Plm::constant(cuts.clone(), 0.0);
+            let check = rest <= MAX_CORNER_DIMS && round < MAX_REFINE_ROUNDS;
+            let mut scale = 0.0f64;
+            // Cells that miss: (gap, dimension to cut, where).
+            let mut misses: Vec<(f64, usize, f64)> = Vec::new();
+            for_each_index(&out.shape(), |r, cell| {
+                let lo: Vec<f64> = cell.iter().enumerate().map(|(j, &k)| cuts[j][k]).collect();
+                let hi: Vec<f64> = cell.iter().enumerate().map(|(j, &k)| cuts[j][k + 1]).collect();
+                let centre: Vec<f64> = lo.iter().zip(&hi).map(|(a, b)| 0.5 * (a + b)).collect();
+                let idx: Vec<usize> = centre
+                    .iter()
+                    .enumerate()
+                    .map(|(j, &y)| orig[j].partition_point(|&e| e <= y).saturating_sub(1).min(orig[j].len() - 2))
+                    .collect();
+                let lin = tangent(&idx, &centre);
+                out.coef[r * n..(r + 1) * n].copy_from_slice(&lin);
+                if !check {
+                    return;
+                }
+                let mut gap = 0.0f64;
+                for corner in 0..1usize << rest {
+                    let y: Vec<f64> = (0..rest).map(|j| if corner >> j & 1 == 1 { hi[j] } else { lo[j] }).collect();
+                    let g = best(&idx, &y).0;
+                    scale = scale.max(g.abs());
+                    gap = gap.max(g - value(&lin, &y));
+                }
+                if gap <= 0.0 {
+                    return;
+                }
+                // Cut where the gap along an axis is largest (widest cell side on a tie).
+                let (mut dim, mut along) = (0, f64::NEG_INFINITY);
+                for j in 0..rest {
+                    let mut y = centre.clone();
+                    let mut g = 0.0f64;
+                    for end in [lo[j], hi[j]] {
+                        y[j] = end;
+                        g = g.max(best(&idx, &y).0 - value(&lin, &y));
+                    }
+                    let span = orig[j][orig[j].len() - 1] - orig[j][0];
+                    let key = g + 1e-15 * (hi[j] - lo[j]) / span.max(EPS);
+                    if key > along {
+                        (dim, along) = (j, key);
+                    }
+                }
+                misses.push((gap, dim, centre[dim]));
+            });
+            let tolerance = MAX_PRODUCT_TOLERANCE * scale.max(1e-300);
+            misses.retain(|q| q.0 > tolerance);
+            if misses.is_empty() || !check {
+                return out;
+            }
+            // Add the worst cells' cuts first while the grid stays within the budget.
+            misses.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let mut added = false;
+            for (_, j, at) in misses {
+                if cuts[j].iter().any(|&e| (e - at).abs() < 1e-12) {
+                    continue;
+                }
+                let size: usize = cuts.iter().enumerate().map(|(i, c)| c.len() - 1 + usize::from(i == j)).product();
+                if size > MAX_REFINED_REGIONS {
+                    continue;
+                }
+                let at_pos = cuts[j].partition_point(|&e| e < at);
+                cuts[j].insert(at_pos, at);
+                added = true;
+            }
+            if !added {
+                return out;
+            }
+        }
+        unreachable!("the last round returns")
+    }
+}
+
+/// The upper envelope of lines `c0 + c1·y` over `[lo, hi)`, as pieces `(start, c0, c1)` in
+/// order: from the largest line at `lo`, each next piece is the first steeper line to overtake
+/// the current one. The maximum of lines is convex, so each line holds at most one stretch and
+/// the slopes rise from piece to piece.
+fn upper_envelope(lines: &[(f64, f64)], lo: f64, hi: f64) -> Vec<(f64, f64, f64)> {
+    let at = |l: (f64, f64), y: f64| l.0 + l.1 * y;
+    // The largest line at lo; among ties the steepest, which stays largest just after.
+    let Some(mut cur) = (0..lines.len())
+        .max_by(|&i, &j| at(lines[i], lo).total_cmp(&at(lines[j], lo)).then(lines[i].1.total_cmp(&lines[j].1)))
+    else {
+        return vec![(lo, 0.0, 0.0)];
+    };
+    let mut out = Vec::new();
+    let mut y = lo;
+    loop {
+        out.push((y, lines[cur].0, lines[cur].1));
+        let mut next: Option<(f64, usize)> = None;
+        for (i, &l) in lines.iter().enumerate() {
+            let rise = l.1 - lines[cur].1;
+            // Only a steeper line can overtake this one (a NaN slope never does).
+            if rise.is_nan() || rise <= 0.0 {
+                continue;
+            }
+            let cross = (lines[cur].0 - l.0) / rise;
+            let sooner = next.is_none_or(|(t, j)| cross < t || (cross == t && l.1 > lines[j].1));
+            if cross > y && cross < hi && sooner {
+                next = Some((cross, i));
+            }
+        }
+        match next {
+            Some((t, i)) => (y, cur) = (t, i),
+            None => return out,
+        }
+    }
+}
+
+/// A one-dimensional function from consecutive linear pieces `(start, c0, c1)` ending at `end`.
+fn pieces_to_plm(pieces: &[(f64, f64, f64)], end: f64) -> Plm {
+    let mut cuts: Vec<f64> = pieces.iter().map(|q| q.0).collect();
+    cuts.push(end);
+    let coef: Vec<(f64, f64)> = pieces.iter().map(|q| (q.1, q.2)).collect();
+    Plm::linear_pieces(cuts, &coef)
+}
+
 /// Relative accuracy of a max-product message where a slice's product peaks inside it.
 pub const MAX_PRODUCT_TOLERANCE: f64 = 1e-6;
+/// Most pieces of such a message (or one per region of the dimension left, if more): the
+/// knots go first where the chord misses the maximum most.
+pub const MAX_PRODUCT_PIECES: usize = 4 * MAX_SLICES;
 /// Deepest bisection when placing those knots.
 const MAX_BISECTIONS: usize = 24;
 /// Most rounds of cutting cells in [`Plm::mul_max_out`] with two or more dimensions left.
@@ -864,6 +1013,73 @@ mod tests {
         let r = f.affine(0, -1.0, 0.0);
         assert_eq!(r.bounds[0], vec![-2.0, 0.0]);
         assert!(close(r.eval(&[-1.5]), 1.5));
+    }
+
+    #[test]
+    fn capped_merges_stay_nonnegative() {
+        // Audit 1.A.1: the narrowest pair, [1023, 1023.001) at 0 and [1023.001, 1023.002) at
+        // 100, has its centre of mass at 3/4 of its width, outside the middle third, so the line
+        // with both moments is -25 at its left end. The merge must keep the mass and stay >= 0.
+        let mut bounds: Vec<f64> = (0..=1023).map(f64::from).collect();
+        bounds.extend([1023.001, 1023.002]);
+        let mut values = vec![1.0; 1023];
+        values.extend([0.0, 100.0]);
+        let f = Plm::steps(bounds, &values);
+        assert_eq!(f.slices(0), MAX_SLICES + 1);
+        let pair = (1023.0, 1023.002);
+        let (m0, m1) = f.moments(pair.0, pair.1);
+        let total = f.integral();
+        let g = f.capped();
+        assert_eq!(g.slices(0), MAX_SLICES);
+        for k in 0..g.slices(0) {
+            let (a, b) = (g.bounds[0][k], g.bounds[0][k + 1]);
+            let (c0, c1) = (g.coef[2 * k], g.coef[2 * k + 1]);
+            assert!((c0 + c1 * a).min(c0 + c1 * b) >= -1e-9, "slice {k} [{a}, {b}): {c0} + {c1}x");
+        }
+        // The merged slice is the triangle from 0 up to 100: its mass (0.1) is kept, and its
+        // centre of mass moves from 3/4 of the width to 2/3, the nearest a non-negative line can
+        // hold it. (Taken from its ends: in absolute coordinates its coefficients are ~5e7.)
+        let (va, vb) = (g.eval(&[pair.0]), g.eval(&[pair.1]));
+        assert!(va.abs() < 1e-5 && (vb - 100.0).abs() < 1e-5, "{va} .. {vb}");
+        assert!(((va + vb) / 2.0 * 0.002 - m0).abs() < 1e-9, "mass {m0}");
+        // The input pair really is lopsided (its centre at 3/4, well outside the middle third).
+        assert!((m1 / m0 - (pair.0 + 0.75 * 0.002)).abs() < 1e-6, "the pair's centre of mass");
+        assert!((g.integral() - total).abs() < 1e-6 * total);
+        // A product that dips below zero when linearized keeps its mass too.
+        let x = Plm::linear_pieces(vec![0.0, 1.0], &[(1.0, -1.0)]);
+        let p = x.mul_1d(&x);
+        assert!((p.integral() - 1.0 / 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn one_dimensional_max_out_finds_interior_peaks() {
+        // Audit 1.A.3: x · (1 - x) on [0, 1) peaks at 1/2 with 1/4; only the ends (0) were tried.
+        let f = Plm::linear_pieces(vec![0.0, 1.0], &[(0.0, 1.0)]);
+        let m = Plm::linear_pieces(vec![0.0, 1.0], &[(1.0, -1.0)]);
+        let top = f.mul_max_out(0, &m);
+        assert_eq!(top.dims(), 0);
+        assert!((top.eval(&[]) - 0.25).abs() < 1e-12, "{}", top.eval(&[]));
+    }
+
+    #[test]
+    fn max_out_never_copies_the_function_onto_the_message_slices() {
+        // Audit 1.A.3: `mul_max_out` first copied the function onto the slices of `d` and of the
+        // message together, for every region of the other dimensions: here 4096 message slices
+        // times 65536 regions of y (over 6 GB). It now reads the function where it lies.
+        let ys: Vec<f64> = (0..=1 << 16).map(|i| f64::from(i) / f64::from(1 << 16)).collect();
+        let n = ys.len() - 1;
+        let f = Plm { bounds: vec![vec![0.0, 1.0], ys], coef: (0..n).flat_map(|r| [r as f64, 1.0, 0.0]).collect() };
+        let xs: Vec<f64> = (0..=4096).map(|i| f64::from(i) / 4096.0).collect();
+        let m = Plm::steps(xs, &vec![1.0; 4096]);
+        let g = f.mul_max_out(0, &m);
+        // Each y region's maximum is at x → 1: r + 1.
+        assert!((g.eval(&[0.5]) - (n / 2) as f64 - 1.0).abs() < 1e-6, "{}", g.eval(&[0.5]));
+        // A message that peaks inside slices is laid out within the piece budget.
+        let saw: Vec<(f64, f64)> = (0..4096).map(|k| (2.0 + 2.0 * f64::from(k) / 4096.0, -2.0)).collect();
+        let m = Plm::linear_pieces((0..=4096).map(|i| f64::from(i) / 4096.0).collect(), &saw);
+        let f = Plm { bounds: vec![vec![0.0, 1.0], vec![0.0, 1.0]], coef: vec![0.5, 1.0, 3.0] };
+        let g = f.mul_max_out(0, &m);
+        assert!(g.slices(0) <= MAX_PRODUCT_PIECES, "{} pieces", g.slices(0));
     }
 
     #[test]

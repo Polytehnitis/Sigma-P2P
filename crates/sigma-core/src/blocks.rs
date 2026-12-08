@@ -296,13 +296,18 @@ fn ground<'a>(
         return;
     };
     let Some(candidates) = by_name.get(&(name.as_str(), vars.len())) else { return };
+    // The variables this step binds, to unbind before the next candidate.
+    let mut bound: Vec<usize> = Vec::with_capacity(vars.len());
     for (schema, args) in candidates {
-        let saved = binding.clone();
+        if out.len() >= MAX_INSTANCES {
+            return;
+        }
         let fits = vars.iter().zip(args).all(|(&v, &x)| match binding[v] {
             Some(b) => b == x,
             None if binding.contains(&Some(x)) => false,
             None => {
                 binding[v] = Some(x);
+                bound.push(v);
                 true
             }
         });
@@ -311,7 +316,9 @@ fn ground<'a>(
             ground(block, by_name, k + 1, binding, chosen, out);
             chosen.pop();
         }
-        *binding = saved;
+        for v in bound.drain(..) {
+            binding[v] = None;
+        }
     }
 }
 

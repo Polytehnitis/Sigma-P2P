@@ -7,9 +7,13 @@
 //! variables, then each pattern's value: a symbol's index or a continuous value). It is
 //! tabulated over the region grid like every analytic form, and evaluated at exact points by
 //! the particle path. Gradient learning ([`crate::SigmaEngine::learn_gradient`]) trains it by
-//! backpropagation: the observed assignment's probability, normalized over the conditional's
-//! `normal` pattern (a softmax over that pattern's values), is raised by one step of gradient
-//! ascent computed on the tape.
+//! backpropagation through the factor's incoming messages: the factor's local evidence
+//! `Σ_x q(x) p(x)`, with `q` the product of the messages it receives and `p` the net's energy
+//! normalized over the conditional's `normal` pattern (a softmax over that pattern's values),
+//! is raised by one step of gradient ascent computed on the tape (see
+//! [`NeuralNet::evidence_step`]). With every slot observed this is the observed assignment's
+//! probability; with a slot unobserved, what the rest of the graph believes about it weights
+//! each of its values.
 
 use crate::MAX_FACTOR_VALUE;
 use serde::{Deserialize, Serialize};
@@ -283,15 +287,54 @@ impl NeuralNet {
     /// points (the observed point is `candidates[observed]`), computed by backpropagation on a
     /// [`Tape`]. Returns the log-probability before the step.
     pub fn softmax_step(&mut self, candidates: &[Vec<f32>], observed: usize, rate: f32) -> f32 {
-        if observed >= candidates.len() {
-            return 0.0;
+        let Some(point) = candidates.get(observed) else { return 0.0 };
+        self.evidence_step(&[candidates.to_vec()], &[(point.clone(), 0, 1.0)], rate).unwrap_or(0.0)
+    }
+
+    /// One step of gradient ascent on the log of a factor's local evidence under its incoming
+    /// messages, `log Σ_t w_t · p(x_t)`, computed by backpropagation on a [`Tape`]. Each term
+    /// `(x_t, g_t, w_t)` is a point of the factor with the product of its incoming messages
+    /// there; `p(x_t) = exp(net(x_t)) / Σ_{y ∈ groups[g_t]} exp(net(y))` normalizes the net's
+    /// energy over the term's group (the `normal` pattern's values, with the other coordinates
+    /// as in the term). Returns the objective before the step, or `None` when no term has
+    /// positive weight.
+    ///
+    /// The gradient is `Σ_t b_t ∇ log p(x_t)` with `b_t ∝ w_t p(x_t)`, the factor's belief: the
+    /// gradient of the Bethe free energy with respect to the factor's parameters at a fixed
+    /// point of message passing. So a net learns from what the rest of the graph says about a
+    /// slot it does not observe, not only from fully observed assignments; with every slot
+    /// observed there is one term, and this is [`Self::softmax_step`].
+    pub fn evidence_step(
+        &mut self,
+        groups: &[Vec<Vec<f32>>],
+        terms: &[(Vec<f32>, usize, f32)],
+        rate: f32,
+    ) -> Option<f32> {
+        let terms: Vec<&(Vec<f32>, usize, f32)> =
+            terms.iter().filter(|t| t.2 > 0.0 && t.2.is_finite() && t.1 < groups.len()).collect();
+        if terms.is_empty() {
+            return None;
         }
         let mut tape = Tape::new();
         let params = self.on_tape(&mut tape);
-        let outs: Vec<Var> = candidates.iter().map(|x| self.forward_on(&mut tape, &params, x)).collect();
-        let norm = tape.log_sum_exp(&outs);
-        let log_p = tape.sub(outs[observed], norm);
-        let g = tape.gradient(log_p);
+        let norms: Vec<Var> = groups
+            .iter()
+            .map(|g| {
+                let outs: Vec<Var> = g.iter().map(|x| self.forward_on(&mut tape, &params, x)).collect();
+                tape.log_sum_exp(&outs)
+            })
+            .collect();
+        let logs: Vec<Var> = terms
+            .iter()
+            .map(|(x, g, w)| {
+                let out = self.forward_on(&mut tape, &params, x);
+                let log_p = tape.sub(out, norms[*g]);
+                let log_w = tape.leaf((*w as f64).ln());
+                tape.add(log_p, log_w)
+            })
+            .collect();
+        let objective = tape.log_sum_exp(&logs);
+        let g = tape.gradient(objective);
         let mut i = 0;
         for l in &mut self.layers {
             for w in l.weights.iter_mut().chain(l.bias.iter_mut()) {
@@ -300,6 +343,6 @@ impl NeuralNet {
                 i += 1;
             }
         }
-        tape.value(log_p) as f32
+        Some(tape.value(objective) as f32)
     }
 }
