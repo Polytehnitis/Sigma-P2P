@@ -89,6 +89,14 @@ fn mentions_variable(atom: &str) -> bool {
     split_call(atom).is_some_and(|(_, args)| args.iter().any(|a| a.starts_with('?')))
 }
 
+/// Whether a fact with no variables names, in one of its places, an object of the kind some
+/// action's schema has its own argument in (`in(onion,pantry)`, when `take(?1)` needs
+/// `in(?1,pantry)`): a fact about a peer of the action's arguments. `generic` holds those places
+/// as (functor, arity, position).
+fn about_a_peer(atom: &str, generic: &BTreeSet<(String, usize, usize)>) -> bool {
+    split_call(atom).is_some_and(|(f, args)| (0..args.len()).any(|k| generic.contains(&(f.to_string(), args.len(), k))))
+}
+
 /// What an action does to its arguments, whatever they are.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GeneralSchema {
@@ -166,6 +174,18 @@ fn generalize_from<'a>(
     let schemas: Vec<&ActionSchema> = schemas.into_iter().collect();
     // What no action is ever seen to change is static: what kind of thing a thing is.
     let changing: BTreeSet<&str> = schemas.iter().flat_map(|s| &s.effects).map(|(a, _)| functor(a)).collect();
+    // The argument places that some action's schema has about its own argument (`in(?1,pantry)`
+    // for `take(?1)`): the objects found there are the kind of thing actions are about.
+    let mut generic: BTreeSet<(String, usize, usize)> = BTreeSet::new();
+    for s in schemas.iter().filter(|s| !s.declared) {
+        let args = split_call(&s.action).map(|c| c.1).unwrap_or_default();
+        for (a, _) in s.preconditions.iter().chain(&s.effects) {
+            let Some((f, own)) = split_call(a) else { continue };
+            for k in (0..own.len()).filter(|&k| args.contains(&own[k])) {
+                generic.insert((f.to_string(), own.len(), k));
+            }
+        }
+    }
     let mut groups: BTreeMap<(String, usize), Vec<&ActionSchema>> = BTreeMap::new();
     for s in schemas.iter().filter(|s| !s.declared) {
         if let Some((name, args)) = split_call(&s.action) {
@@ -183,12 +203,24 @@ fn generalize_from<'a>(
         };
         let lifted: Vec<(Vec<Fact>, Vec<Fact>)> =
             group.iter().map(|s| (lift(s, &s.preconditions), lift(s, &s.effects))).collect();
+        // What an earlier action brought about for each case (the stove lit before cooking).
+        let brought: Vec<Vec<Fact>> =
+            group.iter().map(|s| supported.map(|f| lift(s, &f(&s.action))).unwrap_or_default()).collect();
         let join = |members: &[usize], kind: Option<Fact>| -> Option<GeneralSchema> {
             let (mut preconditions, mut effects) = lifted[members[0]].clone();
             for &i in &members[1..] {
                 preconditions.retain(|f| lifted[i].0.contains(f));
                 effects.retain(|f| lifted[i].1.contains(f));
             }
+            // A fact about one particular object of a kind actions are about (the onion in the
+            // pantry, while the carrot was washed) held in every case only because nothing
+            // had touched that object yet: it is that object's state, not what this action
+            // needs. Unless an earlier action brought it about for one of the cases.
+            preconditions.retain(|f| {
+                mentions_variable(&f.0)
+                    || !about_a_peer(&f.0, &generic)
+                    || members.iter().any(|&i| brought[i].contains(f))
+            });
             // At least one effect must be about the arguments. One about a fixed object that
             // every case shares (a free hand taken) carries over with it.
             if !effects.iter().any(|(a, _)| mentions_variable(a)) {

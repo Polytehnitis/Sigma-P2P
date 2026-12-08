@@ -1,19 +1,23 @@
 //! Worlds beyond the desktop: each one asks for a part of Sigma's world model
 //! ([`sigma_core::world`]) that the other worlds never need.
 //!
-//! * [`packing`] (physical knowledge): packing things to move house, where a fragile thing
-//!   must be wrapped first, a liquid sealed and a sharp thing covered. What kind of thing each
-//!   one is, is never shown. [`Split::Known`] tasks pack things no demonstration touched (a
-//!   wineglass, wine, a chisel), which takes knowing what such things are like.
-//! * [`moving`] (spatial knowledge): boxes that can be pushed from room to room with things
-//!   inside them. [`Split::Inside`] tasks ask for things packed inside a crate, some too heavy
-//!   to carry, some in a box inside the crate, to be in another room: only pushing the crate
-//!   gets them there, and only knowing that what is inside a thing goes where it goes tells
-//!   Sigma so.
+//! * [`packing`] (physical knowledge): packing things to move house, where some things must be
+//!   wrapped first, some sealed and some covered. What each thing needs is the world's own and
+//!   never shown. [`Split::Known`] tasks pack things no demonstration touched (a goblet,
+//!   lemonade, a machete).
+//! * [`moving`] (spatial knowledge): crates that a robot can shove from room to room with things
+//!   in them. [`Split::Inside`] tasks ask for things in a crate, some too heavy to grip, some in
+//!   a box in the crate, to be found in another room: only shoving the crate gets them there.
 //! * [`breakfast`] (temporal knowledge): water boils three steps after the kettle is switched
 //!   on, bread toasts two steps after it goes into a toaster that is on, and Sigma is never
 //!   told either. [`Split::Timed`] tasks ask for tea and buttered toast at once, which is done
 //!   in time only by starting both before waiting for either.
+//!
+//! Each world is written in its own words. None of them names a property from Sigma's table of
+//! everyday things (`knowledge/world/things.txt`) or a predicate of its laws of space
+//! (`knowledge/world/laws.txt`), and none hands the engine an atom it would not see anyway, so
+//! a score here is what Sigma worked out, not what the benchmark lined up for its knowledge
+//! files (`tests/beyond.rs` checks this).
 //!
 //! `cargo run -p sigma-bench --release -- --no-world-model` runs them without the world model,
 //! for comparison.
@@ -32,40 +36,41 @@ pub fn all() -> Vec<Domain> {
     vec![packing(), moving(), breakfast()]
 }
 
-/// Packing to move house. Each thing can be wrapped, sealed, covered and packed; packing a
-/// fragile thing needs it wrapped, a liquid sealed, a sharp thing covered. Which things are
-/// fragile, liquid or sharp holds in the world (`fragile(cup)`) and is never shown, during the
-/// demonstrations or after. The demonstrations pack the seen things; [`Split::Known`] tasks
-/// pack things never seen, of each kind and of none.
+/// Packing to move house. Each thing can be wrapped, sealed, covered and packed; packing some
+/// things needs them wrapped first, some sealed, some covered, and some nothing. Which needs
+/// what is the world's own: it is only in what `pack` needs, never a fact Sigma could see or be
+/// asked about, and the world has no atom for what kind of thing anything is. The things are
+/// not ones Sigma's table of everyday things lists (`knowledge/world/things.txt`): a tumbler,
+/// not a glass; cider, not juice. The demonstrations pack the seen things; [`Split::Known`]
+/// tasks pack things never seen, of each need and of none.
+///
+/// Before, this world named its hidden kinds with the table's own words (`fragile(cup)`) and
+/// had the engine register every one of those atoms, so Sigma's world model only had to fill in
+/// atoms the benchmark had already picked out for it. Now nothing does: what Sigma solves here
+/// it has to work out from what it watched.
 pub fn packing() -> Domain {
-    // (thing, its kind, seen)
+    // (thing, what packing it needs, seen)
     let things: [(&str, Option<&str>, bool); 16] = [
-        ("cup", Some("fragile"), true),
-        ("plate", Some("fragile"), true),
-        ("milk", Some("liquid"), true),
-        ("juice", Some("liquid"), true),
-        ("knife", Some("sharp"), true),
-        ("scissors", Some("sharp"), true),
-        ("book", None, true),
-        ("towel", None, true),
-        ("wineglass", Some("fragile"), false),
-        ("mug", Some("fragile"), false),
-        ("wine", Some("liquid"), false),
-        ("beer", Some("liquid"), false),
-        ("razor", Some("sharp"), false),
-        ("chisel", Some("sharp"), false),
-        ("pillow", None, false),
-        ("sweater", None, false),
+        ("tumbler", Some("wrapped"), true),
+        ("saucer", Some("wrapped"), true),
+        ("cider", Some("sealed"), true),
+        ("broth", Some("sealed"), true),
+        ("cleaver", Some("covered"), true),
+        ("scalpel", Some("covered"), true),
+        ("novel", None, true),
+        ("quilt", None, true),
+        ("goblet", Some("wrapped"), false),
+        ("figurine", Some("wrapped"), false),
+        ("lemonade", Some("sealed"), false),
+        ("molasses", Some("sealed"), false),
+        ("machete", Some("covered"), false),
+        ("awl", Some("covered"), false),
+        ("sock", None, false),
+        ("mitten", None, false),
     ];
-    let needs = |kind: &str| match kind {
-        "fragile" => "wrapped",
-        "liquid" => "sealed",
-        _ => "covered",
-    };
     let mut actions = Vec::new();
-    let mut statics = State::new();
     let mut fluents = Vec::new();
-    for (t, kind, _) in things {
+    for (t, needs, _) in things {
         for f in ["wrapped", "sealed", "covered"] {
             let verb = match f {
                 "wrapped" => "wrap",
@@ -75,14 +80,10 @@ pub fn packing() -> Domain {
             actions.push(schema(format!("{verb}({t})"), vec![], vec![fact(format!("{f}({t})"))]));
             fluents.push(format!("{f}({t})"));
         }
-        let pre = kind.map(|k| vec![fact(format!("{}({t})", needs(k)))]).unwrap_or_default();
+        let pre = needs.map(|n| vec![fact(format!("{n}({t})"))]).unwrap_or_default();
         actions.push(schema(format!("pack({t})"), pre, vec![fact(format!("packed({t})"))]));
         fluents.push(format!("packed({t})"));
-        if let Some(k) = kind {
-            statics.insert(format!("{k}({t})"), 1);
-        }
     }
-    let withheld = statics.keys().cloned().collect();
     let seen: Vec<&str> = things.iter().filter(|t| t.2).map(|t| t.0).collect();
     let unseen: Vec<&str> = things.iter().filter(|t| !t.2).map(|t| t.0).collect();
     let mut rng = StdRng::seed_from_u64(0x5167_9AC4);
@@ -117,136 +118,150 @@ pub fn packing() -> Domain {
         goal: vec![fact(format!("packed({t})"))],
     }));
     tasks.extend((0..6).map(|_| task(&mut rng, Split::Longer, &unseen, 3)));
-    Domain { name: "packing", actions, statics, fluents, demos, tasks, withheld, ..Domain::default() }
+    Domain { name: "packing", actions, statics: State::new(), fluents, demos, tasks, ..Domain::default() }
 }
 
-/// The light things of [`moving`], which can be carried; and its containers, which can be
-/// pushed from room to room but not carried.
+/// The light things of [`moving`], which the robot can grip; and its crates, which can be
+/// shoved from room to room but not lifted.
 const LIGHT: [&str; 4] = ["cup", "book", "keys", "ball"];
 const BOXES: [&str; 2] = ["box", "crate"];
-/// Things that are only ever inside a container: too heavy to carry (`anvil`, `dumbbell`), or
-/// small and kept in the box (`ring`).
+/// Things that are only ever in a crate: too heavy to grip (`anvil`, `dumbbell`), or small and
+/// kept in the box (`ring`).
 const PACKED: [&str; 3] = ["anvil", "dumbbell", "ring"];
 
-/// Moving things about the house of [`crate::harder`] with one hand, and boxes that can be
-/// pushed through doors with everything inside them. The world's own law: a thing is
-/// `within` a room when it lies there, is held there, or is inside something within it.
-/// The demonstrations only use the box, and only light things; [`Split::Seen`] tasks carry a
-/// light thing somewhere or put it in the box. [`Split::Inside`] tasks start with heavy or
-/// small things inside the crate (the ring in the box, inside the crate) and ask for them to
-/// be within another room.
+/// The world's own law of where things are, in its own words: a thing is `found` in a room
+/// when it lies there, when the robot grips it there, or when it is held by something found
+/// there. Nothing in it is a word of Sigma's own laws (`knowledge/world/laws.txt`), and its
+/// arguments come in another order (the room first, the holder first).
+const MOVING_LAWS: &str = "found(?r,?t) :- lies(?r,?t).\n\
+     found(?r,?t) :- holds(?c,?t), found(?r,?c).\n\
+     found(?r,?t) :- gripping(?t), robot(?r).";
+
+/// A robot moving things about the house of [`crate::harder`]: it drives through doors
+/// (`link(a,b)`), grips one light thing at a time (`gripping(t)`, `empty(gripper)`), puts it
+/// down where it is (`lies(r,t)`), stows it in a crate or takes it out (`holds(c,t)`), and
+/// shoves a crate through a door with everything in it. Where a thing is found
+/// ([`MOVING_LAWS`]) is the world's own law, and Sigma is never told it. The demonstrations
+/// only use the box, and only light things; [`Split::Seen`] tasks have a light thing found in
+/// another room or stowed in the box. [`Split::Inside`] tasks start with heavy or small things
+/// in the crate (the ring in the box, in the crate) and want them found in another room.
+///
+/// Before, this world was written in the words of Sigma's own laws of space (`within`, `in`,
+/// `inside`, `holding`, `at`, the same three rules in the same order), so the law Sigma
+/// started with was the world's law word for word. Now it is not, and what is in a crate going
+/// where the crate goes is something Sigma would have to learn.
 pub fn moving() -> Domain {
     let all_things: Vec<&str> = LIGHT.iter().chain(&PACKED).chain(&BOXES).copied().collect();
     let mut actions = Vec::new();
     let mut statics = State::new();
-    let mut fluents: Vec<String> = ROOMS.iter().map(|r| format!("at({r})")).collect();
-    fluents.push("free(hand)".into());
+    let mut fluents: Vec<String> = ROOMS.iter().map(|r| format!("robot({r})")).collect();
+    fluents.push("empty(gripper)".into());
     let door = |a: &str, b: &str| DOORS.iter().any(|&(x, y)| (x, y) == (a, b) || (y, x) == (a, b));
+    let empty = || "empty(gripper)".to_string();
     for a in ROOMS {
         for b in ROOMS {
             if a == b || !door(a, b) {
                 continue;
             }
-            statics.insert(format!("door({a},{b})"), 1);
-            let at = |r: &str| fact(format!("at({r})"));
+            statics.insert(format!("link({a},{b})"), 1);
+            let robot = |r: &str| fact(format!("robot({r})"));
             actions.push(schema(
-                format!("go({a},{b})"),
-                vec![at(a), fact(format!("door({a},{b})"))],
-                vec![at(b), (format!("at({a})"), 0)],
+                format!("drive({a},{b})"),
+                vec![robot(a), fact(format!("link({a},{b})"))],
+                vec![robot(b), (format!("robot({a})"), 0)],
             ));
             for c in BOXES {
                 actions.push(schema(
-                    format!("push({c},{a},{b})"),
-                    vec![at(a), fact(format!("in({c},{a})")), fact(format!("door({a},{b})"))],
-                    vec![at(b), (format!("at({a})"), 0), fact(format!("in({c},{b})")), (format!("in({c},{a})"), 0)],
+                    format!("shove({c},{a},{b})"),
+                    vec![robot(a), fact(format!("lies({a},{c})")), fact(format!("link({a},{b})"))],
+                    vec![
+                        robot(b),
+                        (format!("robot({a})"), 0),
+                        fact(format!("lies({b},{c})")),
+                        (format!("lies({a},{c})"), 0),
+                    ],
                 ));
             }
         }
     }
     for r in ROOMS {
         for &t in &all_things {
-            fluents.push(format!("in({t},{r})"));
-            fluents.push(format!("within({t},{r})"));
+            fluents.push(format!("lies({r},{t})"));
+            fluents.push(format!("found({r},{t})"));
         }
         for t in LIGHT {
-            let (at, here, holding) = (fact(format!("at({r})")), format!("in({t},{r})"), format!("holding({t})"));
+            let (robot, here, gripping) =
+                (fact(format!("robot({r})")), format!("lies({r},{t})"), format!("gripping({t})"));
             actions.push(schema(
-                format!("take({t},{r})"),
-                vec![at.clone(), fact(here.clone()), fact("free(hand)".into())],
-                vec![fact(holding.clone()), (here.clone(), 0), ("free(hand)".into(), 0)],
+                format!("grab({t},{r})"),
+                vec![robot.clone(), fact(here.clone()), fact(empty())],
+                vec![fact(gripping.clone()), (here.clone(), 0), (empty(), 0)],
             ));
             actions.push(schema(
-                format!("drop({t},{r})"),
-                vec![at.clone(), fact(holding.clone())],
-                vec![fact(here), (holding.clone(), 0), fact("free(hand)".into())],
+                format!("release({t},{r})"),
+                vec![robot.clone(), fact(gripping.clone())],
+                vec![fact(here), (gripping.clone(), 0), fact(empty())],
             ));
             for c in BOXES {
-                let inside = format!("inside({t},{c})");
+                let held = format!("holds({c},{t})");
                 actions.push(schema(
-                    format!("put_in({t},{c},{r})"),
-                    vec![at.clone(), fact(format!("in({c},{r})")), fact(holding.clone())],
-                    vec![fact(inside.clone()), (holding.clone(), 0), fact("free(hand)".into())],
+                    format!("stow({t},{c},{r})"),
+                    vec![robot.clone(), fact(format!("lies({r},{c})")), fact(gripping.clone())],
+                    vec![fact(held.clone()), (gripping.clone(), 0), fact(empty())],
                 ));
                 actions.push(schema(
-                    format!("take_out({t},{c},{r})"),
-                    vec![at.clone(), fact(format!("in({c},{r})")), fact(inside.clone()), fact("free(hand)".into())],
-                    vec![fact(holding.clone()), (inside, 0), ("free(hand)".into(), 0)],
+                    format!("unstow({t},{c},{r})"),
+                    vec![robot.clone(), fact(format!("lies({r},{c})")), fact(held.clone()), fact(empty())],
+                    vec![fact(gripping.clone()), (held, 0), (empty(), 0)],
                 ));
             }
         }
     }
     for t in LIGHT {
-        fluents.push(format!("holding({t})"));
+        fluents.push(format!("gripping({t})"));
     }
     for t in LIGHT.iter().chain(&PACKED).chain(&["box"]) {
         for c in BOXES.iter().filter(|c| *c != t) {
-            fluents.push(format!("inside({t},{c})"));
+            fluents.push(format!("holds({c},{t})"));
         }
     }
-    let dynamics = Dynamics {
-        laws: parse_laws(
-            "within(?x,?r) :- in(?x,?r).\n\
-             within(?x,?r) :- inside(?x,?c), within(?c,?r).\n\
-             within(?x,?r) :- holding(?x), at(?r).",
-        ),
-        processes: Vec::new(),
-    };
+    let dynamics = Dynamics { laws: parse_laws(MOVING_LAWS), processes: Vec::new() };
     let mut rng = StdRng::seed_from_u64(0x5167_B0C5);
     let start = |rng: &mut StdRng, packed: &[&str]| -> State {
         let mut s = State::new();
-        s.insert(format!("at({})", ROOMS.choose(rng).expect("rooms")), 1);
-        s.insert("free(hand)".into(), 1);
+        s.insert(format!("robot({})", ROOMS.choose(rng).expect("rooms")), 1);
+        s.insert(empty(), 1);
         for c in BOXES {
-            s.insert(format!("in({c},{})", ROOMS.choose(rng).expect("rooms")), 1);
+            s.insert(format!("lies({},{c})", ROOMS.choose(rng).expect("rooms")), 1);
         }
         for t in LIGHT {
             if rng.gen_bool(0.25) {
-                s.insert(format!("inside({t},box)"), 1);
+                s.insert(format!("holds(box,{t})"), 1);
             } else {
-                s.insert(format!("in({t},{})", ROOMS.choose(rng).expect("rooms")), 1);
+                s.insert(format!("lies({},{t})", ROOMS.choose(rng).expect("rooms")), 1);
             }
         }
         for t in packed {
             let c = if *t == "ring" { "box" } else { "crate" };
-            s.insert(format!("inside({t},{c})"), 1);
+            s.insert(format!("holds({c},{t})"), 1);
         }
         s
     };
     let room_of = |s: &State, t: &str| -> String {
         let mut s = s.clone();
         dynamics.close(&mut s);
-        ROOMS.iter().find(|r| s.contains_key(&format!("within({t},{r})"))).expect("somewhere").to_string()
+        ROOMS.iter().find(|r| s.contains_key(&format!("found({r},{t})"))).expect("somewhere").to_string()
     };
     let elsewhere = |rng: &mut StdRng, s: &State, t: &str| -> Fact {
         let from = room_of(s, t);
         let to: Vec<&str> = ROOMS.iter().filter(|r| **r != from).copied().collect();
-        fact(format!("within({t},{})", to.choose(rng).expect("another room")))
+        fact(format!("found({},{t})", to.choose(rng).expect("another room")))
     };
     let seen_task = |rng: &mut StdRng, i: usize| -> Task {
         let s = start(rng, &[]);
         let t = LIGHT.choose(rng).expect("things");
-        let goal = if i % 3 == 2 && !s.contains_key(&format!("inside({t},box)")) {
-            vec![fact(format!("inside({t},box)"))]
+        let goal = if i % 3 == 2 && !s.contains_key(&format!("holds(box,{t})")) {
+            vec![fact(format!("holds(box,{t})"))]
         } else {
             vec![elsewhere(rng, &s, t)]
         };
@@ -257,9 +272,9 @@ pub fn moving() -> Domain {
     for i in 0..12 {
         let mut s = start(&mut rng, &PACKED);
         if i % 4 == 2 {
-            // The box, with the ring in it, inside the crate.
-            s.retain(|k, _| !k.starts_with("in(box,"));
-            s.insert("inside(box,crate)".into(), 1);
+            // The box, with the ring in it, in the crate.
+            s.retain(|k, _| !(k.starts_with("lies(") && k.ends_with(",box)")));
+            s.insert("holds(crate,box)".into(), 1);
         }
         let t = PACKED[i % PACKED.len()];
         let goal = vec![elsewhere(&mut rng, &s, t)];

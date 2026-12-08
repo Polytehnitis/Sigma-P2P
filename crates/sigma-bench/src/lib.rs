@@ -42,6 +42,7 @@ use std::time::{Duration, Instant};
 pub mod beyond;
 pub mod domains;
 pub mod harder;
+pub mod ocr;
 pub mod screen;
 
 /// Cycles a task gets beyond twice the teacher's plan.

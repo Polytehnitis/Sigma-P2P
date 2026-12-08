@@ -68,3 +68,25 @@ fn unused_working_memory_fades_and_is_forgotten() {
     assert!(e.cognitive_cycle().forgotten.is_empty());
     assert!(e.wm_activation("Radio").unwrap() > -1.0);
 }
+
+#[test]
+fn multi_valued_working_memory_fades_and_is_forgotten_too() {
+    let id = NodeIdentity::generate();
+    let mut e = engine(&id);
+    e.register_predicate(&PredicateSchema { name: "Seen".into(), domain_size: 3, role: Context }).unwrap();
+    let multi = PredicateOptions { unique: false, ..PredicateOptions::default() };
+    e.set_predicate_options("Seen", multi).unwrap();
+    e.set_evidence_values("Seen", &[0, 2]).unwrap();
+    assert!(e.wm_activation("Seen").is_some(), "a set of values is in working memory");
+    e.forgetting = Some(Forgetting { keep: vec!["Volume".into(), "Radio".into()], ..Forgetting::default() });
+    let mut forgotten_at = None;
+    for cycle in 1..=80 {
+        if e.cognitive_cycle().forgotten.contains(&"Seen".to_string()) {
+            forgotten_at = Some(cycle);
+        }
+    }
+    let at = forgotten_at.expect("the multi-valued element was forgotten");
+    assert!((50..60).contains(&at), "forgotten at {at}");
+    assert!(!e.working_memory().iter().any(|(a, _)| a == "Seen"));
+    assert!(e.wm_activation("Seen").is_none());
+}

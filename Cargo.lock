@@ -4318,6 +4318,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "sigma-core",
 ]
 
 [[package]]
@@ -4331,6 +4332,7 @@ dependencies = [
  "rand 0.8.8",
  "sigma-core",
  "sigma-desktop",
+ "sigma-vision",
 ]
 
 [[package]]

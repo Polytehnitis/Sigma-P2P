@@ -15,6 +15,7 @@ pub mod agent;
 pub mod effects;
 pub mod frame;
 pub mod protocol;
+pub mod sigma;
 
 pub use agent::{Act, GameState, Observation, Player};
 pub use frame::{Frame, Mask, Segment};

@@ -65,6 +65,9 @@ impl Default for EpisodicMemory {
 
 /// Most episodes any replica may keep.
 pub const MAX_EPISODIC_CAPACITY: usize = 1 << 20;
+/// Latest Lamport time an episode from another replica may carry: far past any real history,
+/// far enough from `u64::MAX` that the clock never overflows.
+pub const MAX_EPISODE_TIME: u64 = 1 << 48;
 
 /// A deliberate episodic query, as Soar's epmem commands: a cue of values the episode should
 /// hold, values it should not (Soar's negative query), the goals it served, and bounds on when
@@ -162,7 +165,8 @@ impl EpisodicMemory {
         while self.episodes.len() >= self.capacity.max(1) {
             self.episodes.pop_front();
         }
-        self.clock += 1;
+        // After every episode kept, so the episodes stay in time order (`at` searches them).
+        self.clock = self.clock.max(self.episodes.back().map_or(0, |e| e.time)) + 1;
         let episode = Episode { time: self.clock, goals, state, action, reward: 0.0 };
         self.last = Some(identity(&episode));
         self.episodes.push_back(episode);
@@ -200,12 +204,34 @@ impl EpisodicMemory {
             }
         }
         let skip = all.len().saturating_sub(self.capacity.max(1));
+        // The Lamport clock never runs behind a time it has seen, the episodes' own included
+        // (a replica whose clock lags its episodes would stamp its next one out of order).
+        let newest = all.keys().next_back().map_or(0, |k| k.0);
         let episodes: VecDeque<Episode> = all.into_values().skip(skip).collect();
-        let clock = self.clock.max(other.clock);
+        let clock = self.clock.max(other.clock).max(newest);
         let changed = episodes != self.episodes || clock != self.clock;
         self.episodes = episodes;
         self.clock = clock;
         changed
+    }
+
+    /// A part of a replica as delta sync sends it: `episodes` (oldest first) at Lamport time
+    /// `clock`, with room for every episode so joining parts never drops one.
+    pub fn part(episodes: VecDeque<Episode>, clock: u64) -> Self {
+        let newest = episodes.iter().map(|e| e.time).max().unwrap_or(0);
+        Self { episodes, clock: clock.max(newest), last: None, capacity: MAX_EPISODIC_CAPACITY }
+    }
+
+    /// This replica's Lamport clock.
+    pub fn clock(&self) -> u64 {
+        self.clock
+    }
+
+    /// Drops episodes stamped after `max` and keeps the clock at or below it (a replica's
+    /// times are checked before they are merged).
+    pub fn limit_times(&mut self, max: u64) {
+        self.episodes.retain(|e| e.time <= max);
+        self.clock = self.clock.min(max);
     }
 
     /// The episode recorded at Lamport time `time`.
@@ -239,10 +265,13 @@ impl EpisodicMemory {
         let exclusion = |e: &Episode| {
             q.exclude
                 .iter()
-                .map(|(n, x)| if e.state.iter().any(|(m, y)| m == n && y == x) { NOISE } else { 1.0 - NOISE })
-                .product::<f32>()
+                .map(|(n, x)| {
+                    let held = e.state.iter().any(|(m, y)| m == n && y == x);
+                    ln_f64(if held { NOISE } else { 1.0 - NOISE })
+                })
+                .sum::<f64>()
         };
-        self.score(&q.goals, &q.cue, |e| if q.admits(e) { exclusion(e) } else { 0.0 })
+        self.score(&q.goals, &q.cue, |e| q.admits(e).then(|| exclusion(e)))
     }
 
     /// The episode that best explains `cue` (goals plus values), with recency as the prior.
@@ -253,47 +282,122 @@ impl EpisodicMemory {
         cue: &[(String, usize)],
         filter: impl Fn(&Episode) -> bool,
     ) -> Option<EpisodeRecall> {
-        self.score(goals, cue, |e| if filter(e) { 1.0 } else { 0.0 })
+        self.score(goals, cue, |e| filter(e).then_some(0.0))
     }
 
-    /// Recall with a per-episode `weight` (0 rules an episode out).
+    /// Recall with a per-episode log weight (`None` rules an episode out).
+    ///
+    /// Every episode's posterior is scored in log space, in `f64`: the log of its weight, of
+    /// each goal and cue value's match (`1 − NOISE`, `NOISE` or ½) and of the recency prior
+    /// `−RECENCY · age`. In linear `f32` the prior alone reached exactly 0 past about 10,400
+    /// cycles (and 35 mismatches did too), so older episodes could never be recalled, however
+    /// well they matched; in log space every one of [`MAX_EPISODIC_CAPACITY`] episodes keeps a
+    /// finite score. The confidence is the best posterior over the sum of all of them
+    /// (log-sum-exp), and the most recent episode wins ties.
     fn score(
         &self,
         goals: &[String],
         cue: &[(String, usize)],
-        weight: impl Fn(&Episode) -> f32,
+        log_weight: impl Fn(&Episode) -> Option<f64>,
     ) -> Option<EpisodeRecall> {
-        let scores: Vec<f32> = self
+        let (hit, miss, unknown) = (ln_f64(1.0 - NOISE), ln_f64(NOISE), 0.5f64.ln());
+        let scores: Vec<f64> = self
             .episodes
             .iter()
             .map(|e| {
-                let w = weight(e);
-                if w <= 0.0 {
-                    return 0.0;
-                }
-                let age = (self.clock - e.time) as f32;
-                let goal_match = goals.iter().map(|g| if e.goals.contains(g) { 1.0 - NOISE } else { NOISE });
-                let value_match = cue.iter().map(|(n, x)| match e.state.iter().find(|(m, _)| m == n) {
-                    Some((_, y)) if y == x => 1.0 - NOISE,
-                    Some(_) => NOISE,
-                    None => 0.5,
-                });
-                w * goal_match.chain(value_match).product::<f32>() * (-RECENCY * age).exp()
+                let Some(w) = log_weight(e).filter(|w| !w.is_nan()) else { return f64::NEG_INFINITY };
+                let age = self.clock.saturating_sub(e.time) as f64;
+                let goal_match: f64 = goals.iter().map(|g| if e.goals.contains(g) { hit } else { miss }).sum();
+                let value_match: f64 = cue
+                    .iter()
+                    .map(|(n, x)| match e.state.iter().find(|(m, _)| m == n) {
+                        Some((_, y)) if y == x => hit,
+                        Some(_) => miss,
+                        None => unknown,
+                    })
+                    .sum();
+                w + goal_match + value_match - RECENCY as f64 * age
             })
             .collect();
-        let total: f32 = scores.iter().sum();
-        // Most recent wins ties, so scan newest first.
-        let (i, best) = scores.iter().enumerate().rev().max_by(|a, b| a.1.total_cmp(b.1))?;
-        (*best > 0.0).then(|| EpisodeRecall { episode: self.episodes[i].clone(), confidence: best / total })
+        // Oldest first, so `max_by` (which keeps the last of equal maxima) prefers the newest.
+        let (i, &best) = scores.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))?;
+        if !best.is_finite() {
+            return None;
+        }
+        let total: f64 = scores.iter().map(|s| (s - best).exp()).sum();
+        Some(EpisodeRecall { episode: self.episodes[i].clone(), confidence: (1.0 / total) as f32 })
     }
 }
 
+/// `ln p` in `f64`.
+fn ln_f64(p: f32) -> f64 {
+    (p as f64).ln()
+}
+
+/// A tally of the objects learned as one concept: how many, and how many had each value of
+/// each feature. One replica's tally keeps `Σ_v features[f][v] ≤ count` for every feature,
+/// because each object adds 1 to the count and at most 1 to each feature.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Concept {
     count: f32,
     /// feature -> count of each value
     features: BTreeMap<String, Vec<f32>>,
 }
+
+impl Concept {
+    /// Adds `other`'s counts to these.
+    fn add(&mut self, other: &Concept) {
+        self.count += other.count;
+        for (f, counts) in &other.features {
+            let own = self.features.entry(f.clone()).or_default();
+            if own.len() < counts.len() {
+                own.resize(counts.len(), 0.0);
+            }
+            own.iter_mut().zip(counts).for_each(|(a, b)| *a += b);
+        }
+    }
+
+    /// A total order on one replica's tallies of a concept: a later state of a replica has
+    /// learned more objects, so the larger count is the newer tally; ties (a replica's state
+    /// copied to two devices that then learned apart) are broken on the feature counts, so
+    /// the join stays commutative.
+    fn order(&self, other: &Concept) -> std::cmp::Ordering {
+        let flat = |c: &Concept| -> Vec<(String, Vec<f32>)> { c.features.clone().into_iter().collect() };
+        self.count.total_cmp(&other.count).then_with(|| {
+            let (a, b) = (flat(self), flat(other));
+            for ((fa, va), (fb, vb)) in a.iter().zip(&b) {
+                let o = fa.cmp(fb).then_with(|| {
+                    va.iter()
+                        .zip(vb)
+                        .map(|(x, y)| x.total_cmp(y))
+                        .find(|o| o.is_ne())
+                        .unwrap_or_else(|| va.len().cmp(&vb.len()))
+                });
+                if o.is_ne() {
+                    return o;
+                }
+            }
+            a.len().cmp(&b.len())
+        })
+    }
+
+    /// Whether a tally received from elsewhere is one a replica could have learned: finite,
+    /// non-negative counts and no feature counted more often than the concept.
+    fn is_consistent(&self) -> bool {
+        let ok = |x: f32| x.is_finite() && x >= 0.0;
+        ok(self.count)
+            && self
+                .features
+                .values()
+                .all(|v| v.iter().all(|&x| ok(x)) && v.iter().sum::<f32>() <= self.count * (1.0 + 1e-6) + 1e-6)
+    }
+}
+
+/// Identifies one replica of a semantic memory (see [`SemanticMemory::merge`]).
+pub type ReplicaId = [u8; 16];
+
+/// Replica under which a memory stored before per-replica tallies existed is kept.
+const LEGACY_REPLICA: ReplicaId = [0; 16];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SemanticRecall {
@@ -304,27 +408,147 @@ pub struct SemanticRecall {
 }
 
 /// A naive-Bayes concept memory: category -> independent feature distributions.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+///
+/// It is a state-based CRDT, a grow-only counter per replica: every replica (device) keeps its
+/// own tally of each concept, which only grows, and the memory's counts are the sums of the
+/// replicas' tallies. A merge keeps, per replica and concept, the larger of the two tallies
+/// (the later state of that replica), so it is commutative, associative and idempotent;
+/// re-syncing never double-counts, and objects learned on two devices while they were apart
+/// are all counted. A concept's count and its feature counts always come from the same tallies,
+/// so `Σ_v N(c, f, v) ≤ N(c)` holds after any merge and every feature likelihood sums to at most
+/// one. (Taking the larger of each count independently, as this memory once did, let feature
+/// counts from one device outgrow a concept count from another.)
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(from = "SemanticRepr", into = "SemanticRepr")]
 pub struct SemanticMemory {
-    concepts: BTreeMap<String, Concept>,
+    /// Each replica's own tallies: the replicated state.
+    tallies: BTreeMap<ReplicaId, BTreeMap<String, Concept>>,
     /// Domain size of every feature seen.
+    domains: BTreeMap<String, usize>,
+    /// The replica that learns here.
+    replica: ReplicaId,
+    /// The sum of every replica's tallies, per concept (derived from `tallies`).
+    concepts: BTreeMap<String, Concept>,
+}
+
+/// What a [`SemanticMemory`] is stored and synced as (the sums are derived again on load).
+#[derive(Clone, Serialize, Deserialize)]
+struct SemanticRepr {
+    tallies: BTreeMap<ReplicaId, BTreeMap<String, Concept>>,
+    domains: BTreeMap<String, usize>,
+    replica: ReplicaId,
+}
+
+impl From<SemanticRepr> for SemanticMemory {
+    fn from(r: SemanticRepr) -> Self {
+        let mut m = SemanticMemory {
+            tallies: BTreeMap::new(),
+            domains: r.domains,
+            replica: r.replica,
+            concepts: BTreeMap::new(),
+        };
+        // A tally no replica could have learned is left out.
+        for (replica, concepts) in r.tallies {
+            let kept: BTreeMap<String, Concept> = concepts.into_iter().filter(|(_, c)| c.is_consistent()).collect();
+            if !kept.is_empty() {
+                m.tallies.insert(replica, kept);
+            }
+        }
+        m.recount();
+        m
+    }
+}
+
+impl From<SemanticMemory> for SemanticRepr {
+    fn from(m: SemanticMemory) -> Self {
+        SemanticRepr { tallies: m.tallies, domains: m.domains, replica: m.replica }
+    }
+}
+
+/// A semantic memory as stored before per-replica tallies (see [`SemanticMemory::decode`]).
+#[derive(Deserialize)]
+struct SemanticV1 {
+    concepts: BTreeMap<String, Concept>,
     domains: BTreeMap<String, usize>,
 }
 
+impl Default for SemanticMemory {
+    /// An empty memory, learning as a new replica.
+    fn default() -> Self {
+        SemanticMemory {
+            tallies: BTreeMap::new(),
+            domains: BTreeMap::new(),
+            replica: rand::random(),
+            concepts: BTreeMap::new(),
+        }
+    }
+}
+
+/// Two memories are equal when they know the same: the same tallies and domains, whichever
+/// replica each learns as.
+impl PartialEq for SemanticMemory {
+    fn eq(&self, other: &Self) -> bool {
+        self.tallies == other.tallies && self.domains == other.domains
+    }
+}
+
 impl SemanticMemory {
-    /// Learns one observed object of `category`.
+    /// A memory stored in the format before per-replica tallies (`{concepts, domains}`),
+    /// read as one legacy replica's tallies. A concept whose feature counts outgrew its count
+    /// (which the old merge allowed) gets the count of its most counted feature, so every
+    /// likelihood sums to at most one.
+    pub fn decode_legacy(bytes: &[u8]) -> Option<SemanticMemory> {
+        let old: SemanticV1 = postcard::from_bytes(bytes).ok()?;
+        let concepts: BTreeMap<String, Concept> = old
+            .concepts
+            .into_iter()
+            .map(|(name, mut c)| {
+                let most = c.features.values().map(|v| v.iter().sum::<f32>()).fold(0.0f32, f32::max);
+                c.count = c.count.max(most);
+                (name, c)
+            })
+            .filter(|(_, c)| c.is_consistent())
+            .collect();
+        let mut m = SemanticMemory { domains: old.domains, ..SemanticMemory::default() };
+        if !concepts.is_empty() {
+            m.tallies.insert(LEGACY_REPLICA, concepts);
+        }
+        m.recount();
+        Some(m)
+    }
+
+    /// The replica this memory learns as.
+    pub fn replica(&self) -> ReplicaId {
+        self.replica
+    }
+
+    /// Sums every replica's tallies into the per-concept counts.
+    fn recount(&mut self) {
+        self.concepts.clear();
+        for concepts in self.tallies.values() {
+            for (name, c) in concepts {
+                self.concepts.entry(name.clone()).or_default().add(c);
+            }
+        }
+    }
+
+    /// Learns one observed object of `category`. A feature listed twice counts once (its
+    /// first value), so the object adds at most 1 to each feature.
     pub fn learn(&mut self, category: &str, features: &[(String, usize)]) {
-        let c = self.concepts.entry(category.into()).or_default();
-        c.count += 1.0;
-        for (f, x) in features {
+        let mut seen = std::collections::BTreeSet::new();
+        let features: Vec<&(String, usize)> = features.iter().filter(|(f, _)| seen.insert(f.as_str())).collect();
+        for (f, x) in &features {
             let d = self.domains.entry(f.clone()).or_insert(0);
             *d = (*d).max(x + 1).max(2);
-            let counts = c.features.entry(f.clone()).or_default();
-            if counts.len() <= *x {
-                counts.resize(x + 1, 0.0);
-            }
-            counts[*x] += 1.0;
         }
+        let mut one = Concept { count: 1.0, features: BTreeMap::new() };
+        for (f, x) in features {
+            let mut counts = vec![0.0; x + 1];
+            counts[*x] = 1.0;
+            one.features.insert(f.clone(), counts);
+        }
+        self.tallies.entry(self.replica).or_default().entry(category.into()).or_default().add(&one);
+        self.concepts.entry(category.into()).or_default().add(&one);
     }
 
     /// Unsupervised category learning, as Sigma's and Anderson's rational model of
@@ -354,27 +578,62 @@ impl SemanticMemory {
         name
     }
 
-    /// CRDT join with another replica: every count becomes the larger of the two (a max-register
-    /// per count). Re-syncing never double-counts; learning of the same concept on two devices
-    /// while they are apart keeps the larger tally. Returns whether `self` changed.
+    /// CRDT join with another replica's state (see the type's docs): per replica and concept,
+    /// the larger tally; per feature, the larger domain. A tally that no replica could have
+    /// learned (negative, non-finite, or with a feature counted more often than its concept)
+    /// is ignored. Returns whether `self` changed.
     pub fn merge(&mut self, other: &SemanticMemory) -> bool {
-        let before = self.clone();
-        for (name, theirs) in &other.concepts {
-            let mine = self.concepts.entry(name.clone()).or_default();
-            mine.count = mine.count.max(theirs.count);
-            for (f, counts) in &theirs.features {
-                let own = mine.features.entry(f.clone()).or_default();
-                if own.len() < counts.len() {
-                    own.resize(counts.len(), 0.0);
+        let mut changed = false;
+        for (replica, theirs) in &other.tallies {
+            for (name, tally) in theirs.iter().filter(|(_, c)| c.is_consistent()) {
+                let mine = self.tallies.entry(*replica).or_default();
+                match mine.get(name) {
+                    Some(own) if own.order(tally).is_ge() => {}
+                    _ => {
+                        mine.insert(name.clone(), tally.clone());
+                        changed = true;
+                    }
                 }
-                own.iter_mut().zip(counts).for_each(|(a, b)| *a = a.max(*b));
             }
         }
         for (f, d) in &other.domains {
             let own = self.domains.entry(f.clone()).or_insert(0);
-            *own = (*own).max(*d);
+            if *d > *own {
+                *own = *d;
+                changed = true;
+            }
         }
-        *self != before
+        if changed {
+            self.recount();
+        }
+        changed
+    }
+
+    /// This memory split by concept into `n` parts (every replica's tallies of a concept go to
+    /// the part its name's BLAKE3 hash picks), each with every feature domain, so merging every
+    /// part equals merging the whole: delta sync compares and sends them separately. A part
+    /// learns as no replica of its own (the legacy replica's id), so two devices that know the
+    /// same encode equal parts the same, whichever replica each learns as.
+    pub fn parts(&self, n: usize) -> Vec<SemanticMemory> {
+        let n = n.max(1);
+        let empty = SemanticMemory {
+            tallies: BTreeMap::new(),
+            domains: self.domains.clone(),
+            replica: LEGACY_REPLICA,
+            concepts: BTreeMap::new(),
+        };
+        let mut parts = vec![empty; n];
+        for (replica, concepts) in &self.tallies {
+            for (name, c) in concepts {
+                let h = blake3::hash(name.as_bytes());
+                let i = (u64::from_le_bytes(h.as_bytes()[..8].try_into().expect("8 bytes")) % n as u64) as usize;
+                parts[i].tallies.entry(*replica).or_default().insert(name.clone(), c.clone());
+            }
+        }
+        for part in &mut parts {
+            part.recount();
+        }
+        parts
     }
 
     /// Every concept with its count.

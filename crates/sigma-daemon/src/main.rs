@@ -109,42 +109,68 @@ struct Args {
     /// Remove the common-sense knowledge from this device.
     #[arg(long)]
     forget_commonsense: bool,
+    /// A goal to pursue (repeatable). It joins the goals synced from your other devices; while
+    /// no skill leads from a goal to an action, the node asks the swarm for one. Kept, and it
+    /// reaches your paired devices.
+    #[arg(long, value_name = "GOAL")]
+    goal: Vec<String>,
     /// Episodes this device keeps (default 1024). An always-on NAS can keep the whole history
     /// (up to 1048576) while phones keep the newest; the setting is saved with the memories.
     #[arg(long, value_name = "N")]
     episodic_capacity: Option<usize>,
 }
 
+/// Streams ConceptNet's dump to `part`, refusing anything longer than the official file
+/// (its size and digest are checked again while it is read).
+async fn download_conceptnet(part: &std::path::Path) -> Result<()> {
+    use std::io::Write;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let client = reqwest::Client::builder().user_agent(sigma_core::web::USER_AGENT).build()?;
+    let mut response = client.get(commonsense::CONCEPTNET_URL).send().await?.error_for_status()?;
+    if response.content_length().is_some_and(|n| n != commonsense::CONCEPTNET_BYTES) {
+        return Err(anyhow!("ConceptNet download: the server offers a file of an unexpected size"));
+    }
+    let mut out = std::io::BufWriter::new(std::fs::File::create(part)?);
+    let (mut got, mut shown) = (0u64, 0u64);
+    while let Some(chunk) = response.chunk().await? {
+        got += chunk.len() as u64;
+        if got > commonsense::CONCEPTNET_BYTES {
+            return Err(anyhow!("ConceptNet download: longer than the official file"));
+        }
+        out.write_all(&chunk)?;
+        if got - shown >= 50 << 20 {
+            shown = got;
+            println!("Downloading ConceptNet: {} of {} MB", got >> 20, commonsense::CONCEPTNET_BYTES >> 20);
+        }
+    }
+    out.flush()?;
+    if got != commonsense::CONCEPTNET_BYTES {
+        return Err(anyhow!("ConceptNet download: cut short at {got} bytes"));
+    }
+    Ok(())
+}
+
 /// Downloads ConceptNet's dump to DATA_DIR (or reads `file`), checks it, and writes the
 /// common-sense store there (see `sigma_core::commonsense`).
 async fn install_commonsense(dir: &std::path::Path, file: Option<&std::path::Path>) -> Result<()> {
-    use std::io::Write;
     let downloaded = dir.join("conceptnet-assertions-5.7.0.csv.gz");
     let source = match file {
         Some(f) => f.to_path_buf(),
         None => {
-            let _ = rustls::crypto::ring::default_provider().install_default();
-            let client = reqwest::Client::builder().user_agent(sigma_core::web::USER_AGENT).build()?;
-            let mut response = client.get(commonsense::CONCEPTNET_URL).send().await?.error_for_status()?;
             let part = dir.join("conceptnet-assertions-5.7.0.csv.gz.part");
-            let mut out = std::io::BufWriter::new(std::fs::File::create(&part)?);
-            let (mut got, mut shown) = (0u64, 0u64);
-            while let Some(chunk) = response.chunk().await? {
-                out.write_all(&chunk)?;
-                got += chunk.len() as u64;
-                if got - shown >= 50 << 20 {
-                    shown = got;
-                    println!("Downloading ConceptNet: {} of {} MB", got >> 20, commonsense::CONCEPTNET_BYTES >> 20);
-                }
+            let fetched = download_conceptnet(&part).await;
+            if fetched.is_err() {
+                let _ = std::fs::remove_file(&part);
             }
-            out.flush()?;
-            drop(out);
+            fetched?;
             std::fs::rename(&part, &downloaded)?;
             downloaded.clone()
         }
     };
     let total = std::fs::metadata(&source).with_context(|| format!("reading {}", source.display()))?.len();
-    let official = total == commonsense::CONCEPTNET_BYTES;
+    // A download must be the official dump, byte for byte; a file of the user's own is read
+    // as it is (checked when it has the official size).
+    let official = file.is_none() || total == commonsense::CONCEPTNET_BYTES;
     let expect = official.then_some((commonsense::CONCEPTNET_BYTES, commonsense::CONCEPTNET_BLAKE3));
     let gz = source.extension().is_some_and(|e| e.eq_ignore_ascii_case("gz"));
     let reader = std::fs::File::open(&source)?;
@@ -179,38 +205,67 @@ fn snapshot_json(engine: &SigmaEngine, show_internal: bool) -> String {
     if show_internal { snapshot } else { snapshot.visible() }.to_json()
 }
 
+/// Graph viewer requests served at once; more wait for the listener.
+const MAX_VIEWERS: usize = 8;
+/// Longest request head the viewer reads.
+const MAX_REQUEST_BYTES: u64 = 8 * 1024;
+/// A viewer connection that sends or takes nothing for this long is dropped.
+const VIEWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Serves the live viewer at `/` and the latest snapshot at `/graph.json`, one request per
-/// connection, on a plain thread.
+/// connection, each on a thread of its own (at most [`MAX_VIEWERS`] at once, each bounded in
+/// size and time), so one slow or idle client does not stall the others.
 fn serve_graph(addr: std::net::SocketAddr, graph: SharedGraph) -> Result<()> {
-    use std::io::{BufRead, BufReader, Write};
     let listener = std::net::TcpListener::bind(addr)?;
     println!("Graph viewer:        http://{addr}/");
+    let busy = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let mut reader = BufReader::new(&stream);
-            let mut line = String::new();
-            if reader.read_line(&mut line).is_err() {
-                continue;
+            use std::sync::atomic::Ordering;
+            // Wait for a free slot rather than open threads without bound.
+            while busy.load(Ordering::Acquire) >= MAX_VIEWERS {
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
-            let json = graph.lock().map(|g| g.clone()).unwrap_or_default();
-            let (status, kind, body) = match path.as_str() {
-                "/graph.json" => ("200 OK", "application/json", json),
-                "/" | "/index.html" => {
-                    let page = sigma_core::inspect::live_viewer("graph.json", 1000, &json);
-                    ("200 OK", "text/html; charset=utf-8", page)
-                }
-                _ => ("404 Not Found", "text/plain", "not found".to_string()),
-            };
-            let mut out = &stream;
-            let _ = write!(
-                out,
-                "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
+            busy.fetch_add(1, Ordering::AcqRel);
+            let (graph, done) = (graph.clone(), busy.clone());
+            let spawned = std::thread::Builder::new().name("graph-viewer".into()).spawn(move || {
+                serve_viewer(&stream, &graph);
+                done.fetch_sub(1, Ordering::AcqRel);
+            });
+            if spawned.is_err() {
+                busy.fetch_sub(1, Ordering::AcqRel);
+            }
         }
     });
     Ok(())
+}
+
+/// Answers one viewer request.
+fn serve_viewer(stream: &std::net::TcpStream, graph: &SharedGraph) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let _ = stream.set_read_timeout(Some(VIEWER_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(VIEWER_TIMEOUT));
+    let mut reader = BufReader::new(stream.take(MAX_REQUEST_BYTES));
+    let mut line = String::new();
+    if reader.read_line(&mut line).is_err() || !line.ends_with('\n') {
+        return;
+    }
+    let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
+    let json = graph.lock().map(|g| g.clone()).unwrap_or_default();
+    let (status, kind, body) = match path.as_str() {
+        "/graph.json" => ("200 OK", "application/json", json),
+        "/" | "/index.html" => {
+            let page = sigma_core::inspect::live_viewer("graph.json", 1000, &json);
+            ("200 OK", "text/html; charset=utf-8", page)
+        }
+        _ => ("404 Not Found", "text/plain", "not found".to_string()),
+    };
+    let mut out = stream;
+    let _ = write!(
+        out,
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
 }
 
 /// Renders a graph snapshot in the format the file extension names.
@@ -236,6 +291,62 @@ fn print_trace(trace: &sigma_core::inspect::MessageTrace) {
     for (name, belief) in &trace.beliefs {
         let values: Vec<String> = belief.iter().map(|x| format!("{x:.3}")).collect();
         println!("  {name}: [{}]", values.join(", "));
+    }
+}
+
+/// First wait before the same impasse is asked again (within `sigma_net::IMPASSE_TTL`, so
+/// it stays open for answers while the swarm is asked).
+const FIRST_ASK_PAUSE: std::time::Duration = std::time::Duration::from_secs(45);
+/// Longest wait between asks about an impasse nobody answers.
+const MAX_ASK_PAUSE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+/// How often the node looks for an impasse on the user's goals.
+const SEEK_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Asks the swarm for skills toward the user's goals. The goals come from the user's paired
+/// devices (or `--goal`); when the first open one has no chain of skills to an action, that
+/// impasse is broadcast, which also opens the node to answers confined to it. A new impasse
+/// is asked about at once; the same one again after a pause that doubles each time.
+struct Seeker {
+    last: Option<sigma_core::ImpasseEvent>,
+    next: std::time::Instant,
+    pause: std::time::Duration,
+}
+
+impl Seeker {
+    fn new() -> Self {
+        Self { last: None, next: std::time::Instant::now(), pause: FIRST_ASK_PAUSE }
+    }
+
+    async fn seek(&mut self, engine: &SigmaEngine, node: &SkillMeshNode) {
+        let Some((impasse, new)) = self.due(engine.detect_structural_impasse(), std::time::Instant::now()) else {
+            return;
+        };
+        if new {
+            println!("asking the swarm how to reach {} (for goal {})", impasse.missing_predicate, impasse.goal);
+        }
+        if let Err(e) = node.broadcast_impasse(impasse).await {
+            eprintln!("asking the swarm: {e}");
+        }
+    }
+
+    /// The impasse to ask about now, if any, and whether it is a new one.
+    fn due(
+        &mut self,
+        impasse: Option<sigma_core::ImpasseEvent>,
+        now: std::time::Instant,
+    ) -> Option<(sigma_core::ImpasseEvent, bool)> {
+        let Some(impasse) = impasse else {
+            self.last = None;
+            return None;
+        };
+        let again = self.last.as_ref() == Some(&impasse);
+        if again && now < self.next {
+            return None;
+        }
+        self.pause = if again { (self.pause * 2).min(MAX_ASK_PAUSE) } else { FIRST_ASK_PAUSE };
+        self.next = now + self.pause;
+        self.last = Some(impasse.clone());
+        Some((impasse, !again))
     }
 }
 
@@ -331,6 +442,15 @@ async fn main() -> Result<()> {
         println!("Documentation:       {} topics ({})", d.topics(), d.langs().join(", "));
         engine.set_docs(Some(Arc::new(d)));
     }
+    // The user's goals, from this or a paired device.
+    engine.goal_stack = store.load_goal_stack().map_err(|e| anyhow!(e))?;
+    engine.preferences = store.load_preferences().map_err(|e| anyhow!(e))?;
+    if !args.goal.is_empty() {
+        for goal in args.goal.iter().map(|g| g.trim()).filter(|g| !g.is_empty()) {
+            engine.push_goal(goal);
+        }
+        store.save_goal_stack(&engine.goal_stack).map_err(|e| anyhow!(e))?;
+    }
     if let Some(n) = args.episodic_capacity {
         engine.episodic.set_capacity(n);
         store.save_memories(&engine).map_err(|e| anyhow!(e))?;
@@ -350,6 +470,10 @@ async fn main() -> Result<()> {
     }
     // Said in conversation (see sigma_core::conversation).
     engine.load_said(&store.load_said().map_err(|e| anyhow!(e))?);
+    // Answers looked up on the web (here or on a paired device; see sigma_core::web).
+    engine.load_learned(&store.load_learned().map_err(|e| anyhow!(e))?);
+    // Facts added to the installed knowledge bases (see sigma_core::activation).
+    store.restore_facts(&mut engine, &identity).map_err(|e| anyhow!(e))?;
     for path in &args.tell_file {
         let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let (mut told, mut failed) = (0, 0);
@@ -466,12 +590,23 @@ async fn main() -> Result<()> {
     if !devices.is_empty() {
         println!("synced with {reached}/{} paired device(s)", devices.len());
     }
+    println!("Goals:               {}", engine.goal_stack.len());
+    let mut seeker = Seeker::new();
+    let mut seek_tick = tokio::time::interval(SEEK_EVERY);
+    let mut strangers = telegram::Strangers::default();
 
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
+            _ = seek_tick.tick() => seeker.seek(&engine, &node).await,
             Some(skill) = node.downloaded_skills.recv() => {
-                // Already signature- and bounds-checked by sigma-net; compile checks again.
+                // Already checked by sigma-net (an answer to an open impasse, from an admitted
+                // author, under a name no other author holds); compile checks it again.
+                let held = store.skill_author(&skill.skill_name).map_err(|e| anyhow!(e))?;
+                if held.is_some_and(|a| a != skill.author_pubkey) {
+                    eprintln!("skipping skill {}: the name is another author's", skill.skill_name);
+                    continue;
+                }
                 if let Err(e) = engine.compile_skill(skill.clone()) {
                     eprintln!("skipping skill {}: {e}", skill.skill_name);
                     continue;
@@ -480,13 +615,20 @@ async fn main() -> Result<()> {
                 println!("learned {} v{} from {}", skill.skill_name, skill.version, &crypto::to_hex(&skill.author_pubkey)[..12]);
                 refresh(&engine);
                 node.publish_local_skill(skill)?;
+                // The chain may now reach further, to the next missing link.
+                seeker.seek(&engine, &node).await;
             }
             Some(report) = node.synced.recv() => {
                 let compiled = store.refresh_engine(&mut engine, &report).map_err(|e| anyhow!(e))?;
                 for skill in compiled.into_iter().filter(sigma_core::substate::offered_to_peers) {
                     node.publish_local_skill(skill)?;
                 }
+                // Skills a paired device deleted or quarantined are no longer offered.
+                node.retain_offered(|s| {
+                    engine.skills().iter().any(|e| e.skill_name == s.skill_name && e.author_pubkey == s.author_pubkey)
+                });
                 refresh(&engine);
+                seeker.seek(&engine, &node).await;
                 let from = &crypto::to_hex(&report.from)[..12];
                 println!("synced {} change(s) from device {from}", report.changed.len() + report.memories_changed as usize);
             }
@@ -494,9 +636,11 @@ async fn main() -> Result<()> {
                 let Some(bot) = bot.clone() else { continue };
                 let text = if bot.allows(message.chat) {
                     telegram::reply(&mut engine, &store, &message.text)
-                } else {
+                } else if strangers.should_tell(message.chat, std::time::Instant::now()) {
                     println!("Telegram chat {} is not allowed (--telegram-chat {0} allows it)", message.chat);
                     telegram::not_allowed(message.chat)
+                } else {
+                    continue;
                 };
                 tokio::spawn(async move {
                     if let Err(e) = bot.send(message.chat, &text).await {
@@ -508,4 +652,40 @@ async fn main() -> Result<()> {
     }
     println!("shutting down");
     node.shutdown().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sigma_core::{ImpasseEvent, PredicateRole};
+    use std::time::{Duration, Instant};
+
+    fn impasse(missing: &str) -> Option<ImpasseEvent> {
+        Some(ImpasseEvent { goal: "g".into(), missing_predicate: missing.into(), role: PredicateRole::Subgoal })
+    }
+
+    #[test]
+    fn a_new_impasse_is_asked_at_once_and_the_same_one_ever_less_often() {
+        let mut seeker = Seeker::new();
+        let t = Instant::now();
+        assert_eq!(seeker.due(impasse("a"), t), Some((impasse("a").unwrap(), true)));
+        assert_eq!(seeker.due(impasse("a"), t + Duration::from_secs(10)), None);
+        // Still within the impasse's time open for answers.
+        assert!(FIRST_ASK_PAUSE < sigma_net::IMPASSE_TTL);
+        assert_eq!(seeker.due(impasse("a"), t + FIRST_ASK_PAUSE), Some((impasse("a").unwrap(), false)));
+        assert_eq!(seeker.due(impasse("a"), t + FIRST_ASK_PAUSE * 2), None);
+        assert!(seeker.due(impasse("a"), t + FIRST_ASK_PAUSE * 3).is_some());
+        // A skill arrived and the chain stops at the next link: asked at once.
+        assert_eq!(seeker.due(impasse("b"), t + FIRST_ASK_PAUSE * 3), Some((impasse("b").unwrap(), true)));
+        // The pause stops growing.
+        let mut at = t + FIRST_ASK_PAUSE * 3;
+        for _ in 0..20 {
+            at += MAX_ASK_PAUSE;
+            assert!(seeker.due(impasse("b"), at).is_some());
+        }
+        assert_eq!(seeker.pause, MAX_ASK_PAUSE);
+        // Nothing missing: nothing to ask, and a later impasse is new again.
+        assert_eq!(seeker.due(None, at), None);
+        assert_eq!(seeker.due(impasse("b"), at), Some((impasse("b").unwrap(), true)));
+    }
 }

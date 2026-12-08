@@ -255,3 +255,121 @@ fn the_host_can_declare_laws() {
     w.on = false;
     assert!(w.dynamics().is_empty());
 }
+
+/// Tea and toast: the kettle, and the toaster, which toasts what is in it two steps after it
+/// is switched on.
+fn breakfast_schemas() -> Vec<ActionSchema> {
+    vec![
+        ActionSchema::new("fill(kettle)", &[], &[("full(kettle)", 1)]),
+        ActionSchema::new("switch_on(kettle)", &[("full(kettle)", 1)], &[("on(kettle)", 1)]),
+        ActionSchema::new("add_teabag(cup)", &[], &[("teabag(cup)", 1)]),
+        ActionSchema::new("pour(kettle,cup)", &[("boiled(kettle)", 1), ("teabag(cup)", 1)], &[("tea(cup)", 1)]),
+        ActionSchema::new("load(bread)", &[], &[("in(bread,toaster)", 1)]),
+        ActionSchema::new("switch_on(toaster)", &[], &[("on(toaster)", 1)]),
+        ActionSchema::new("butter(bread)", &[("toasted(bread)", 1)], &[("buttered(bread)", 1)]),
+        ActionSchema::new(WAIT, &[], &[]),
+    ]
+}
+
+fn breakfast_dynamics() -> Dynamics {
+    let f = |a: &str| (a.to_string(), 1);
+    let mut d = kettle();
+    d.processes.push(Process {
+        conditions: vec![f("in(?1,toaster)"), f("on(toaster)")],
+        effect: f("toasted(?1)"),
+        duration: 2,
+    });
+    d
+}
+
+#[test]
+fn what_brings_a_fact_about_without_an_action() {
+    let d = breakfast_dynamics();
+    let f = |a: &str| (a.to_string(), 1);
+    assert_eq!(d.causes(&f("boiled(kettle)")), Some(vec![f("on(kettle)"), f("full(kettle)")]));
+    assert_eq!(d.causes(&f("toasted(bagel)")), Some(vec![f("in(bagel,toaster)"), f("on(toaster)")]));
+    assert_eq!(d.causes(&f("tea(cup)")), Some(Vec::new()));
+    // A law that chains through something its head does not name: what it needs is unknown.
+    let laws = Dynamics { laws: world::parse_laws("within(?x,?r) :- inside(?x,?c), within(?c,?r)."), ..d };
+    assert_eq!(laws.causes(&f("within(ring,hall)")), None);
+}
+
+#[test]
+fn two_goals_are_reached_together_while_each_waits() {
+    let d = breakfast_dynamics();
+    let schemas = breakfast_schemas();
+    let refs: Vec<&ActionSchema> = schemas.iter().collect();
+    let plan = |goal: &[&str]| {
+        let goal: Vec<(String, usize)> = goal.iter().map(|g| (g.to_string(), 1)).collect();
+        plan_in(&refs, &State::new(), &goal, &BTreeSet::new(), &d, |_, _| true).expect("a plan")
+    };
+    let tea = plan(&["tea(cup)"]);
+    let toast = plan(&["buttered(bread)"]);
+    let both = plan(&["buttered(bread)", "tea(cup)"]);
+    // The toast is made while the kettle heats: fewer steps than one after the other.
+    assert!(both.steps.len() < tea.steps.len() + toast.steps.len(), "{:?}", both.actions());
+    // Which steps lead to the toast, and which to the tea.
+    let serves = crate::planner::serving(&both, &("buttered(bread)".to_string(), 1), &d);
+    for (step, toward) in both.steps.iter().zip(&serves) {
+        let for_toast = ["load(bread)", "switch_on(toaster)", "butter(bread)"].contains(&step.action.as_str());
+        assert_eq!(*toward, for_toast, "{} in {:?}", step.action, both.actions());
+    }
+}
+
+#[test]
+fn what_the_world_model_learns_is_kept_and_reaches_paired_devices() {
+    let open = || {
+        let path = std::env::temp_dir().join(format!("sigma-world-{}.redb", rand::random::<u64>()));
+        let store = FactorStore::open(&path).unwrap();
+        let me = store.load_or_create_identity().unwrap().author_pubkey();
+        (store, me, path)
+    };
+    let (phone, pc) = (open(), open());
+    // The phone watches a kettle boil twice and is told a law.
+    let mut engine = SigmaEngine::new();
+    let truth = kettle();
+    boil_once(&mut engine.world, &truth, "kettle");
+    boil_once(&mut engine.world, &truth, "kettle");
+    engine.world.declare_law("lit(?l) :- on(?l), powered(?l).").unwrap();
+    let learned = engine.world.processes();
+    assert_eq!(learned.len(), 1);
+    phone.0.save_memories(&engine).unwrap();
+
+    // It used to live only in the running engine: a restart forgot it.
+    let mut restarted = SigmaEngine::new();
+    phone.0.restore_engine(&mut restarted).unwrap();
+    assert_eq!(restarted.world.processes(), learned);
+    assert_eq!(restarted.world.declared_laws(), engine.world.declared_laws());
+
+    // A paired device gets both, in a running engine and after its own restart.
+    let synced = phone.0.export_sync_state().unwrap();
+    assert!(synced.registers.keys().any(|k| k.starts_with(sync::keys::WORLD_PROCESS)));
+    assert!(synced.registers.keys().any(|k| k.starts_with(sync::keys::WORLD_LAW)));
+    let report = pc.0.merge_sync_state(phone.1, synced).unwrap();
+    let mut running = SigmaEngine::new();
+    pc.0.refresh_engine(&mut running, &report).unwrap();
+    assert_eq!(running.world.processes(), learned);
+    let mut s = state(&["on(lamp)", "powered(lamp)"]);
+    running.world.dynamics().close(&mut s);
+    assert!(s.contains_key("lit(lamp)"));
+    let mut after_restart = SigmaEngine::new();
+    pc.0.restore_engine(&mut after_restart).unwrap();
+    assert_eq!(after_restart.world.processes(), learned);
+    // Saving the PC's engine (which learned nothing itself) keeps what it received.
+    pc.0.save_memories(&SigmaEngine::new()).unwrap();
+    let mut again = SigmaEngine::new();
+    pc.0.restore_engine(&mut again).unwrap();
+    assert_eq!(again.world.processes(), learned);
+    assert_eq!(again.world.declared_laws().len(), 1);
+
+    // What arrives malformed is refused.
+    let mut bad = engine.world.memory();
+    bad.laws.push("nonsense".into());
+    assert!(!bad.is_valid() && !SigmaEngine::new().world.restore(&bad));
+    assert_eq!(sync::keys::world_process_effect("boiled(?1)=1"), Some(("boiled(?1)".into(), 1)));
+    assert_eq!(sync::keys::world_process_effect("=1"), None);
+    for (store, _, path) in [phone, pc] {
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+}

@@ -105,7 +105,25 @@ pub use program::{
 };
 pub use storage::FactorStore;
 pub use substate::Substate;
-pub use sync::{SyncReport, SyncState};
+pub use sync::{SyncReport, SyncState, SyncSummary};
+
+/// Predicate options and flags set with [`SigmaEngine::set_predicate_options`],
+/// [`SigmaEngine::set_replace`] and [`SigmaEngine::set_vector`].
+#[derive(Clone, Debug, Default)]
+struct ManualOptions {
+    options: HashMap<String, PredicateOptions>,
+    replace: HashSet<String>,
+    vector: HashSet<String>,
+}
+
+/// The predicate options and flags a skill's extensions carry (v3 and v4 skills).
+fn skill_extensions(skill: &Skill) -> (&[(String, PredicateOptions)], Option<&Flags>) {
+    match &skill.body {
+        SkillBody::Extended(_, x) => (&x.predicate_options, None),
+        SkillBody::Flagged(_, x, f) => (&x.predicate_options, Some(f)),
+        SkillBody::Table { .. } | SkillBody::Program(_) => (&[], None),
+    }
+}
 
 /// Largest factor value a skill may carry.
 pub const MAX_FACTOR_VALUE: f32 = 100.0;
@@ -281,6 +299,62 @@ pub struct ImpasseEvent {
     pub goal: String,
     pub missing_predicate: String,
     pub role: PredicateRole,
+}
+
+impl ImpasseEvent {
+    /// Whether `skill` answers this impasse and nothing else, so it may be accepted from an
+    /// untrusted peer while the impasse is open. It must mention the missing predicate (with
+    /// the impasse's role); its only goals may be the impasse's goal and missing predicate;
+    /// and every one of its factors must hang off the missing predicate through the skill's
+    /// own subgoals (context and action predicates end a chain, they do not link one). So a
+    /// skill cannot carry unrelated goals or rules for other situations along with the answer.
+    pub fn admits(&self, skill: &Skill) -> Result<(), &'static str> {
+        let base = |name: &str| name.split('(').next().unwrap_or(name).to_string();
+        let (goal, missing) = (base(&self.goal), base(&self.missing_predicate));
+        // Each factor's predicates (by name) and every predicate's role.
+        let (factors, roles): (Vec<Vec<String>>, HashMap<String, PredicateRole>) = match &skill.body {
+            SkillBody::Table { predicates, .. } => (
+                vec![predicates.iter().map(|p| base(&p.name)).collect()],
+                predicates.iter().map(|p| (base(&p.name), p.role)).collect(),
+            ),
+            SkillBody::Program(p) | SkillBody::Extended(p, _) | SkillBody::Flagged(p, _, _) => (
+                p.conditionals.iter().map(|c| c.patterns.iter().map(|pat| pat.predicate.clone()).collect()).collect(),
+                p.predicates.iter().map(|d| (d.name.clone(), d.role)).collect(),
+            ),
+        };
+        if roles.get(&missing) != Some(&self.role) {
+            return Err("skill does not answer the impasse");
+        }
+        if roles.iter().any(|(name, role)| *role == PredicateRole::Goal && *name != goal && *name != missing) {
+            return Err("skill carries goals beyond the impasse");
+        }
+        // Walk from the missing predicate (and the goal) through subgoals.
+        let mut reached = vec![false; factors.len()];
+        let mut frontier: Vec<String> = vec![missing.clone(), goal.clone()];
+        let mut seen: HashSet<String> = frontier.iter().cloned().collect();
+        while let Some(p) = frontier.pop() {
+            for (i, f) in factors.iter().enumerate() {
+                if reached[i] || !f.contains(&p) {
+                    continue;
+                }
+                reached[i] = true;
+                for q in f {
+                    let links = matches!(roles.get(q), Some(PredicateRole::Subgoal | PredicateRole::Goal));
+                    if links && seen.insert(q.clone()) {
+                        frontier.push(q.clone());
+                    }
+                }
+            }
+        }
+        if reached.iter().any(|r| !r) {
+            return Err("skill carries rules unrelated to the impasse");
+        }
+        let used: HashSet<&String> = factors.iter().flatten().collect();
+        if roles.keys().any(|name| !used.contains(name)) {
+            return Err("skill declares predicates it does not use");
+        }
+        Ok(())
+    }
 }
 
 /// Sigma's decision impasses.
@@ -465,8 +539,11 @@ pub struct SigmaEngine {
     decisions: u64,
     /// Preferences over operators (see [`decision`]).
     pub preferences: Vec<Preference>,
-    /// Predicate options, by predicate name (see [`PredicateOptions`]).
+    /// Predicate options, by predicate name (see [`PredicateOptions`]): those set directly
+    /// (`manual`) and those the compiled skills' extensions carry.
     options: HashMap<String, PredicateOptions>,
+    /// Options and flags set directly rather than by a skill: they stay when skills come and go.
+    manual: ManualOptions,
     /// Evidence of multi-valued predicates: the set of values that hold.
     multi: HashMap<usize, Vec<usize>>,
     /// Sum-product (marginals) or max-product (MAP) message passing.
@@ -482,6 +559,9 @@ pub struct SigmaEngine {
     pub gpu: bool,
     /// Soft evidence on the appraisal predicates from the last cycle's appraisal.
     appraisal_priors: HashMap<usize, Vec<f32>>,
+    /// Closed-world atoms whose default (0) is not assumed: withheld while a substate replays
+    /// its reasoning to find what its result depends on (see [`substate`]).
+    open_world: HashSet<usize>,
     /// Predicates (by name) whose working memory action patterns replace each cycle.
     replace: HashSet<String>,
     /// Vector predicates (by name): beliefs normalized to unit length.
@@ -546,6 +626,9 @@ pub struct SigmaEngine {
     pub schemas: planner::ActionSchemas,
     /// Whether a none impasse is settled by planning.
     pub planning: planner::Planning,
+    /// What guides plan search: the additive heuristic (fast, plans need not be the cheapest,
+    /// the default) or h_max (admissible: the cheapest plan within bounds). See [`planner`].
+    pub heuristic: planner::Heuristic,
     /// Plans only with each action's own schema, never with general ones learned across
     /// actions of the same name (see [`lifted`]). Off by default.
     pub ground_schemas_only: bool,
@@ -619,6 +702,12 @@ impl SigmaEngine {
 
     /// Adds a predicate, or checks it agrees with the one already known.
     pub fn register_predicate(&mut self, p: &PredicateSchema) -> Result<usize, &'static str> {
+        // Every inference allocates each variable's domain: an empty one has no distribution,
+        // and one past the largest factor table no skill can use (a predicate synced from a
+        // paired device is registered here too, on every start).
+        if p.domain_size == 0 || p.domain_size > MAX_TABLE_LEN {
+            return Err("predicate domain size out of bounds");
+        }
         match self.index.get(&p.name) {
             Some(&v) if self.vars[v].schema != *p => Err("predicate schema conflict"),
             Some(&v) => Ok(v),
@@ -634,8 +723,7 @@ impl SigmaEngine {
     /// older versions of it.
     pub fn compile_skill(&mut self, skill: impl Into<Skill>) -> Result<(), &'static str> {
         let skill = skill.into();
-        skill.validate()?;
-        let grounding = skill.grounding()?;
+        let grounding = skill.validate_and_ground()?;
         let conflict = |p: &PredicateSchema| self.index.get(&p.name).is_some_and(|&v| self.vars[v].schema != *p);
         let range_conflict = |(n, lo, hi): &(String, f32, f32)| {
             self.index.get(n).is_some_and(|&v| self.vars[v].range.is_some_and(|r| r != (*lo, *hi)))
@@ -648,17 +736,15 @@ impl SigmaEngine {
         if self.skill(&skill.skill_name).is_some_and(|old| old.version > skill.version) {
             return Err("stale skill version");
         }
+        // Checked against the options set directly and by other skills: a new version of a
+        // skill may change its own.
+        let others = self.options_excluding(&skill.skill_name);
         for (name, o) in &grounding.options {
-            if self.options.get(name).is_some_and(|old| old != o) {
+            if others.get(name).is_some_and(|old| old != o) {
                 return Err("predicate option conflict");
             }
         }
         self.remove_skill(&skill.skill_name);
-        for (name, o) in &grounding.options {
-            self.options.insert(name.clone(), *o);
-        }
-        self.replace.extend(grounding.flags.replace.iter().cloned());
-        self.vector.extend(grounding.flags.vector.iter().cloned());
         for p in &grounding.atoms {
             self.register_predicate(p)?;
         }
@@ -687,6 +773,7 @@ impl SigmaEngine {
             });
         }
         self.skills.push(skill);
+        self.rebuild_options();
         // Memory factors stay after the skill factors.
         self.factors.sort_by_key(|f| f.memory);
         self.apply_learned_functions();
@@ -798,6 +885,7 @@ impl SigmaEngine {
         if continuous && (options.closed_world || !options.unique) {
             return Err("a continuous predicate is open world and unique");
         }
+        self.manual.options.insert(name.to_string(), options);
         self.options.insert(name.to_string(), options);
         Ok(())
     }
@@ -817,6 +905,12 @@ impl SigmaEngine {
     fn flag(&mut self, name: &str, on: bool, replace: bool) -> Result<(), &'static str> {
         if self.vars.iter().any(|n| atom_base(&n.schema.name) == name && n.range.is_some()) {
             return Err("replace and vector apply to discrete predicates");
+        }
+        let manual = if replace { &mut self.manual.replace } else { &mut self.manual.vector };
+        if on {
+            manual.insert(name.to_string());
+        } else {
+            manual.remove(name);
         }
         let set = if replace { &mut self.replace } else { &mut self.vector };
         if on {
@@ -933,6 +1027,7 @@ impl SigmaEngine {
         self.vars[v].evidence = None;
         self.exact.remove(&v);
         self.multi.insert(v, set);
+        self.touch(v);
         Ok(())
     }
 
@@ -972,11 +1067,21 @@ impl SigmaEngine {
         Ok((((x - lo) / (hi - lo) * bins as f32).floor().max(0.0) as usize).min(bins - 1))
     }
 
-    /// Sets a continuous predicate to `x` (its region, and the exact value for particles).
+    /// Sets a continuous predicate to `x` (its region, and the exact value for the exact and
+    /// particle paths).
+    ///
+    /// Like its region, the exact value is clamped to the range `[lo, hi]`. Every function is
+    /// cut into half-open pieces `[a, b)`, so a reading at the top of the range is kept as the
+    /// largest value below `hi`: the limit from below, where the last piece ends (not a point
+    /// outside every piece, where every function would be zero).
     pub fn set_value(&mut self, name: &str, x: f32) -> Result<(), &'static str> {
         let r = self.region_of(name, x)?;
+        let v = self.index[name];
+        let (lo, hi) = self.vars[v].range.expect("region_of accepts only continuous predicates");
+        let x = x.clamp(lo, hi);
+        let x = if x >= hi { hi.next_down().max(lo) } else { x };
         self.set_evidence(name, r)?;
-        self.exact.insert(self.index[name], x);
+        self.exact.insert(v, x);
         Ok(())
     }
 
@@ -997,13 +1102,18 @@ impl SigmaEngine {
         if particles.values.len() != particles.weights.len() {
             return Err("particle values and weights differ in length");
         }
+        // Only the particles that carry weight: a non-finite value or weight among the others
+        // would otherwise reach the kernel density the particle path builds from them.
+        let mut kept = Particles { values: Vec::new(), weights: Vec::new() };
         for (&x, &w) in particles.values.iter().zip(&particles.weights) {
             if w.is_finite() && w > 0.0 {
                 dist[self.region_of(name, x)?] += w;
+                kept.values.push(x);
+                kept.weights.push(w);
             }
         }
         self.perceive(name, &dist)?;
-        self.particle_percepts.insert(self.index[name], particles.clone());
+        self.particle_percepts.insert(self.index[name], kept);
         Ok(())
     }
 
@@ -1015,7 +1125,8 @@ impl SigmaEngine {
 
     /// Posterior mean of a continuous predicate.
     pub fn expected_value(&self, name: &str) -> Option<f32> {
-        if self.particle_count.is_some() {
+        // VMP and EP run on the exact path or the grid, never on particles.
+        if self.particle_count.is_some() && !self.inference.grid_only() {
             return self.particle_belief(name).map(|p| p.mean());
         }
         let v = *self.index.get(name)?;
@@ -1028,28 +1139,17 @@ impl SigmaEngine {
         Some(self.posterior(name)?.iter().zip(&centres).map(|(p, c)| p * c).sum())
     }
 
-    /// Draws a particle message from the posterior of a continuous predicate: a region by its
-    /// probability, then a uniform point inside it. Equal weights.
+    /// Draws a particle message from the posterior of a continuous predicate, equally weighted:
+    /// resampled from the particle belief when particles are in use, else drawn from the exact
+    /// piecewise-linear density, or from the region posterior (a region by its probability,
+    /// then a uniform point inside it) on the grid.
     pub fn sample_particles(&self, name: &str, n: usize, rng: &mut impl rand::Rng) -> Option<Particles> {
-        let v = &self.vars[*self.index.get(name)?];
-        let (lo, hi) = v.range?;
-        if self.particle_count.is_some() {
+        let v = *self.index.get(name)?;
+        self.vars[v].range?;
+        if self.particle_count.is_some() && !self.inference.grid_only() {
             return Some(self.particle_belief(name)?.resample(n, rng));
         }
-        let post = self.posterior(name)?;
-        let width = (hi - lo) / post.len() as f32;
-        let values = (0..n)
-            .map(|_| {
-                let mut u: f32 = rng.gen();
-                let r = post.iter().position(|p| {
-                    u -= p;
-                    u < 0.0
-                });
-                let r = r.unwrap_or(post.len() - 1);
-                lo + (r as f32 + rng.gen::<f32>()) * width
-            })
-            .collect();
-        Some(Particles { values, weights: vec![1.0 / n.max(1) as f32; n] })
+        self.posterior_draws(v, n, rng)
     }
 
     fn centres(&self, name: &str) -> Result<Vec<f32>, &'static str> {
@@ -1274,7 +1374,7 @@ impl SigmaEngine {
                 *m = one_hot(usize::from(Some(v) == selected), m.len());
             }
         }
-        appraisal.control = selected.map_or(0.0, |v| p2[v][1]);
+        appraisal.control = selected.and_then(|v| p2[v].get(1).copied()).unwrap_or(0.0);
         let stuck = decision_impasse.as_ref().is_some_and(|d| !d.resolved && d.kind != ImpasseKind::NoChange);
         self.appraisal = self.appraise(appraisal, stuck);
         let attended_skills = match &self.attended {
@@ -1458,8 +1558,9 @@ impl SigmaEngine {
 
     /// One step of Sigma-style gradient descent on the likelihood of working memory.
     ///
-    /// As in Sigma, a learnable factor's gradient is the normalized product of its incoming
-    /// messages. The (normalized) function moves `rate` along it and is renormalized: per
+    /// A learnable factor's function moves `rate` toward the factor's belief (the normalized
+    /// product of its function and its incoming messages; see [`gradient_step`]: an EM step,
+    /// which fills in latent slots from what the function already says) and is renormalized: per
     /// configuration of the other slots when the factor has a `normal` slot (a conditional
     /// distribution), else over the whole table. Each group keeps its original total weight,
     /// so only the shape of the function is learned. With full evidence this converges to the
@@ -1485,8 +1586,15 @@ impl SigmaEngine {
                 })
                 .collect();
             // Gaussian and neural functions learn their parameters, not just their tables.
-            if let Some(ll) = self.learn_analytic(fi, rate) {
+            if let Some(ll) = self.learn_analytic(fi, rate, &inbound) {
                 log_z += ll;
+                continue;
+            }
+            // Their tables are their tabulation at every slice: a step on one factor's table
+            // alone would fork it from the function (and be undone when it is tabulated again).
+            let parametric =
+                |a: &program::Analytic| matches!(a.function, Function::Gaussian { .. } | Function::Neural(_));
+            if self.factors[fi].analytic.as_deref().is_some_and(parametric) {
                 continue;
             }
             let Some(z) = gradient_step(&mut self.factors[fi], &inbound, rate) else { continue };
@@ -1553,8 +1661,49 @@ impl SigmaEngine {
 
     fn remove_skill(&mut self, skill_name: &str) {
         self.factors.retain(|f| f.skill.skill_name != skill_name);
+        let before = self.skills.len();
         self.skills.retain(|s| s.skill_name != skill_name);
         self.initial.remove(skill_name);
+        if self.skills.len() != before {
+            // The options and flags only that skill carried go with it.
+            self.rebuild_options();
+        }
+    }
+
+    /// Removes every skill `author` signed (an author that fell into quarantine), with the
+    /// predicate options their extensions set. Returns the skills removed.
+    pub fn evict_author(&mut self, author: &[u8; 32]) -> Vec<Skill> {
+        let names: HashSet<String> =
+            self.skills.iter().filter(|s| s.author_pubkey == *author).map(|s| s.skill_name.clone()).collect();
+        let gone = self.skills.iter().filter(|s| names.contains(&s.skill_name)).map(|s| (**s).clone()).collect();
+        names.iter().for_each(|n| self.remove_skill(n));
+        self.trace = None;
+        gone
+    }
+
+    /// The predicate options set directly and by every compiled skill but `skill_name`.
+    fn options_excluding(&self, skill_name: &str) -> HashMap<String, PredicateOptions> {
+        let mut options = self.manual.options.clone();
+        for s in self.skills.iter().filter(|s| s.skill_name != skill_name) {
+            for (name, o) in skill_extensions(s).0 {
+                options.entry(name.clone()).or_insert(*o);
+            }
+        }
+        options
+    }
+
+    /// Recomputes the live predicate options and flags from those set directly and those of
+    /// the compiled skills.
+    fn rebuild_options(&mut self) {
+        self.options = self.options_excluding("");
+        self.replace = self.manual.replace.clone();
+        self.vector = self.manual.vector.clone();
+        for s in &self.skills {
+            if let Some(f) = skill_extensions(s).1 {
+                self.replace.extend(f.replace.iter().cloned());
+                self.vector.extend(f.vector.iter().cloned());
+            }
+        }
     }
 
     /// Whether factor `fi` sits out message passing: outside the attention budget, or idle
@@ -1636,7 +1785,17 @@ impl SigmaEngine {
     /// evidence. A `Condition` slot never receives messages from its factor, and an `Action`
     /// slot never sends any into it.
     fn infer(&self, clamp: impl Fn(usize) -> Option<usize>) -> Vec<Vec<f32>> {
-        let mut beliefs = self.infer_raw(clamp);
+        let mut beliefs = self.infer_raw(&clamp);
+        let exponential: Vec<usize> = if self.options.is_empty() {
+            Vec::new()
+        } else {
+            (0..self.vars.len()).filter(|&v| self.options_of(v).exponential).collect()
+        };
+        if !exponential.is_empty() {
+            for (v, b) in self.boltzmann_beliefs(&clamp, &exponential) {
+                beliefs[v] = b;
+            }
+        }
         if !self.options.is_empty() || !self.vector.is_empty() {
             for (v, b) in beliefs.iter_mut().enumerate() {
                 *b = self.shape_belief(v, std::mem::take(b));
@@ -1658,14 +1817,74 @@ impl SigmaEngine {
         self.beliefs(&prior, &msgs)
     }
 
-    /// A predicate's options applied to its belief (a distribution): exponential, then
-    /// normalized to sum 1 or, for a multi-valued or unnormalized predicate, scaled so the
-    /// largest value is 1.
+    /// The beliefs of the exponential predicates `vars` (see [`PredicateOptions::exponential`]):
+    /// the Boltzmann distribution `exp(U(x)) / Σ exp(U)` over each one's utility
+    /// `U(x) = u_0(x) + Σ_i u_i(x)`.
+    ///
+    /// The incoming terms are read as additive utilities (log-domain values), not as
+    /// probabilities: `u_0` is what working memory says of the predicate (a percept's values;
+    /// a value that evidence or a clamp rules out gets `−∞`), and each factor's `u_i(x)` is its
+    /// expected value at `x`, `Σ f(x, y) Π_j q_j(y_j)` over the other slots' cavities `q_j` (the
+    /// maximum instead under max-product), left unnormalized so its scale is the utility's.
+    /// Exponentiating the normalized product of the messages instead, as this once did,
+    /// multiplied the utilities rather than adding them and squashed them into `[0, 1]` first,
+    /// which flattened a peaked choice (`[0.01, 0.81]` became `[0.31, 0.69]`).
+    ///
+    /// The cavities come from the exact path when the graph has continuous variables (as region
+    /// masses, with each factor at its tabulation over the region grid), else from grid
+    /// message passing; particle inference reads exponential predicates the same way.
+    fn boltzmann_beliefs(&self, clamp: &impl Fn(usize) -> Option<usize>, vars: &[usize]) -> Vec<(usize, Vec<f32>)> {
+        let exact = self.exact_state(clamp);
+        let (prior, msgs) = match exact {
+            Some(_) => (self.grid_prior(clamp), Vec::new()),
+            None => self.propagate(clamp),
+        };
+        let maximize = self.inference == Inference::MaxProduct;
+        let slots = self.slots_by_var();
+        let cavity = |u: usize, fi: usize, j: usize| -> Vec<f32> {
+            if self.factors[fi].kinds[j] == PatternKind::Action {
+                return normalize(vec![1.0; prior[u].len()]);
+            }
+            match &exact {
+                Some(state) => state.grid_belief(self, u, Some((fi, j))),
+                None => self.belief_over(u, &prior, &msgs, Some((fi, j)), &slots[u]),
+            }
+        };
+        vars.iter()
+            .map(|&v| {
+                let mut utility: Vec<f64> =
+                    prior[v].iter().map(|&p| if p > 0.0 { p as f64 } else { f64::NEG_INFINITY }).collect();
+                for &(fi, s) in &slots[v] {
+                    let f = &self.factors[fi];
+                    if self.masked(fi) || f.kinds[s] == PatternKind::Condition {
+                        continue;
+                    }
+                    let cavities: Vec<Vec<f32>> =
+                        (0..f.vars.len()).map(|j| if j == s { Vec::new() } else { cavity(f.vars[j], fi, j) }).collect();
+                    let mut u = vec![0.0f64; utility.len()];
+                    for_each_indexed(&f.table, |idx, w| {
+                        let q = (0..idx.len())
+                            .filter(|&j| j != s)
+                            .fold(w as f64, |acc, j| acc * cavities[j][idx[j]] as f64);
+                        u[idx[s]] = if maximize { u[idx[s]].max(q) } else { u[idx[s]] + q };
+                    });
+                    utility.iter_mut().zip(u).for_each(|(a, b)| *a += b);
+                }
+                let top = utility.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let b = if top.is_finite() {
+                    utility.iter().map(|&x| (x - top).exp() as f32).collect()
+                } else {
+                    vec![1.0; utility.len()]
+                };
+                (v, normalize(b))
+            })
+            .collect()
+    }
+
+    /// A predicate's options applied to its belief (a distribution; an exponential predicate's
+    /// is already its Boltzmann distribution, see [`Self::boltzmann_beliefs`]): normalized to
+    /// sum 1 or, for a multi-valued or unnormalized predicate, scaled so the largest value is 1.
     fn shape_belief(&self, v: usize, mut b: Vec<f32>) -> Vec<f32> {
-        let o = self.options_of(v);
-        if o.exponential {
-            b.iter_mut().for_each(|x| *x = x.exp());
-        }
         if self.is_vector(v) {
             let n = b.iter().map(|x| x * x).sum::<f32>().sqrt();
             if n > 0.0 && n.is_finite() {
@@ -1673,6 +1892,7 @@ impl SigmaEngine {
             }
             return b;
         }
+        let o = self.options_of(v);
         if o.normalize && o.unique {
             return normalize(b);
         }
@@ -1716,7 +1936,7 @@ impl SigmaEngine {
         if let Some(p) = self.percepts.get(&v).or_else(|| self.appraisal_priors.get(&v)) {
             return p.clone();
         }
-        if self.vars[v].range.is_none() && self.options_of(v).closed_world {
+        if self.vars[v].range.is_none() && self.options_of(v).closed_world && !self.open_world.contains(&v) {
             return one_hot(0, d);
         }
         vec![1.0; d]
@@ -1724,20 +1944,33 @@ impl SigmaEngine {
 
     /// Loopy sum-product over `tables` (one per factor, indexed like `prior`'s domains).
     fn message_passing(&self, prior: &[Vec<f32>], tables: &[&ArrayD<f32>]) -> Vec<Vec<Vec<f32>>> {
-        self.message_passing_traced(prior, tables, None)
+        self.message_passing_traced(prior, tables, None, None)
     }
 
     /// [`Self::message_passing`], recording each sweep's largest change and the messages that
     /// changed in it into `trace` (see [`inspect`]).
+    ///
+    /// `base` is, per variable, what an `Action` slot sends into its factor in place of the
+    /// variable's belief: the base measure that "no information" means over the variable's
+    /// domain. On the grid (`None`) that is uniform over the values or the equal-width regions;
+    /// over particles it is the importance weight of each particle, since a sum over particles
+    /// drawn from a proposal `q` estimates an integral only with weights `1/q`.
+    ///
+    /// Updates are damped adaptively (see [`Damping`]): geometrically, in log space, for
+    /// variational messages and EP's messages into continuous variables (the natural
+    /// parameters of the messages' exponential family, so a damped EP message stays a
+    /// Gaussian quotient), and linearly for sum- and max-product.
     pub(crate) fn message_passing_traced(
         &self,
         prior: &[Vec<f32>],
         tables: &[&ArrayD<f32>],
+        base: Option<&[Vec<f32>]>,
         mut trace: Option<&mut inspect::Recorder>,
     ) -> Vec<Vec<Vec<f32>>> {
         let fixed = prior;
         let uniforms: Vec<Vec<f32>> = prior.iter().map(|p| normalize(vec![1.0; p.len()])).collect();
         let uniform = |v: usize| uniforms[v].clone();
+        let unobserved = |v: usize| base.map_or_else(|| uniform(v), |b| b[v].clone());
         let mut msgs: Vec<Vec<Vec<f32>>> =
             self.factors.iter().map(|f| f.vars.iter().map(|&v| uniform(v)).collect()).collect();
         // Slots over multi-valued predicates, which are maximized over (Sigma's universal).
@@ -1778,7 +2011,7 @@ impl SigmaEngine {
                 .map(|(s, &v)| {
                     let c = cav[v].as_ref().expect("a variable of an active factor has cavities");
                     match f.kinds[s] {
-                        PatternKind::Action => uniform(v),
+                        PatternKind::Action => unobserved(v),
                         // Mean field: the other variables' whole beliefs, not cavities.
                         _ if variational => c.full(),
                         _ => c.without(slot_pos[fi][s]),
@@ -1794,6 +2027,7 @@ impl SigmaEngine {
                 gpu::Sweep::new(tables, &domains)
             })
             .flatten();
+        let mut damping = Damping::default();
         for _ in 0..BP_ITERS {
             // On the GPU: incoming messages here, the factor products there, normalized here.
             #[cfg(feature = "gpu")]
@@ -1865,7 +2099,15 @@ impl SigmaEngine {
                                                 .filter(|&j| j != s)
                                                 .fold(w, |acc, j| acc * inbound[j][idx[j]]);
                                         });
-                                        return self.ep_project(f.vars[s], &inbound[s], normalize(out));
+                                        // The cavity is the variable's belief without this
+                                        // factor, on an `Action` slot too: its belief does not
+                                        // flow into the factor there, but the message still
+                                        // meets it in the variable's belief.
+                                        let cavity = cav[f.vars[s]]
+                                            .as_ref()
+                                            .expect("a variable of an active factor has cavities")
+                                            .without(slot_pos[fi][s]);
+                                        return self.ep_project(f.vars[s], &cavity, normalize(out));
                                     }
                                     if maximize {
                                         // Max-product: every other slot is maximized over.
@@ -1920,12 +2162,36 @@ impl SigmaEngine {
                 },
                 |all| all.into_iter().map(Some).collect(),
             );
+            // The largest change the undamped update makes: the residual, which decides
+            // convergence.
             let delta = next
                 .iter()
                 .zip(&msgs)
                 .filter_map(|(n, m)| n.as_ref().map(|n| (n, m)))
                 .flat_map(|(n, m)| n.iter().flatten().zip(m.iter().flatten()))
                 .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+            damping.observe(f64::from(delta), f64::from(BP_TOLERANCE));
+            let next: Vec<Option<Vec<Vec<f32>>>> = if damping.share > 0.0 {
+                let t = damping.share as f32;
+                next.into_iter()
+                    .zip(&msgs)
+                    .zip(&self.factors)
+                    .map(|((n, old), f)| {
+                        n.map(|n| {
+                            n.into_iter()
+                                .zip(old)
+                                .zip(&f.vars)
+                                .map(|((n, o), &v)| {
+                                    let log_space = variational || (ep && self.vars[v].range.is_some());
+                                    damp_grid(n, o, t, log_space)
+                                })
+                                .collect()
+                        })
+                    })
+                    .collect()
+            } else {
+                next
+            };
             if let Some(t) = trace.as_deref_mut() {
                 let full: Vec<Vec<Vec<f32>>> =
                     next.iter().zip(&msgs).map(|(n, m)| n.clone().unwrap_or_else(|| m.clone())).collect();
@@ -2011,44 +2277,53 @@ impl SigmaEngine {
 }
 
 /// One gradient step on factor `f` given its incoming messages `inbound` (one per slot): the
-/// normalized function moves `rate` along the normalized product of the messages, then each
-/// group of entries normalized together (per row of the `normal` slot, else the whole table)
-/// is renormalized and keeps its total weight. Returns the local partition function before the
-/// step, or `None` when it is zero.
+/// normalized function moves `rate` toward the factor's belief, then each group of entries
+/// normalized together (per row of the `normal` slot, else the whole table) is renormalized and
+/// keeps its total weight. Returns the local partition function before the step, or `None`
+/// when it is zero.
+///
+/// The factor's belief `b(x) = f(x) q(x) / Z`, with `q(x) = Π_j m_{j→f}(x_j)` and
+/// `Z = Σ_x f(x) q(x)`, is the posterior over the factor's configurations: the expected
+/// sufficient statistics of EM, and the gradient of `log Z` with respect to `log f`. It
+/// includes `f` itself, so a slot whose variable is latent (a uniform incoming message) is
+/// filled in by what the function already says about it, and hidden values specialize; a
+/// step toward `q` alone would give every hidden value the same share whatever `f` says. With
+/// every slot observed, `q` is one configuration and both agree.
 pub(crate) fn gradient_step(f: &mut FactorNode, inbound: &[Vec<f32>], rate: f32) -> Option<f32> {
     let groups = |idx: &[usize]| -> usize {
         // Rows that are normalized together: all slots except `normal`, or one group.
         f.normal.map_or(0, |n| (0..idx.len()).filter(|&j| j != n).fold(0, |a, j| a * f.table.shape()[j] + idx[j]))
     };
     let n_groups = f.normal.map_or(1, |n| f.table.len() / f.table.shape()[n]);
-    let (mut mass, mut z, mut q_sum) = (vec![0.0f32; n_groups], 0.0f32, 0.0f32);
-    let q: Vec<f32> = f
+    let (mut mass, mut z) = (vec![0.0f32; n_groups], 0.0f32);
+    let posterior: Vec<f32> = f
         .table
         .indexed_iter()
         .map(|(idx, &w)| {
             let q: f32 = idx.slice().iter().enumerate().map(|(j, &x)| inbound[j][x]).product();
             mass[groups(idx.slice())] += w;
             z += w * q;
-            q_sum += q;
-            q
+            w * q
         })
         .collect();
     if z <= 0.0 || !z.is_finite() {
         return None;
     }
-    // Step on p = w / mass, then renormalize each group and restore its mass.
+    // Step on p = w / mass toward the belief, then renormalize each group and restore its mass.
+    // A group with no mass (a row the function rules out) has no distribution to step on and
+    // no mass to restore: it stays zero (floored to `MIN_WEIGHT` below) rather than NaN.
     let mut stepped: Vec<(usize, f32)> = f
         .table
         .indexed_iter()
-        .zip(&q)
-        .map(|((idx, &w), &q)| {
+        .zip(&posterior)
+        .map(|((idx, &w), &b)| {
             let g = groups(idx.slice());
-            (g, w / mass[g] + rate * q / q_sum)
+            (g, if mass[g] > 0.0 { w / mass[g] + rate * b / z } else { 0.0 })
         })
         .collect();
     let mut sums = vec![0.0f32; n_groups];
     stepped.iter().for_each(|&(g, p)| sums[g] += p);
-    stepped.iter_mut().for_each(|(g, p)| *p = *p / sums[*g] * mass[*g]);
+    stepped.iter_mut().for_each(|(g, p)| *p = if sums[*g] > 0.0 { *p / sums[*g] * mass[*g] } else { 0.0 });
     f.table.iter_mut().zip(stepped).for_each(|(w, (_, p))| *w = p.clamp(MIN_WEIGHT, MAX_FACTOR_VALUE));
     Some(z)
 }
@@ -2237,6 +2512,61 @@ impl<'a> Cavities<'a> {
     }
 }
 
+/// Adaptive damping of synchronous message passing (on the grid and on the exact path).
+///
+/// Updates run undamped while message passing makes progress, so a tree still converges in as
+/// many sweeps as its diameter, exactly as before. Once [`DAMPING_WARM_UP`] sweeps have passed,
+/// a residual (the largest change an undamped update would make) that has not halved over the
+/// last [`DAMPING_WINDOW`] sweeps means the messages are cycling or wandering instead of
+/// settling, as synchronous loopy propagation can. From then on each update keeps a share of
+/// the old message: half at first, and a tenth more each further window without progress, up
+/// to [`MAX_DAMPING`]. Damping leaves fixed points where they are: a damped update leaves a
+/// message unchanged exactly when the undamped one does.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Damping {
+    /// Share of the old message kept by each update (0: undamped).
+    pub(crate) share: f64,
+    residuals: Vec<f64>,
+    raised_at: Option<usize>,
+}
+
+/// Sweeps before [`Damping`] judges progress: enough for a tree of that diameter to settle.
+pub(crate) const DAMPING_WARM_UP: usize = 10;
+/// Sweeps over which the residual must halve (see [`Damping`]).
+pub(crate) const DAMPING_WINDOW: usize = 5;
+/// Largest share of the old message a damped update keeps.
+pub(crate) const MAX_DAMPING: f64 = 0.8;
+
+impl Damping {
+    /// Takes in one sweep's residual: the largest change its undamped update makes.
+    pub(crate) fn observe(&mut self, residual: f64, tolerance: f64) {
+        let t = self.residuals.len();
+        self.residuals.push(residual);
+        let waited = self.raised_at.is_none_or(|at| t - at >= DAMPING_WINDOW);
+        if t >= DAMPING_WARM_UP && waited && residual > tolerance && residual > 0.5 * self.residuals[t - DAMPING_WINDOW]
+        {
+            self.share = if self.share == 0.0 { 0.5 } else { (self.share + 0.1).min(MAX_DAMPING) };
+            self.raised_at = Some(t);
+        }
+    }
+}
+
+/// A grid message damped toward the old one, keeping share `t` of it: linearly, or in log
+/// space (`new^(1-t)·old^t`). In log space a value the new message rules out stays zero, and
+/// one the old message had at zero is floored at the smallest positive value, so it recovers.
+fn damp_grid(new: Vec<f32>, old: &[f32], t: f32, log_space: bool) -> Vec<f32> {
+    let mixed = new.iter().zip(old).map(|(&n, &o)| {
+        if !log_space {
+            (1.0 - t) * n + t * o
+        } else if n > 0.0 {
+            ((1.0 - t) * n.ln() + t * o.max(f32::MIN_POSITIVE).ln()).exp()
+        } else {
+            0.0
+        }
+    });
+    normalize(mixed.collect())
+}
+
 pub(crate) fn normalize(mut v: Vec<f32>) -> Vec<f32> {
     let sum: f32 = v.iter().sum();
     if sum > 0.0 && sum.is_finite() {
@@ -2257,6 +2587,10 @@ mod tests_activation;
 #[cfg(test)]
 mod tests_affine;
 #[cfg(test)]
+mod tests_architecture;
+#[cfg(test)]
+mod tests_audit;
+#[cfg(test)]
 mod tests_autonomy;
 #[cfg(test)]
 mod tests_blocks;
@@ -2274,6 +2608,8 @@ mod tests_console;
 mod tests_continuous;
 #[cfg(test)]
 mod tests_continuous_args;
+#[cfg(test)]
+mod tests_continuous_math;
 #[cfg(test)]
 mod tests_conversation;
 #[cfg(test)]
@@ -2300,6 +2636,8 @@ mod tests_generalize;
 mod tests_gpu;
 #[cfg(test)]
 mod tests_graph_memory;
+#[cfg(test)]
+mod tests_hardening;
 #[cfg(test)]
 mod tests_hierarchy;
 #[cfg(test)]

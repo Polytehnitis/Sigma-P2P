@@ -285,3 +285,67 @@ fn common_sense_comes_after_built_in_knowledge() {
     drop(e);
     std::fs::remove_file(path).ok();
 }
+
+/// A store of `lines` (ConceptNet's CSV, not gzipped).
+fn store_of(name: &str, lines: &[String]) -> (Arc<Store>, PathBuf) {
+    let path = temp(name);
+    let bytes = lines.concat();
+    import_conceptnet(bytes.as_bytes(), false, &path, &Limits::default(), None, &mut |_| true).unwrap();
+    (Arc::new(Store::open(&path, 1 << 20).unwrap()), path)
+}
+
+/// One word in two WordNet senses is one concept, but a chain of "is a" links stays in one
+/// sense: a riverbank is the river's bank, so it is not a financial institution and does not
+/// lend money, though a bank (in the other sense) is and does.
+#[test]
+fn inheritance_keeps_to_one_sense_of_a_word() {
+    assert_eq!(concept_sense("/c/en/bank/n/wn/group"), Some("group"));
+    assert_eq!(concept_sense("/c/en/bank/n"), None);
+    assert_eq!(concept_sense("/c/en/bank"), None);
+    let (s, path) = store_of(
+        "senses",
+        &[
+            line("IsA", "/c/en/riverbank/n/wn/object", "/c/en/bank/n/wn/object", 2.0),
+            line("IsA", "/c/en/bank/n/wn/object", "/c/en/slope/n/wn/object", 2.0),
+            line("IsA", "/c/en/bank/n/wn/group", "/c/en/financial_institution/n/wn/group", 2.0),
+            line("CapableOf", "/c/en/bank/n/wn/group", "/c/en/lend_money", 2.0),
+            line("IsA", "/c/en/slope/n/wn/object", "/c/en/land/n/wn/object", 2.0),
+            // No senses at all: followed whatever sense the chain is in.
+            line("IsA", "/c/en/land", "/c/en/place", 2.0),
+        ],
+    );
+    assert_eq!(s.senses("bank", Rel::IsA, "slope"), (Some("object".into()), Some("object".into())));
+    assert_eq!(s.is_a("riverbank", "slope"), Some(vec!["riverbank".into(), "bank".into(), "slope".into()]));
+    assert_eq!(s.is_a("riverbank", "financial institution"), None, "the money bank's parent");
+    assert_eq!(s.inherited("riverbank", Rel::CapableOf, "lend money"), None, "what the money bank does");
+    assert!(s.is_a("riverbank", "land").is_some());
+    // Asked about the word itself, every sense counts.
+    assert!(s.is_a("bank", "financial institution").is_some());
+    assert!(s.is_a("bank", "slope").is_some());
+    assert_eq!(s.inherited("bank", Rel::CapableOf, "lend money"), Some(vec!["bank".into()]));
+    drop(s);
+    std::fs::remove_file(path).ok();
+}
+
+/// When the longest subject a question could have says nothing, a shorter one is tried: "can
+/// a cat walk on a fence?" is about a cat, not a catwalk.
+#[test]
+fn a_shorter_subject_is_tried_when_the_longest_says_nothing() {
+    let (s, path) = store_of(
+        "subjects",
+        &[
+            line("IsA", "/c/en/cat_walk", "/c/en/walkway", 2.0),
+            line("CapableOf", "/c/en/cat", "/c/en/walk_on_a_fence", 2.0),
+            line("IsA", "/c/en/ice_cream", "/c/en/dessert", 2.0),
+            line("HasProperty", "/c/en/ice", "/c/en/cold", 2.0),
+            line("IsA", "/c/en/cold", "/c/en/temperature", 2.0),
+        ],
+    );
+    let mut e = SigmaEngine::new();
+    e.set_commonsense(Some(s));
+    let a = |q: &str| e.answer_commonsense(q).unwrap_or_else(|| format!("(none for {q})"));
+    assert_eq!(a("can a cat walk on a fence?"), "Yes, a cat can. (from ConceptNet)");
+    assert_eq!(a("is a cat walk a walkway?"), "Yes, a cat walk is a walkway. (from ConceptNet)");
+    drop(e);
+    std::fs::remove_file(path).ok();
+}

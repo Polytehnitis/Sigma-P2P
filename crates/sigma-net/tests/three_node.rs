@@ -19,6 +19,8 @@ async fn node(lookup: &MemoryLookup, bootstrap: Vec<EndpointId>) -> (SkillMeshNo
     let dir = std::env::temp_dir().join(format!("sigma-net-{}", rand_suffix()));
     std::fs::create_dir_all(&dir).unwrap();
     let store = Arc::new(FactorStore::open(dir.join("sigma_memory.redb")).unwrap());
+    // Strangers admit each other by proof of work; a light one keeps the tests fast.
+    store.set_proof_bits(8);
     let identity = store.load_or_create_identity().unwrap();
     let builder = Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Disabled).address_lookup(lookup.clone());
     let node = SkillMeshNode::spawn_with(builder, SWARM, bootstrap, store).await.unwrap();
@@ -159,6 +161,69 @@ async fn conditional_skill_crosses_the_mesh() {
     engine.push_goal("Tidy(office)");
     resolve_impasse(&mut a, &mut engine, "tidy-rooms").await;
     assert_eq!(engine.cognitive_cycle().selected_action.as_deref(), Some("Vacuum(office)"));
+    for n in [a, b] {
+        n.shutdown().await.unwrap();
+    }
+}
+
+/// Skills that ride along with an answer (another goal, rules for other situations), and
+/// skills nobody asked for, are refused; the peer that sent them is hung up on.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_skills_confined_to_an_open_impasse_are_accepted() {
+    let lookup = MemoryLookup::new();
+    let (mut a, _) = node(&lookup, vec![]).await;
+    let (b, b_id) = node(&lookup, vec![a.node_id()]).await;
+    let goal = PredicateSchema::binary("GoalBackup", Goal);
+    // Mentions the missing goal, but carries a second goal with its own action.
+    let piggy = signed(
+        &b_id,
+        "backup-and-transfer",
+        vec![
+            goal.clone(),
+            PredicateSchema::binary("GoalTransfer", Goal),
+            PredicateSchema::binary("ActionSend", Action),
+        ],
+        vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 50.0],
+    );
+    b.publish_local_skill(piggy).unwrap();
+    wait_for("gossip neighbor", || a.neighbor_count() >= 1).await;
+
+    // b holds no confined answer, so it offers nothing.
+    let impasse =
+        sigma_core::ImpasseEvent { goal: "GoalBackup".into(), missing_predicate: "GoalBackup".into(), role: Goal };
+    for _ in 0..3 {
+        a.broadcast_impasse(impasse.clone()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    assert_eq!(a.open_impasses(), std::slice::from_ref(&impasse));
+
+    // Pushed anyway, straight to a: refused.
+    let conn = b.endpoint().connect(a.node_id(), sigma_net::SKILL_EXCHANGE_ALPN).await.unwrap();
+    let verdict = |message: sigma_net::DirectSkillMessage| {
+        let conn = conn.clone();
+        async move {
+            let (mut send, mut recv) = conn.open_bi().await?;
+            send.write_all(&postcard::to_allocvec(&message)?).await?;
+            send.finish()?;
+            anyhow::Ok(recv.read_to_end(64).await?)
+        }
+    };
+    let piggy = signed(
+        &b_id,
+        "backup-and-transfer",
+        vec![
+            goal.clone(),
+            PredicateSchema::binary("GoalTransfer", Goal),
+            PredicateSchema::binary("ActionSend", Action),
+        ],
+        vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 50.0],
+    );
+    assert_eq!(verdict(sigma_core::Skill::from(piggy).into()).await.unwrap(), b"rejected");
+    // The connection is closed after a rejected skill.
+    let fine =
+        signed(&b_id, "backup", vec![goal, PredicateSchema::binary("ActionMount", Action)], vec![1.0, 1.0, 1.0, 5.0]);
+    assert!(verdict(sigma_core::Skill::from(fine).into()).await.is_err());
+    assert!(timeout(Duration::from_millis(500), a.downloaded_skills.recv()).await.is_err(), "nothing passed on");
     for n in [a, b] {
         n.shutdown().await.unwrap();
     }

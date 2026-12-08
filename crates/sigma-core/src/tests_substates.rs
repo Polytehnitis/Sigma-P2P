@@ -389,3 +389,22 @@ fn traced_chunks_test_what_the_result_depends_on() {
     dark.compile_skill(signed_chunk).unwrap();
     assert!(dark.cognitive_cycle().decision_impasse.is_some());
 }
+
+#[test]
+fn a_traced_chunk_is_not_made_once_a_fact_it_needs_is_withdrawn() {
+    let id = NodeIdentity::generate();
+    let mut engine = powered(&id, 1, 1);
+    let mut out = engine.cognitive_cycle();
+    for _ in 0..crate::substate::MAX_HORIZON {
+        if out.chunk.is_some() {
+            break;
+        }
+        out = engine.cognitive_cycle();
+    }
+    assert!(out.chunk.is_some(), "chunked while the power was seen on");
+    let (ready, a) = (engine.index["Ready"], engine.index["A"]);
+    assert!(engine.chunk(ready, a).is_some());
+    // The result was traced to Power=1; with Power no longer observed there is no rule to make.
+    engine.clear_evidence("Power");
+    assert_eq!(engine.chunk(ready, a), None);
+}

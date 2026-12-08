@@ -73,11 +73,11 @@ pub const MAX_PERCEPTION_MODELS: usize = 64;
 pub const EPISODE: &str = "@Episode";
 pub const REWARDED: &str = "@Rewarded";
 pub const CATEGORY: &str = "@Category";
-const EPISODIC_SKILL: &str = "@episodic";
+pub(crate) const EPISODIC_SKILL: &str = "@episodic";
 const SEMANTIC_SKILL: &str = "@semantic";
 pub(crate) const MODEL_SKILL: &str = "@models";
 pub(crate) const PERCEPTION_SKILL: &str = "@perception";
-const UTILITY_SKILL: &str = "@utility";
+pub(crate) const UTILITY_SKILL: &str = "@utility";
 
 /// The predicate predicting `p`'s value after action `a`.
 pub fn next_name(p: &str, a: &str) -> String {
@@ -566,9 +566,14 @@ impl SigmaEngine {
         let rewarded = self.internal_var(REWARDED, 2)?;
         let clock = window.last().map_or(0, |e| e.time);
         let mut b = Builder::new(EPISODIC_SKILL);
-        // Recency prior; empty slots get no mass.
+        // Recency prior; empty slots get no mass. A kept episode keeps some, however old (a
+        // merge can bring in one more than ~10,400 cycles older, where `exp` reaches 0 in f32).
         let prior: Vec<f32> = (0..EPISODE_SLOTS)
-            .map(|i| window.get(i).map_or(0.0, |e| (-RECENCY * clock.saturating_sub(e.time) as f32).exp()))
+            .map(|i| {
+                window
+                    .get(i)
+                    .map_or(0.0, |e| (-RECENCY * clock.saturating_sub(e.time) as f32).exp().max(f32::MIN_POSITIVE))
+            })
             .collect();
         b.add(vec![ep], vec![PatternKind::Condact], &[EPISODE_SLOTS], prior, None);
         // `@Rewarded`: was the episode's decision rewarded?
@@ -797,15 +802,20 @@ impl SigmaEngine {
     /// Backed-up utilities of the current state: a factor `[1, exp(Q(s, a))]` on each action
     /// with a utility here (learned for this state, or carried by its features).
     fn utility_factors(&mut self) -> Option<Builder> {
-        let state = self.state_key();
-        let features = self.q_features();
+        let (state, features) = (self.state_key(), self.q_features());
+        self.utility_factors_for(&state, &features)
+    }
+
+    /// The factors of [`Self::utility_factors`] for the state `state` with `features`, which
+    /// need not be the current one (a substate replaying its reasoning without some facts).
+    pub(crate) fn utility_factors_for(&self, state: &str, features: &[String]) -> Option<Builder> {
         let mut b = Builder::new(UTILITY_SKILL);
         for v in 0..self.vars.len() {
             let s = &self.vars[v].schema;
             if s.role != PredicateRole::Action || internal(&s.name) {
                 continue;
             }
-            let q = self.models.q_value(&s.name, &state, &features);
+            let q = self.models.q_value(&s.name, state, features);
             if q != 0.0 {
                 b.add(vec![v], vec![PatternKind::Condact], &[2], vec![1.0, q.exp()], None);
             }

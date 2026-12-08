@@ -72,10 +72,6 @@ pub struct MindModel {
 pub struct JointModel {
     /// One prediction per agent, in the order given.
     pub agents: Vec<MindModel>,
-    /// Best-response rounds run.
-    pub rounds: usize,
-    /// No agent's prediction changed in the last round.
-    pub converged: bool,
     /// Variables in the joint graph.
     pub variables: usize,
     /// `Does(other,a)` atoms tied to the other agent's action.
@@ -145,17 +141,17 @@ impl SigmaEngine {
     /// `Does(other,a)` is tied by a near-hard factor to the other agent's action `a`, so what
     /// one agent believes about another follows from the other's own model in the same graph.
     ///
-    /// Each agent then decides on the joint graph with its own goals and observations (and every
-    /// agent's observations of shared variables), choosing only among its own actions, while
-    /// the others' predicted actions stand as evidence. This repeats
-    /// (best response) until no prediction changes or `rounds` rounds have run. Nested
-    /// [`OtherAgent::models`] are not used: the joint graph takes their place.
-    pub fn model_agents_jointly(
-        &self,
-        others: &[OtherAgent],
-        shared: &[&str],
-        rounds: usize,
-    ) -> Result<JointModel, &'static str> {
+    /// The prediction is **joint inference**, not a round of best responses: every agent's
+    /// goals are desired at once, every agent's observations are evidence (and what any agent
+    /// observes of a shared variable holds for all), and no agent's action is fixed. Message
+    /// passing over that one graph gives the posterior of every agent's actions together; what
+    /// one agent believes another will do is the other's own action posterior in it, carried
+    /// over the `Does` ties. Each agent's decision is then read off that posterior with its
+    /// own decision cycle (its goals stacked and subgoaled, choosing only among its own
+    /// actions); the other agents' actions are not its to choose, so they are inferred, never
+    /// clamped, and their goals stay desired. Nested [`OtherAgent::models`] are not used: the
+    /// joint graph takes their place.
+    pub fn model_agents_jointly(&self, others: &[OtherAgent], shared: &[&str]) -> Result<JointModel, &'static str> {
         let names: HashSet<&str> = others.iter().map(|o| o.name.as_str()).collect();
         if names.len() != others.len() || names.iter().any(|n| n.is_empty() || n.contains('.')) {
             return Err("agents need distinct names without dots");
@@ -257,67 +253,62 @@ impl SigmaEngine {
                 a
             })
             .collect();
-        let mut predicted: Vec<Option<String>> = vec![None; others.len()];
-        let mut models: Vec<MindModel> = Vec::new();
-        let (mut done, mut converged) = (0, false);
-        while done < rounds.max(1) {
-            done += 1;
-            let mut next = predicted.clone();
-            models.clear();
-            for (i, other) in others.iter().enumerate() {
-                let mut e = SigmaEngine {
-                    vars: joint.vars.clone(),
-                    index: joint.index.clone(),
-                    factors: joint.factors.clone(),
-                    skills: joint.skills.clone(),
-                    initial: joint.initial.clone(),
-                    ..SigmaEngine::default()
-                };
-                for (k, acts) in actions.iter().enumerate().filter(|&(k, _)| k != i) {
-                    for (j, name) in acts {
-                        // Another agent's actions are not ours to choose; its prediction is evidence.
-                        e.vars[*j].schema.role = PredicateRole::Context;
-                        if let Some(p) = &predicted[k] {
-                            e.vars[*j].evidence = Some(usize::from(p == name));
-                        }
-                    }
+        // Each agent's goals, as joint variables.
+        let goals: Vec<Vec<usize>> = others
+            .iter()
+            .zip(&own)
+            .map(|(o, mine)| o.goals.iter().filter_map(|g| mine.get(g).copied()).collect())
+            .collect();
+        let mut models: Vec<MindModel> = Vec::with_capacity(others.len());
+        for (i, other) in others.iter().enumerate() {
+            let mut e = SigmaEngine {
+                vars: joint.vars.clone(),
+                index: joint.index.clone(),
+                factors: joint.factors.clone(),
+                skills: joint.skills.clone(),
+                initial: joint.initial.clone(),
+                ..SigmaEngine::default()
+            };
+            for (k, acts) in actions.iter().enumerate().filter(|&(k, _)| k != i) {
+                // Another agent's actions are not ours to choose: they are inferred with the rest.
+                for (j, _) in acts {
+                    e.vars[*j].schema.role = PredicateRole::Context;
                 }
-                // What any agent observes of the shared world holds for all; the rest is its own.
-                for (k, o) in others.iter().enumerate() {
-                    for (name, x) in o.evidence.iter().filter(|(n, _)| k == i || is_shared(n)) {
-                        e.vars[own[k][name]].evidence = Some(*x);
-                    }
+                // Its goals are its own to pursue: desired, as ours are, not assumed unwanted.
+                for &g in goals[k].iter().filter(|g| !goals[i].contains(g)) {
+                    e.vars[g].schema.role = PredicateRole::Context;
+                    e.percepts.insert(g, crate::one_hot(1, e.vars[g].schema.domain_size));
                 }
-                for g in &other.goals {
-                    let name = e.vars[own[i][g]].schema.name.clone();
-                    e.push_goal(&name);
-                }
-                let out = e.cognitive_cycle();
-                let prefix = format!("{}.", other.name);
-                let unprefix = |n: &str| n.strip_prefix(&prefix).unwrap_or(n).to_string();
-                let mine: HashSet<String> =
-                    actions[i].iter().map(|(j, _)| joint.vars[*j].schema.name.clone()).collect();
-                next[i] = out.selected_action.as_deref().filter(|a| mine.contains(*a)).map(unprefix);
-                models.push(MindModel {
-                    agent: other.name.clone(),
-                    predicted_action: next[i].clone(),
-                    action_beliefs: out
-                        .beliefs
-                        .into_iter()
-                        .filter(|(n, _)| mine.contains(n))
-                        .map(|(n, p)| (unprefix(&n), p.get(1).copied().unwrap_or(0.0)))
-                        .collect(),
-                    nested: Vec::new(),
-                });
             }
-            let same = next == predicted;
-            predicted = next;
-            if same {
-                converged = true;
-                break;
+            // Every agent's observations are evidence: of its own variables (what the others'
+            // actions are inferred from), and of the shared world, which holds for all.
+            for (k, o) in others.iter().enumerate() {
+                for (name, x) in &o.evidence {
+                    e.vars[own[k][name]].evidence = Some(*x);
+                }
             }
+            for g in &other.goals {
+                let name = e.vars[own[i][g]].schema.name.clone();
+                e.push_goal(&name);
+            }
+            let out = e.cognitive_cycle();
+            let prefix = format!("{}.", other.name);
+            let unprefix = |n: &str| n.strip_prefix(&prefix).unwrap_or(n).to_string();
+            let mine: HashSet<String> = actions[i].iter().map(|(j, _)| joint.vars[*j].schema.name.clone()).collect();
+            let predicted = out.selected_action.as_deref().filter(|a| mine.contains(*a)).map(unprefix);
+            models.push(MindModel {
+                agent: other.name.clone(),
+                predicted_action: predicted,
+                action_beliefs: out
+                    .beliefs
+                    .into_iter()
+                    .filter(|(n, _)| mine.contains(n))
+                    .map(|(n, p)| (unprefix(&n), p.get(1).copied().unwrap_or(0.0)))
+                    .collect(),
+                nested: Vec::new(),
+            });
         }
-        Ok(JointModel { agents: models, rounds: done, converged, variables: joint.vars.len(), links: tied })
+        Ok(JointModel { agents: models, variables: joint.vars.len(), links: tied })
     }
 
     /// Our knowledge without our working memory, goals, memories or learned models.
