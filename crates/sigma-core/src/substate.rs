@@ -279,16 +279,46 @@ impl SigmaEngine {
             }
             (ImpasseKind::None, actions, None)
         } else {
-            match self.select_operator(&preferred) {
-                Err(tied) => (ImpasseKind::Tie, tied, None),
-                Ok(a) if self.conflicted(a, e) => (ImpasseKind::Conflict, others, None),
-                Ok(a) if repeats(a) => (ImpasseKind::NoChange, others, Some(a)),
-                Ok(a) => {
-                    self.substates.clear();
-                    return Decision { selected: Some(a), impasse: None, substate: None, operators };
+            // A tie, or a conflict (between the preferences, a cycle of better preferences, or
+            // between what is known about the selected operator), opens a substate unless a
+            // chunk already settles it.
+            if preferred.conflicted.is_empty() {
+                match self.select_operator(&preferred) {
+                    Err(tied) => {
+                        if let Some(a) = self.settled_by_chunk(&tied, e) {
+                            self.substates.clear();
+                            return Decision { selected: Some(a), impasse: None, substate: None, operators };
+                        }
+                        return self.reflect_on(ImpasseKind::Tie, e, tied, None, operators);
+                    }
+                    Ok(a) if self.conflicted(a, e) => {}
+                    Ok(a) if repeats(a) => {
+                        return self.reflect_on(ImpasseKind::NoChange, e, others, Some(a), operators);
+                    }
+                    Ok(a) => {
+                        self.substates.clear();
+                        return Decision { selected: Some(a), impasse: None, substate: None, operators };
+                    }
                 }
             }
+            if let Some(a) = self.settled_by_chunk(&others, e) {
+                self.substates.clear();
+                return Decision { selected: Some(a), impasse: None, substate: None, operators };
+            }
+            (ImpasseKind::Conflict, others, None)
         };
+        self.reflect_on(kind, e, candidates, stuck, operators)
+    }
+
+    /// Reflects on an impasse in a substate, and reports the decision it comes to.
+    fn reflect_on(
+        &mut self,
+        kind: ImpasseKind,
+        e: &Elaboration,
+        candidates: Vec<usize>,
+        stuck: Option<usize>,
+        operators: Vec<(usize, f32)>,
+    ) -> Decision {
         let (selected, resolved, substate) = self.reflect(kind, e, &candidates, stuck);
         let reported = match kind {
             ImpasseKind::None if !resolved => Vec::new(),
@@ -993,14 +1023,10 @@ impl SigmaEngine {
     /// that applies here was compiled from this conflict (or one like it). Its vote is not one
     /// more side of the conflict but its resolution, as a Soar chunk returns the preference
     /// that resolved the impasse. Without this, the opposing factor keeps the conflict open,
-    /// and every cycle opens a substate again to reach the same conclusion.
+    /// and every cycle opens a substate again to reach the same conclusion. (A chunk sure of
+    /// another candidate settles the conflict too: see [`Self::settled_by_chunk`].)
     fn conflicted(&self, action: usize, e: &Elaboration) -> bool {
-        let clamp = |v: usize| match self.vars[v].schema.role {
-            _ if e.stacked.contains(&v) => Some(1),
-            PredicateRole::Subgoal => Some(0),
-            _ => None,
-        };
-        let votes = self.support(action, &clamp);
+        let votes = self.support(action, &self.decision_clamp(e));
         let chunk = |fi: usize| self.factors[fi].skill.skill_name.starts_with(CHUNK_PREFIX);
         if votes.iter().any(|&(fi, p)| chunk(fi) && p >= CONFLICT_SURE) {
             return false;
@@ -1009,28 +1035,83 @@ impl SigmaEngine {
         others().any(|p| p >= CONFLICT_SURE) && others().any(|p| p <= 1.0 - CONFLICT_SURE)
     }
 
+    /// What the decision phase assumes while reading factor messages: stacked goals desired,
+    /// open subgoals not yet holding.
+    fn decision_clamp<'a>(&'a self, e: &'a Elaboration) -> impl Fn(usize) -> Option<usize> + 'a {
+        move |v: usize| match self.vars[v].schema.role {
+            _ if e.stacked.contains(&v) => Some(1),
+            PredicateRole::Subgoal => Some(0),
+            _ => None,
+        }
+    }
+
+    /// The candidate a tie or conflict is settled on by a chunk that applies: the one the
+    /// surest chunk is sure should be taken (first in rank order on equal votes). A chunk is the
+    /// conclusion of a substate that reasoned out an impasse like this one, as a Soar chunk
+    /// returns the preference that resolved it, so it settles the impasse whichever candidate
+    /// that substate chose. Without this, a conflict a substate settled on another candidate
+    /// opened again every cycle (the chunk votes for the candidate it chose, not on the one in
+    /// conflict), and so did a tie whose leaders are both near certain (a chunk's weight cannot
+    /// lift a posterior of 0.99 clear of another's): every cycle reflected again and learned
+    /// the same chunk again.
+    fn settled_by_chunk(&self, candidates: &[usize], e: &Elaboration) -> Option<usize> {
+        let chunk = |fi: usize| self.factors[fi].skill.skill_name.starts_with(CHUNK_PREFIX);
+        // Only candidates a chunk is over can be settled by one: no message passing otherwise.
+        let touched: Vec<usize> = candidates
+            .iter()
+            .copied()
+            .filter(|&v| self.factors.iter().enumerate().any(|(fi, f)| chunk(fi) && f.vars.contains(&v)))
+            .collect();
+        if touched.is_empty() {
+            return None;
+        }
+        let votes = self.supports(&touched, &self.decision_clamp(e));
+        let mut best: Option<(usize, f32)> = None;
+        for (&v, votes) in touched.iter().zip(&votes) {
+            let sure =
+                votes.iter().filter(|&&(fi, p)| chunk(fi) && p >= CONFLICT_SURE).map(|v| v.1).fold(0.0, f32::max);
+            if sure > 0.0 && best.is_none_or(|(_, b)| sure > b) {
+                best = Some((v, sure));
+            }
+        }
+        best.map(|b| b.0)
+    }
+
     /// Each factor that sends binary `v` a message, with that message's P(true) (grid or
     /// exact messages).
     fn support(&self, v: usize, clamp: &dyn Fn(usize) -> Option<usize>) -> Vec<(usize, f32)> {
-        if self.vars[v].schema.domain_size != 2 || self.particle_count.is_some() {
-            return Vec::new();
+        self.supports(&[v], clamp).swap_remove(0)
+    }
+
+    /// [`Self::support`] for each of `vs`, from one round of message passing.
+    fn supports(&self, vs: &[usize], clamp: &dyn Fn(usize) -> Option<usize>) -> Vec<Vec<(usize, f32)>> {
+        let binary = |v: usize| self.vars[v].schema.domain_size == 2;
+        if self.particle_count.is_some() || !vs.iter().copied().any(binary) {
+            return vec![Vec::new(); vs.len()];
         }
-        let slots: Vec<(usize, usize)> = self
-            .factors
-            .iter()
-            .enumerate()
-            .flat_map(|(fi, f)| {
-                f.vars
-                    .iter()
-                    .enumerate()
-                    .filter(move |&(s, &u)| u == v && f.kinds[s] != PatternKind::Condition)
-                    .map(move |(s, _)| (fi, s))
-            })
-            .collect();
+        let slots = |v: usize| -> Vec<(usize, usize)> {
+            if !binary(v) {
+                return Vec::new();
+            }
+            self.factors
+                .iter()
+                .enumerate()
+                .flat_map(|(fi, f)| {
+                    f.vars
+                        .iter()
+                        .enumerate()
+                        .filter(move |&(s, &u)| u == v && f.kinds[s] != PatternKind::Condition)
+                        .map(move |(s, _)| (fi, s))
+                })
+                .collect()
+        };
         if let Some(state) = self.exact_state(clamp) {
-            return slots.iter().map(|&(fi, s)| (fi, state.message_mass(fi, s, 1))).collect();
+            return vs
+                .iter()
+                .map(|&v| slots(v).iter().map(|&(fi, s)| (fi, state.message_mass(fi, s, 1))).collect())
+                .collect();
         }
         let (_, msgs) = self.propagate(clamp);
-        slots.iter().map(|&(fi, s)| (fi, msgs[fi][s][1])).collect()
+        vs.iter().map(|&v| slots(v).iter().map(|&(fi, s)| (fi, msgs[fi][s][1])).collect()).collect()
     }
 }

@@ -52,8 +52,18 @@ fn appraisal_tracks_progress_surprise_control_and_reward() {
     let a = engine.cognitive_cycle().appraisal;
     assert!((a.desirability - 0.5).abs() < 1e-6, "one of two open goals done");
     assert!(a.surprise > 0.9);
-    assert_eq!(a.emotion, Emotion::Joy);
+    // Half the goals done is good news, but it was far more unexpected than it was good: the
+    // surprise is the more intense emotion. (A fixed order once put joy first whatever the
+    // measures.) Joy is felt too.
+    assert_eq!(a.emotion, Emotion::Surprise);
+    assert!(a.emotions[1] > 0.1, "{:?}", a.emotions);
     assert!(a.learning_rate(0.1) > 0.19);
+
+    // A reward with nothing unexpected: joy.
+    engine.reinforce_factors(1.0);
+    let a = engine.cognitive_cycle().appraisal;
+    assert_eq!((a.desirability, a.surprise), (1.0, 0.0));
+    assert_eq!(a.emotion, Emotion::Joy);
 
     engine.reinforce_factors(-1.0);
     let a = engine.cognitive_cycle().appraisal;
@@ -215,8 +225,8 @@ fn several_agents_are_modelled_in_one_graph() {
     let [b, c] = &joint.agents[..] else { panic!("two agents") };
     assert_eq!((b.agent.as_str(), c.agent.as_str()), ("bob", "carol"));
     assert_eq!(c.predicted_action.as_deref(), Some("GoRight"));
-    // One joint posterior: Bob's belief about Carol's move is Carol's own action posterior
-    // (with her goal desired), so he follows her without waiting for a prediction of her.
+    // One equilibrium: Carol's habit is her answer whatever Bob does, and Bob's answer to her
+    // is to follow her, without a separate prediction of her nested inside his.
     assert_eq!(b.predicted_action.as_deref(), Some("GoRight"), "Bob follows Carol's likely move");
     assert!(b.action_beliefs.iter().all(|(a, _)| a == "GoLeft" || a == "GoRight"), "only Bob's own actions");
     // The per-agent design with nesting agrees.
@@ -332,8 +342,8 @@ fn other_agents_goals_stay_desired_in_the_joint_graph() {
     assert_eq!(joint.links, 2);
     let [b, c] = &joint.agents[..] else { panic!("two agents") };
     assert_eq!(c.predicted_action.as_deref(), Some("GoLeft"));
-    // Bob's belief about Carol is her posterior with her goal desired, so he follows her left.
-    // (Deciding for Bob with Carol's goal assumed unwanted, as each agent's own cycle did, had
-    // her going right, and Bob with her, until a later round fixed her move as evidence.)
+    // Carol's strategy answers to her own goal, desired, so she goes left, and Bob follows her.
+    // (Deciding for Carol inside Bob's cycle, with her goal assumed unwanted, once had her going
+    // right, and Bob with her.)
     assert_eq!(b.predicted_action.as_deref(), Some("GoLeft"));
 }

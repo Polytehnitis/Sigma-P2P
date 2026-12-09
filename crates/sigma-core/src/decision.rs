@@ -8,11 +8,22 @@
 //!   *reject* removes a candidate, *best* restricts the choice to the best candidates, *worst*
 //!   keeps a candidate only when nothing else is left, *better(a, b)* removes `b` while `a` is a
 //!   candidate, and *indifferent* lets tied candidates be chosen between without a tie impasse.
+//! * **Conflicting preferences.** Better preferences that contradict each other among the
+//!   candidates (`a` better than `b` and `b` better than `a`, or any longer cycle) leave no
+//!   undominated candidate to choose from without saying the candidates are missing. As in
+//!   Soar, that is a *conflict* impasse whose candidates are all those that reached the
+//!   better filter, not a none impasse. (Soar checks mutual pairs; a longer cycle is the same
+//!   contradiction, so any cycle of the better relation counts.)
 //! * **Selection.** [`Selection::Best`] takes the most probable operator (ties impasse, as
 //!   before). [`Selection::ProbabilityMatching`] samples an operator in proportion to its
 //!   probability, and [`Selection::Boltzmann`] in proportion to `exp(p / temperature)`; a
 //!   sampled choice never ties. Sampling is seeded (`selection_seed`), so a run is
 //!   reproducible.
+//! * **Scores that are not probabilities.** A candidate's score is read as its probability:
+//!   one that is not a finite number (NaN, infinite) or is negative carries no support and
+//!   counts as 0. When every candidate has probability 0, probability matching has no
+//!   proportion to follow; it takes the limit of equal small probabilities, a uniform choice,
+//!   rather than defaulting to the last (worst-ranked) candidate.
 
 use crate::{SigmaEngine, TIE_MARGIN};
 use rand::{rngs::StdRng, Rng, SeedableRng};
@@ -90,11 +101,58 @@ impl Preference {
 }
 
 /// What the preferences made of the candidates.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Preferred {
-    /// Candidates left, best first.
+    /// Candidates left, best first. With a conflict, every candidate that reached the better
+    /// filter (the conflict impasse's candidates).
     pub ranked: Vec<(usize, f32)>,
     /// Pairs of candidates that may be chosen between without a tie impasse.
     pub indifferent: Vec<(usize, usize)>,
+    /// Candidates on a cycle of better preferences: when not empty, the preferences conflict.
+    pub conflicted: Vec<usize>,
+}
+
+/// A candidate's score as selection reads it: a probability, so one that is not a finite
+/// number, or is below 0, carries no support.
+pub(crate) fn support(score: f32) -> f32 {
+    if score.is_finite() {
+        score.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// The members of `0..n` that lie on a cycle of the directed relation `edges` (`(a, b)`: an
+/// edge from `a` to `b`), in index order: those that reach, and are reached by, another member.
+fn on_cycles(n: usize, edges: &[(usize, usize)]) -> Vec<usize> {
+    // Transitive closure (Warshall); candidate lists are short.
+    let mut reach = vec![vec![false; n]; n];
+    for &(a, b) in edges {
+        reach[a][b] = true;
+    }
+    for k in 0..n {
+        let via = reach[k].clone();
+        for row in reach.iter_mut().filter(|row| row[k]) {
+            for (r, &v) in row.iter_mut().zip(&via) {
+                *r |= v;
+            }
+        }
+    }
+    (0..n).filter(|&i| (0..n).any(|j| j != i && reach[i][j] && reach[j][i])).collect()
+}
+
+/// Index of the entry `u` falls in when `weights` (non-negative, summing to more than 0) are
+/// laid end to end: the first whose cumulative weight exceeds `u`. Rounding that leaves `u`
+/// past the end lands on the last entry with weight, never on one without.
+fn sample_index(weights: &[f32], u: f32) -> usize {
+    let mut left = u;
+    for (i, &w) in weights.iter().enumerate() {
+        left -= w;
+        if left < 0.0 {
+            return i;
+        }
+    }
+    weights.iter().rposition(|&w| w > 0.0).unwrap_or(weights.len().saturating_sub(1))
 }
 
 impl SigmaEngine {
@@ -140,8 +198,27 @@ impl SigmaEngine {
             |v: usize| state.as_ref().is_some_and(|s| self.failures.ruling_out(&self.goal_stack, name(v), s).is_some());
         let mut left: Vec<(usize, f32)> =
             ranked.iter().copied().filter(|&(v, _)| !has(v, &|k| *k == PreferenceKind::Reject) && !failed(v)).collect();
-        // Better(a, b): b goes while a is a candidate.
         let names: Vec<&str> = left.iter().map(|&(v, _)| name(v)).collect();
+        // Better preferences among the candidates, as edges from the better to the worse one.
+        let better: Vec<(usize, usize)> = prefs
+            .iter()
+            .filter_map(|p| match &p.kind {
+                PreferenceKind::Better { other } if *other != p.operator => {
+                    let a = names.iter().position(|n| *n == p.operator)?;
+                    let b = names.iter().position(|n| n == other)?;
+                    Some((a, b))
+                }
+                _ => None,
+            })
+            .collect();
+        // Better preferences that contradict each other (a cycle): a conflict among every
+        // candidate that reached this filter, as Soar's better/worse filter returns.
+        let cyclic = on_cycles(left.len(), &better);
+        if !cyclic.is_empty() {
+            let conflicted = cyclic.iter().map(|&i| left[i].0).collect();
+            return Preferred { ranked: left, indifferent: Vec::new(), conflicted };
+        }
+        // Better(a, b): b goes while a is a candidate.
         let dominated: Vec<&str> = prefs
             .iter()
             .filter(|p| names.contains(&p.operator.as_str()))
@@ -174,29 +251,38 @@ impl SigmaEngine {
                 }
             }
         }
-        Preferred { ranked: left, indifferent }
+        Preferred { ranked: left, indifferent, conflicted: Vec::new() }
     }
 
-    /// The operator distribution over ranked candidates under the selection policy.
+    /// The operator distribution over ranked candidates under the selection policy. Scores are
+    /// read by [`support`]; when no candidate has any, the distribution is uniform (the limit
+    /// of equal small probabilities).
     pub(crate) fn operator_distribution(&self, ranked: &[(usize, f32)]) -> Vec<(usize, f32)> {
+        let scores: Vec<f32> = ranked.iter().map(|c| support(c.1)).collect();
         let weights: Vec<f32> = match self.selection {
             Selection::Boltzmann { .. } | Selection::Annealed { .. } => {
                 let t = self.selection.temperature_after(self.decisions).expect("sampled");
-                let max = ranked.iter().map(|c| c.1).fold(f32::MIN, f32::max);
-                ranked.iter().map(|c| ((c.1 - max) / t).exp()).collect()
+                let max = scores.iter().copied().fold(0.0, f32::max);
+                scores.iter().map(|s| ((s - max) / t).exp()).collect()
             }
-            _ => ranked.iter().map(|c| c.1).collect(),
+            _ => scores,
         };
         let z: f32 = weights.iter().sum();
-        ranked.iter().zip(weights).map(|(c, w)| (c.0, if z > 0.0 { w / z } else { 0.0 })).collect()
+        let n = ranked.len().max(1) as f32;
+        ranked.iter().zip(weights).map(|(c, w)| (c.0, if z > 0.0 && z.is_finite() { w / z } else { 1.0 / n })).collect()
     }
 
-    /// Chooses among `ranked` (non-empty) by the selection policy. `None` under `Best` when the
-    /// leaders tie and are not all indifferent to each other (a tie impasse); the tied leaders
-    /// are then returned in `Err`.
+    /// Chooses among `ranked` by the selection policy. `Err` under `Best` when the leaders tie
+    /// and are not all indifferent to each other (a tie impasse), with the tied leaders; `Err`
+    /// with nothing when there is no candidate. Scores are read by [`support`], so a NaN
+    /// neither leads nor breaks the choice.
     pub(crate) fn select_operator(&mut self, p: &Preferred) -> Result<usize, Vec<usize>> {
         let ranked = &p.ranked;
-        let tied: Vec<usize> = ranked.iter().take_while(|c| ranked[0].1 - c.1 < TIE_MARGIN).map(|c| c.0).collect();
+        if ranked.is_empty() {
+            return Err(Vec::new());
+        }
+        let lead = ranked.iter().map(|c| support(c.1)).fold(0.0, f32::max);
+        let tied: Vec<usize> = ranked.iter().filter(|c| lead - support(c.1) < TIE_MARGIN).map(|c| c.0).collect();
         let all_indifferent = tied.iter().enumerate().all(|(i, &a)| {
             tied[i + 1..].iter().all(|&b| p.indifferent.contains(&(a, b)) || p.indifferent.contains(&(b, a)))
         });
@@ -209,14 +295,9 @@ impl SigmaEngine {
         };
         self.decisions += 1;
         let mut rng = StdRng::seed_from_u64(self.selection_seed ^ self.decisions.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let z: f32 = pool.iter().map(|c| c.1).sum();
-        let mut u = rng.gen::<f32>() * z;
-        for &(v, w) in &pool {
-            u -= w;
-            if u < 0.0 {
-                return Ok(v);
-            }
-        }
-        Ok(pool.last().expect("non-empty").0)
+        let weights: Vec<f32> = pool.iter().map(|c| support(c.1)).collect();
+        let z: f32 = weights.iter().sum();
+        let u = rng.gen::<f32>() * z;
+        Ok(pool[sample_index(&weights, u)].0)
     }
 }

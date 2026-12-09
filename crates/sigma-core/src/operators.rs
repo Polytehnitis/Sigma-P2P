@@ -96,9 +96,12 @@ impl SigmaEngine {
     }
 
     /// Closes the substates of operators that were applied (their goal achieved and popped) or
-    /// retracted (the goal they were chosen for is gone). Returns the applied operators.
-    pub(crate) fn settle_operators(&mut self) -> Vec<String> {
+    /// retracted (the goal they were chosen for is gone), and takes what was stacked for them
+    /// off the goal stack. Returns the applied operators, and every frame that ended (outermost
+    /// first), to be credited by [`Self::credit_operators`] once the goal stack is settled.
+    pub(crate) fn settle_operators(&mut self) -> (Vec<String>, Vec<OperatorFrame>) {
         let mut applied = Vec::new();
+        let mut ended = Vec::new();
         let mut i = 0;
         while i < self.operator_stack.len() {
             let f = &self.operator_stack[i];
@@ -108,11 +111,8 @@ impl SigmaEngine {
                 i += 1;
                 continue;
             }
-            // This frame and every frame above it end, and are credited.
-            let ended: Vec<OperatorFrame> = self.operator_stack.drain(i..).collect();
-            for f in ended.iter().rev() {
-                self.credit_operator(f);
-            }
+            // This frame and every frame above it end.
+            ended = self.operator_stack.drain(i..).collect();
             if parent_gone {
                 // Retracted: its goal and what was stacked for it go.
                 if let Some(at) = self.goal_stack.iter().position(|g| *g == ended[0].goal) {
@@ -132,7 +132,18 @@ impl SigmaEngine {
         for f in &mut self.operator_stack {
             f.cycles += 1;
         }
-        applied
+        (applied, ended)
+    }
+
+    /// Credits operators that ended (see [`Self::settle_operators`]), innermost first. Called
+    /// once the goal stack is settled: each backup bootstraps from the state the operator ended
+    /// in, which is the state without the goals it and its sub-operators stacked (empty, and so
+    /// terminal, when nothing else is left). Crediting before they left the stack valued the
+    /// end state as if they were still being pursued.
+    pub(crate) fn credit_operators(&mut self, ended: &[OperatorFrame]) {
+        for f in ended.iter().rev() {
+            self.credit_operator(f);
+        }
     }
 
     /// Adds this cycle's reward to every operator being carried out, discounted by how long

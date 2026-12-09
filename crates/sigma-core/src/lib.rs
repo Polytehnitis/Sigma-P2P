@@ -1242,16 +1242,30 @@ impl SigmaEngine {
         self.plan_report = None;
         self.ruled_out.clear();
         let forgotten = self.forget_inactive();
+        // This cycle's reward reaches every decomposed operator still being carried out.
+        self.accumulate_operator_reward(self.last_reward);
+        // A decomposed operator selected last cycle is credited when it ends, over its whole
+        // duration, not as a primitive step.
+        let opened = self.last.as_ref().and_then(|l| l.action).is_some_and(|a| {
+            self.operator_stack.iter().any(|f| f.operator == self.vars[a].schema.name && f.cycles == 0)
+        });
+        // The goal stack is settled before anything is learned from the last transition: goals
+        // reached since leave it, and decomposed operators applied or retracted close, with what
+        // was stacked for them. The state the last decision led to is the one after that, so
+        // every utility backup bootstraps from it (and an empty stack is terminal). Backing up
+        // first read the goals just reached, or just retracted, as still pursued.
+        let open = self.goal_stack.len();
+        let achieved = self.pop_satisfied_goals();
+        let (completed_operators, ended) = self.settle_operators();
         // The last action's utility is backed up from the reward since and the state it led to.
         if let Some((a, state, features)) =
             self.last.as_ref().and_then(|l| Some((l.action?, l.state.clone(), l.features.clone())))
         {
-            // A decomposed operator is credited when it ends, over its whole duration.
-            if !self.operator_stack.iter().any(|f| f.operator == self.vars[a].schema.name && f.cycles == 0) {
+            if !opened {
                 self.back_up_utility(&state, &features, a, self.last_reward);
             }
         }
-        self.accumulate_operator_reward(self.last_reward);
+        self.credit_operators(&ended);
         // Memories and models join the graph; the last action's models learn what followed it.
         self.rebuild_memory_factors();
         self.idle = self.idle_knowledge_mask();
@@ -1277,12 +1291,9 @@ impl SigmaEngine {
             self.discover_category();
         }
         // Appraise what changed since the last cycle, before elaborating on it.
-        let open = self.goal_stack.len();
-        let achieved = self.pop_satisfied_goals();
         let progress = achieved.len() as f32 / open.max(1) as f32;
         self.failures.forget_goals(&self.goal_stack);
         let (plan_chunks, learned_skills) = self.settle_plan();
-        let completed_operators = self.settle_operators();
         let surprise = self.surprise();
         // Unexpected changes are explained, and may call for goals of Sigma's own.
         let discrepancies = self.notice_discrepancies(&surprise, &achieved, &expected);
@@ -2614,6 +2625,8 @@ mod tests_continuous_math;
 mod tests_conversation;
 #[cfg(test)]
 mod tests_decision;
+#[cfg(test)]
+mod tests_decision_cycle;
 #[cfg(test)]
 mod tests_desktop;
 #[cfg(test)]
