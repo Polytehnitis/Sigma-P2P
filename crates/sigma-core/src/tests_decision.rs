@@ -81,7 +81,7 @@ fn preferences_settle_what_knowledge_leaves_tied() {
 
 /// How often each of `ranked` is selected in `n` decisions.
 fn frequencies(engine: &mut SigmaEngine, ranked: &[(usize, f32)], n: usize) -> Vec<f32> {
-    let p = Preferred { ranked: ranked.to_vec(), indifferent: Vec::new() };
+    let p = Preferred { ranked: ranked.to_vec(), indifferent: Vec::new(), conflicted: Vec::new() };
     let mut counts = vec![0usize; ranked.len()];
     for _ in 0..n {
         let v = engine.select_operator(&p).unwrap();
@@ -100,7 +100,7 @@ fn sampled_selection_follows_the_operator_distribution() {
     // Best: the most probable, always.
     assert_eq!(frequencies(&mut engine, &ranked, 50), [1.0, 0.0]);
     // Ties impasse under Best ...
-    let tie = Preferred { ranked: vec![(a, 0.8), (b, 0.8)], indifferent: Vec::new() };
+    let tie = Preferred { ranked: vec![(a, 0.8), (b, 0.8)], indifferent: Vec::new(), conflicted: Vec::new() };
     assert_eq!(engine.select_operator(&tie), Err(vec![a, b]));
     // ... but never when sampling.
     engine.selection = Selection::ProbabilityMatching;
@@ -123,7 +123,7 @@ fn sampled_selection_follows_the_operator_distribution() {
         let mut e = tied(&id);
         e.selection = Selection::ProbabilityMatching;
         e.selection_seed = seed;
-        let p = Preferred { ranked: ranked.to_vec(), indifferent: Vec::new() };
+        let p = Preferred { ranked: ranked.to_vec(), indifferent: Vec::new(), conflicted: Vec::new() };
         (0..20).map(|_| e.select_operator(&p).unwrap()).collect::<Vec<_>>()
     };
     assert_eq!(run(7), run(7));
